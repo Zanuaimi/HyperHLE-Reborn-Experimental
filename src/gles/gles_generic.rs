@@ -396,7 +396,7 @@ pub trait GLESContext {
     fn make_current<'gl_ctx, 'win: 'gl_ctx>(
         &'gl_ctx mut self,
         window: &'win mut Window,
-    ) -> Box<dyn GLES + 'gl_ctx>;
+    ) -> crate::gles::CurrentGLES<'gl_ctx>;
 
     /// Make this context (and any underlying context) the active OpenGL
     /// context, without checking if it is the only context. You shouldn't use
@@ -411,7 +411,7 @@ pub trait GLESContext {
         &'gl_ctx mut self,
         make_current_fn: &mut dyn FnMut(&GLContext),
         loader_fn: &mut dyn FnMut(&'static str) -> *const std::ffi::c_void,
-    ) -> Box<dyn GLES + 'gl_ctx>;
+    ) -> crate::gles::CurrentGLES<'gl_ctx>;
 }
 
 /// An active GLES context that can be used.
@@ -519,6 +519,10 @@ pub trait GLES {
     /// host driver (host extension support was detected).
     fn discard_ext_supported(&self) -> bool {
         false
+    }
+    /// The current host context can invalidate whole or partial framebuffers.
+    fn supports_framebuffer_invalidation(&self) -> bool {
+        self.is_es3()
     }
     // Generic state manipulation
     unsafe fn GetError(&mut self) -> GLenum {
@@ -2167,6 +2171,11 @@ pub trait GLES {
     }
 
     // -- Buffer object operations (3.0) --
+    /// Whether range mappings can use a real driver data store. Older ES
+    /// drivers use the guest buffer mirror instead.
+    fn supports_map_buffer_range(&self) -> bool {
+        false
+    }
     unsafe fn MapBufferRange(
         &mut self,
         _target: GLenum,
@@ -3344,7 +3353,7 @@ mod tests {
         for (backend, profile) in profile_backends() {
             for verbose in [false, true] {
                 let wrapped = crate::gles::LoggingGLES {
-                    inner: Box::new(backend),
+                    inner: Box::new(backend).into(),
                     verbose,
                 };
                 assert_eq!(
@@ -3367,7 +3376,7 @@ mod tests {
                         pvrtc,
                         vao,
                         ..Default::default()
-                    }),
+                    }).into(),
                     verbose: false,
                 };
                 assert_eq!(wrapped.pvrtc_native(), pvrtc);

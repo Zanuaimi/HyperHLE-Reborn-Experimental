@@ -13,15 +13,18 @@
 
 use crate::fs::{BundleData, Fs, GuestPath, GuestPathBuf};
 use crate::image::{Image, load_image_cached};
+use crate::property_list;
 use crate::window::{DeviceFamily, DeviceOrientation};
 use plist::dictionary::Dictionary;
 use plist::Value;
-use std::io::Cursor;
 
 #[derive(Debug)]
 pub struct Bundle {
     path: GuestPathBuf,
     plist: Dictionary,
+    /// Immutable metadata used at every guest/JIT dispatch boundary. Avoid
+    /// hashing the Info.plist dictionary for a value that never changes.
+    identifier: String,
 }
 
 impl Bundle {
@@ -32,8 +35,8 @@ impl Bundle {
     ) -> Result<(Bundle, Fs), String> {
         let plist_bytes = bundle_data.read_plist()?;
 
-        let plist = Value::from_reader(Cursor::new(plist_bytes))
-            .map_err(|_| "Could not deserialize plist data".to_string())?;
+        let plist = property_list::read(&plist_bytes)
+            .map_err(|error| format!("Could not deserialize Info.plist: {error}"))?;
 
         let plist = plist
             .into_dictionary()
@@ -47,13 +50,14 @@ impl Bundle {
                 bundle_data.bundle_name()
             }
         );
-        let bundle_id = plist["CFBundleIdentifier"].as_string().unwrap();
+        let bundle_id = plist["CFBundleIdentifier"].as_string().unwrap().to_owned();
 
-        let (fs, guest_path) = Fs::new(bundle_data, bundle_name, bundle_id, read_only_mode);
+        let (fs, guest_path) = Fs::new(bundle_data, bundle_name, &bundle_id, read_only_mode);
 
         let bundle = Bundle {
             path: guest_path,
             plist,
+            identifier: bundle_id,
         };
 
         Ok((bundle, fs))
@@ -64,6 +68,7 @@ impl Bundle {
         Bundle {
             path: GuestPathBuf::from(String::new()),
             plist: Dictionary::new(),
+            identifier: "org.touchhle.app-picker".to_owned(),
         }
     }
 
@@ -72,10 +77,7 @@ impl Bundle {
     }
 
     pub fn bundle_identifier(&self) -> &str {
-        self.plist
-            .get("CFBundleIdentifier")
-            .and_then(|v| v.as_string())
-            .unwrap_or("org.touchhle.app-picker")
+        &self.identifier
     }
 
     pub fn bundle_version(&self) -> &str {

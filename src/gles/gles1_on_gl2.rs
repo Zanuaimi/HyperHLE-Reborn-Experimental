@@ -38,6 +38,35 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::sync::{Mutex, OnceLock};
 
+// GLES BGRA extensions accept BGRA storage; desktop GL accepts BGRA only
+// as the input channel order. Use RGBA storage without changing those bytes.
+// https://registry.khronos.org/OpenGL/extensions/EXT/EXT_texture_format_BGRA8888.txt
+// https://github.com/google/angle/blob/main/src/libANGLE/renderer/gl/formatutilsgl.cpp
+fn desktop_texture_formats(internal: GLint, external: GLenum) -> (GLint, GLenum) {
+    let internal = if internal as GLenum == gl21::BGRA {
+        gl21::RGBA as GLint
+    } else {
+        internal
+    };
+    (internal, external)
+}
+
+#[cfg(test)]
+#[test]
+fn bgra_texture_upload_preserves_input_channel_order() {
+    assert_eq!(
+        desktop_texture_formats(gl21::BGRA as GLint, gl21::BGRA),
+        (gl21::RGBA as GLint, gl21::BGRA),
+    );
+    assert_eq!(
+        desktop_texture_formats(gl21::RGBA as GLint, gl21::BGRA),
+        (gl21::RGBA as GLint, gl21::BGRA),
+    );
+    for format in [gl21::RGB, gl21::RGBA, gl21::ALPHA, gl21::LUMINANCE, gl21::LUMINANCE_ALPHA] {
+        assert_eq!(desktop_texture_formats(format as GLint, format), (format as GLint, format));
+    }
+}
+
 /// List of capabilities shared by OpenGL ES 1.1 and OpenGL 2.1.
 ///
 /// Note: There can be arbitrarily many lights or clip planes, depending on
@@ -562,9 +591,9 @@ impl GLESContext for GLES1OnGL2Context {
     fn make_current<'gl_ctx, 'win: 'gl_ctx>(
         &'gl_ctx mut self,
         window: &'win mut Window,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         if self.gl_ctx.is_current() && self.is_loaded {
-            return Box::new(GLES1OnGL2 {
+            return crate::gles::CurrentGLES::ES1OnGL2(GLES1OnGL2 {
                 state: &mut self.state,
             });
         }
@@ -575,7 +604,7 @@ impl GLESContext for GLES1OnGL2Context {
         gl21::load_with(|s| window.gl_get_proc_address(s));
         self.is_loaded = true;
 
-        Box::new(GLES1OnGL2 {
+        crate::gles::CurrentGLES::ES1OnGL2(GLES1OnGL2 {
             state: &mut self.state,
         })
     }
@@ -584,9 +613,9 @@ impl GLESContext for GLES1OnGL2Context {
         &'gl_ctx mut self,
         make_current_fn: &mut dyn FnMut(&GLContext),
         loader_fn: &mut dyn FnMut(&'static str) -> *const std::ffi::c_void,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         if self.gl_ctx.is_current() && self.is_loaded {
-            return Box::new(GLES1OnGL2 {
+            return crate::gles::CurrentGLES::ES1OnGL2(GLES1OnGL2 {
                 state: &mut self.state,
             });
         }
@@ -595,7 +624,7 @@ impl GLESContext for GLES1OnGL2Context {
         gl21::load_with(loader_fn);
         self.is_loaded = true;
 
-        Box::new(GLES1OnGL2 {
+        crate::gles::CurrentGLES::ES1OnGL2(GLES1OnGL2 {
             state: &mut self.state,
         })
     }
@@ -2544,11 +2573,7 @@ impl GLES for GLES1OnGL2<'_> {
     ) {
         assert!(target == gl21::TEXTURE_2D);
         assert!(level >= 0);
-        let internalformat = if format == gl21::BGRA {
-            gl21::BGRA as GLint
-        } else {
-            internalformat
-        };
+        let (internalformat, format) = desktop_texture_formats(internalformat, format);
         assert!(
             internalformat as GLenum == gl21::ALPHA
                 || internalformat as GLenum == gl21::RGB
@@ -3607,6 +3632,7 @@ impl GLES for GLES1OnGL2<'_> {
         stride: GLsizei,
         pointer: *const GLvoid,
     ) {
+        let type_ = super::util::core_vertex_attrib_type(type_);
         gl21::VertexAttribPointer(index, size, type_, normalized, stride, pointer);
     }
     unsafe fn VertexAttrib1f(&mut self, index: GLuint, x: GLfloat) {

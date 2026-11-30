@@ -6,6 +6,7 @@
 
 //! Wrapper functions exposing OpenGL ES to the guest.
 
+use super::buffer_mapping::{self, BufferObjects};
 use crate::dyld::{export_c_func, export_c_func_aliased, FunctionExports};
 use crate::frameworks::opengles::eagl::{EAGLContextHostObject, GLShadowState};
 use crate::frameworks::opengles::software_vao::{self, ArrayPointer, FixedArray};
@@ -43,6 +44,27 @@ const SUPPORTED_COMPRESSED_TEXTURE_FORMATS: &[GLenum] = &[
     gles11::PALETTE8_RGBA4_OES,
     gles11::PALETTE8_RGBA8_OES,
 ];
+
+fn trace_draw_delay_elapsed() -> bool {
+    static DELAY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let delay = *DELAY.get_or_init(|| {
+        std::env::var("TOUCHHLE_TRACE_DRAW_AFTER_SECONDS")
+            .ok()
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .map(std::time::Duration::from_secs)
+            .unwrap_or_default()
+    });
+    START.get_or_init(std::time::Instant::now).elapsed() >= delay
+}
+
+fn trace_draw_enabled() -> bool {
+    crate::env_flag_cached!("TOUCHHLE_TRACE_DRAW") && trace_draw_delay_elapsed()
+}
+
+fn trace_debug_draw_enabled() -> bool {
+    crate::env_flag_cached!("TOUCHHLE_DEBUG_ES2_DRAW") && trace_draw_delay_elapsed()
+}
 
 fn trace_potatogold_render() -> bool {
     crate::env_flag_cached!("TOUCHHLE_TRACE_POTATOGOLD_RENDER")
@@ -133,7 +155,7 @@ fn pvrtc_subimage_matches_level(
 }
 
 #[track_caller]
-fn with_ctx_and_mem<T, U: Default>(env: &mut Environment, f: T) -> U
+pub(crate) fn with_ctx_and_mem<T, U: Default>(env: &mut Environment, f: T) -> U
 where
     T: FnOnce(&mut dyn GLES, &mut Mem) -> U,
 {
@@ -335,8 +357,9 @@ where
 /// the driver. OpenGL leaves error-return order implementation-dependent.
 unsafe fn guest_gl_error(gles: &mut dyn GLES, shadow: &mut GLShadowState) -> GLenum {
     shadow
-        .pending_guest_errors
+        .errors
         .pop_front()
+        .or_else(|| shadow.pending_guest_errors.pop_front())
         .unwrap_or_else(|| gles.GetError())
 }
 
@@ -362,6 +385,70 @@ unsafe fn preserve_driver_errors(gles: &mut dyn GLES, shadow: &mut GLShadowState
         }
     }
     any
+}
+
+/// Dispatch buffer operations while preserving driver errors and the shared
+/// mapping state. Validation errors remain visible to the guest's glGetError.
+#[track_caller]
+fn with_ctx_mem_and_buffers<T, U: Default>(env: &mut Environment, f: T) -> U
+where
+    T: FnOnce(&mut dyn GLES, &mut Mem, &mut GLShadowState, &mut BufferObjects) -> Result<U, GLenum>,
+{
+    let Some(current_ctx) = *env
+        .framework_state
+        .opengles
+        .current_ctx_for_thread(env.current_thread)
+    else {
+        return U::default();
+    };
+    let caller = std::panic::Location::caller();
+    let trace = env.options.trace_gl_errors;
+    let host = env.objc.borrow_mut::<EAGLContextHostObject>(current_ctx);
+    let Some(context) = host.gles_ctx.as_deref_mut() else {
+        return U::default();
+    };
+    let mut gles = context.make_current(env.window.as_mut().expect("OpenGL ES needs a window"));
+    let shadow = &mut host.shadow;
+    // Clearing a prior driver error must not hide it from the app.
+    loop {
+        let error = unsafe { gles.GetError() };
+        if error == gles11::NO_ERROR {
+            break;
+        }
+        shadow.record_error(error);
+    }
+    let result = {
+        let _guard = GuestGlesCallGuard::enter();
+        f(
+            gles.as_mut(),
+            &mut env.mem,
+            shadow,
+            &mut host.buffers.borrow_mut(),
+        )
+    };
+    let result = match result {
+        Ok(value) => value,
+        Err(error) => {
+            shadow.record_error(error);
+            if trace {
+                log!("[--trace-gl-errors] buffer call reported glGetError() = {:#x} dispatched from {}:{}",
+                    error, caller.file(), caller.line());
+            }
+            U::default()
+        }
+    };
+    loop {
+        let error = unsafe { gles.GetError() };
+        if error == gles11::NO_ERROR {
+            break;
+        }
+        shadow.record_error(error);
+        if trace {
+            log!("[--trace-gl-errors] buffer call reported glGetError() = {:#x} dispatched from {}:{}",
+                error, caller.file(), caller.line());
+        }
+    }
+    result
 }
 
 fn glGetError(env: &mut Environment) -> GLenum {
@@ -579,6 +666,27 @@ fn glGetIntegerv(env: &mut Environment, pname: GLenum, params: MutPtr<GLint>) {
     if params.is_null() {
         return;
     }
+    if pname == 0x821D {
+        // GL_NUM_EXTENSIONS
+        let Some(context) = *env
+            .framework_state
+            .opengles
+            .current_ctx_for_thread(env.current_thread)
+        else {
+            return;
+        };
+        if env.objc.borrow::<EAGLContextHostObject>(context).api >= 3 {
+            let extensions = glGetString(env, gles11::EXTENSIONS);
+            let count = env
+                .mem
+                .cstr_at_utf8(extensions)
+                .unwrap()
+                .split_whitespace()
+                .count() as GLint;
+            env.mem.write(params, count);
+            return;
+        }
+    }
     match pname {
         gles11::NUM_COMPRESSED_TEXTURE_FORMATS => {
             env.mem
@@ -699,18 +807,25 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
     //
     // We therefore branch on the *currently-bound context's* API instead of
     // hard-coding the ES 1.1 strings. The cache is keyed by
-    // `(is_es2, matrix_palette, name)` because the two profiles share the same
+    // `(api, matrix_palette, name)` because the profiles share the same
     // `name` enum values, and because the ES 1.1 extension list depends on
     // whether the active backend can honour `GL_OES_matrix_palette`.
-    let (is_es2, matrix_palette) = with_ctx_and_mem(env, |gles, _mem| {
-        (gles.is_es2(), gles.supports_matrix_palette())
-    });
+    let Some(context) = *env
+        .framework_state
+        .opengles
+        .current_ctx_for_thread(env.current_thread)
+    else {
+        return Ptr::null();
+    };
+    let api = env.objc.borrow::<EAGLContextHostObject>(context).api;
+    let is_es2 = api >= 2;
+    let matrix_palette = with_ctx_and_mem(env, |gles, _mem| gles.supports_matrix_palette());
 
     if let Some(&str) = env
         .framework_state
         .opengles
         .strings_cache
-        .get(&(is_es2, matrix_palette, name))
+        .get(&(api, matrix_palette, name))
     {
         return str;
     }
@@ -754,10 +869,12 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
         match name {
             gles11::VENDOR => b"Imagination Technologies",
             gles11::RENDERER => b"PowerVR SGX 535",
+            gles11::VERSION if api >= 3 => b"OpenGL ES 3.0 HyperHLE",
             gles11::VERSION => b"OpenGL ES 2.0 IMGSGX535-63.27",
             // `GL_SHADING_LANGUAGE_VERSION` is 0x8B8C in both ES 2.0 and
             // desktop GL; reference it by numeric literal so we don't have
             // to pull in the ES 2.0 enum table here.
+            0x8B8C if api >= 3 => b"OpenGL ES GLSL ES 3.00",
             0x8B8C => b"OpenGL ES GLSL ES 1.00",
             // GAMELOFT BYPASS: the Asphalt 8 engine feature-tests
             // GL_OES_element_index_uint before selecting its renderer; without
@@ -783,6 +900,12 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
         } else {
             b""
         };
+    if s == b"Unknown" {
+        with_ctx_mem_and_shadow(env, |_gles, _mem, shadow| {
+            shadow.record_error(gles11::INVALID_ENUM)
+        });
+        return Ptr::null();
+    }
     let new_str = env
         .mem
         .alloc_and_write_cstr(&[npot_prefix, s, palette_suffix].concat())
@@ -790,7 +913,7 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
     env.framework_state
         .opengles
         .strings_cache
-        .insert((is_es2, matrix_palette, name), new_str);
+        .insert((api, matrix_palette, name), new_str);
     new_str
 }
 
@@ -894,7 +1017,13 @@ fn glScissor(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height: 
         gles.Scissor(x, y, width, height)
     })
 }
-fn glViewport(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height: GLsizei) {
+pub(crate) fn glViewport(
+    env: &mut Environment,
+    x: GLint,
+    y: GLint,
+    width: GLsizei,
+    height: GLsizei,
+) {
     // ULTRAHLE_MINIONJUMP_VIEWPORT_BEGIN
     let (x, y, width, height) = if matches!(
         env.bundle.bundle_identifier(),
@@ -1225,17 +1354,19 @@ fn glDeleteBuffers(env: &mut Environment, n: GLsizei, buffers: ConstPtr<GLuint>)
     if n <= 0 || buffers.is_null() {
         return;
     }
-    with_ctx_mem_and_shadow(env, |gles, mem, shadow| {
+    with_ctx_mem_and_buffers(env, |gles, mem, shadow, objects| {
         let n_usize: GuestUSize = n.try_into().unwrap();
         let deleted: Vec<GLuint> = (0..n_usize).map(|i| mem.read(buffers + i)).collect();
         let mut cache = diag_buffer_cache().lock().unwrap();
         for buffer in &deleted {
             shadow.on_buffers_deleted(*buffer);
             cache.remove(&(shadow.resource_group_token, *buffer));
+            objects.delete(mem, *buffer);
         }
         drop(cache);
         unsafe { gles.DeleteBuffers(n, deleted.as_ptr()) };
         crate::gles::perf_overlay::delete_gl_buffers(shadow.resource_group_token, &deleted);
+        Ok(())
     })
 }
 fn glBindBuffer(env: &mut Environment, target: GLenum, buffer: GLuint) {
@@ -1290,7 +1421,7 @@ unsafe fn debug_log_buffer_upload(
     size: GuestGLsizeiptr,
     data: ConstPtr<GLvoid>,
 ) {
-    if !crate::env_flag_cached!("TOUCHHLE_DEBUG_ES2_DRAW") {
+    if !trace_debug_draw_enabled() {
         return;
     }
     static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1316,7 +1447,11 @@ unsafe fn debug_log_buffer_upload(
             mem.ptr_at(data.cast::<u8>(), sample_len),
             sample_len as usize,
         );
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ")
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     };
     log!(
         "[GLES BUFFER TRACE] {} target={:#x} binding={} offset={} size={} data={:#x} first_bytes={}",
@@ -1338,7 +1473,12 @@ fn glBufferData(
     usage: GLenum,
 ) {
     let trace_draws = trace_gl_draws_enabled(env);
-    with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+    with_ctx_mem_and_buffers(env, |gles, mem, shadow, objects| unsafe {
+        let buffer = buffer_mapping::binding(gles, target)?;
+        if size < 0 {
+            return Err(gles11::INVALID_VALUE);
+        }
+        let guest_data = data;
         debug_log_buffer_upload(gles, mem, "BufferData", target, 0, size, data);
         if trace_draws && target == ARRAY_BUFFER {
             let mut bound: GLint = 0;
@@ -1372,7 +1512,12 @@ fn glBufferData(
                     .chunks_exact(4)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
-                log!("BUFDATA-DIAG #{} ARRAY_BUFFER size={} floats={:?}", bn, size, floats);
+                log!(
+                    "BUFDATA-DIAG #{} ARRAY_BUFFER size={} floats={:?}",
+                    bn,
+                    size,
+                    floats
+                );
             }
         }
         let binding = match target {
@@ -1401,6 +1546,11 @@ fn glBufferData(
                 .cast()
         };
         gles.BufferData(target, size as HostGLsizeiptr, data, usage);
+        let error = gles.GetError();
+        if error != gles11::NO_ERROR {
+            return Err(error);
+        }
+        objects.data(gles, mem, buffer, size, guest_data);
         if bound_buffer > 0 && size >= 0 {
             crate::gles::perf_overlay::record_gl_buffer_allocation(
                 shadow.resource_group_token,
@@ -1408,6 +1558,7 @@ fn glBufferData(
                 size as u64,
             );
         }
+        Ok(())
     })
 }
 fn glBufferSubData(
@@ -1418,7 +1569,10 @@ fn glBufferSubData(
     data: ConstPtr<GLvoid>,
 ) {
     let trace_draws = trace_gl_draws_enabled(env);
-    with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+    with_ctx_mem_and_buffers(env, |gles, mem, shadow, objects| unsafe {
+        let buffer = buffer_mapping::binding(gles, target)?;
+        let range = objects.validate_sub_data(gles, target, buffer, offset, size)?;
+        let guest_data = data;
         debug_log_buffer_upload(gles, mem, "BufferSubData", target, offset, size, data);
         if trace_draws && target == ARRAY_BUFFER && !data.is_null() {
             let mut bound: GLint = 0;
@@ -1450,7 +1604,19 @@ fn glBufferSubData(
             mem.ptr_at(data.cast::<u8>(), size.try_into().unwrap())
                 .cast()
         };
-        gles.BufferSubData(target, offset as HostGLintptr, size as HostGLsizeiptr, data)
+        gles.BufferSubData(target, offset as HostGLintptr, size as HostGLsizeiptr, data);
+        let error = gles.GetError();
+        if error != gles11::NO_ERROR {
+            return Err(error);
+        }
+        if !guest_data.is_null() {
+            objects.sub_data(
+                buffer,
+                range.start,
+                mem.bytes_at(guest_data.cast(), size as GuestUSize),
+            );
+        }
+        Ok(())
     })
 }
 
@@ -1761,16 +1927,10 @@ fn glCompressedTexSubImage2D(
             }
         };
         let bound_texture = current_bound_texture(gles, target);
-        let texture_level = bound_texture
-            .and_then(|texture| shadow.pvrtc_texture_level(target, texture, level));
-        if pvrtc_subimage_matches_level(
-            texture_level,
-            xoffset,
-            yoffset,
-            width,
-            height,
-            format,
-        ) && !data.is_null()
+        let texture_level =
+            bound_texture.and_then(|texture| shadow.pvrtc_texture_level(target, texture, level));
+        if pvrtc_subimage_matches_level(texture_level, xoffset, yoffset, width, height, format)
+            && !data.is_null()
             && crate::gles::util::pvrtc_payload_size(format, width, height)
                 == Some(image_size_usize)
         {
@@ -2019,32 +2179,145 @@ fn glResolveMultisampleFramebufferAPPLE(env: &mut Environment) {
         gles.ResolveMultisampleFramebufferAPPLE()
     })
 }
+enum FramebufferHint {
+    Discard,
+    Invalidate,
+    Region(GLint, GLint, GLsizei, GLsizei),
+}
+
+/// EXT_discard_framebuffer and ES3 invalidation share the default framebuffer
+/// enums (COLOR, DEPTH, STENCIL) and named attachment enums. EXT accepts only
+/// FRAMEBUFFER and COLOR_ATTACHMENT0, DEPTH_ATTACHMENT or STENCIL_ATTACHMENT
+/// for a named framebuffer.
+fn framebuffer_hint(
+    env: &mut Environment,
+    hint: FramebufferHint,
+    target: GLenum,
+    count: GLsizei,
+    attachments: ConstPtr<GLenum>,
+) {
+    use crate::gles::gles30_raw as gl;
+    with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+        let ext = matches!(hint, FramebufferHint::Discard);
+        if target != gl::FRAMEBUFFER
+            && (ext || !matches!(target, gl::READ_FRAMEBUFFER | gl::DRAW_FRAMEBUFFER))
+        {
+            shadow.record_error(gl::INVALID_ENUM);
+            return;
+        }
+        let Some(len) = u32::try_from(count).ok().and_then(|n| n.checked_mul(4)) else {
+            shadow.record_error(gl::INVALID_VALUE);
+            return;
+        };
+        if (len != 0 && attachments.is_null())
+            || matches!(hint, FramebufferHint::Region(_, _, w, h) if w < 0 || h < 0)
+        {
+            shadow.record_error(gl::INVALID_VALUE);
+            return;
+        }
+        if count == 0 {
+            return;
+        }
+        let bytes = mem.bytes_at(attachments.cast(), len);
+        let pointer = bytes.as_ptr().cast();
+
+        // GL_EXT_discard_framebuffer is only a bandwidth hint, and honouring it
+        // costs correctness rather than saving work: the guest's attachments
+        // don't map one-to-one onto the host's, so the host throws away tiles
+        // the guest still samples later in the frame. Minecraft: Pocket Edition
+        // goes black as soon as the hint is forwarded. Accept the call (the
+        // validation above still reports the same errors) and drop the hint,
+        // exactly like a host without the extension.
+        if ext {
+            return;
+        }
+        let extension_attachment = |a| {
+            matches!(
+                a,
+                gl::COLOR
+                    | gl::DEPTH
+                    | gl::STENCIL
+                    | gl::COLOR_ATTACHMENT0
+                    | gl::DEPTH_ATTACHMENT
+                    | gl::STENCIL_ATTACHMENT
+            )
+        };
+        let enums = || {
+            bytes
+                .chunks_exact(4)
+                .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        };
+        if ext && !enums().all(extension_attachment) {
+            shadow.record_error(gl::INVALID_ENUM);
+            return;
+        }
+        if gles.supports_framebuffer_invalidation() {
+            match hint {
+                FramebufferHint::Region(x, y, w, h) => {
+                    gles.InvalidateSubFramebuffer(target, count, pointer, x, y, w, h)
+                }
+                _ => gles.InvalidateFramebuffer(target, count, pointer),
+            }
+            return;
+        }
+
+        // Validate even on drivers where the hint itself can be ignored.
+        let mut framebuffer = 0;
+        let binding = if target == gl::READ_FRAMEBUFFER && gles.is_es3() {
+            gl::READ_FRAMEBUFFER_BINDING
+        } else {
+            gl::FRAMEBUFFER_BINDING
+        };
+        gles.GetIntegerv(binding, &mut framebuffer);
+        let mut ext_compatible = true;
+        for attachment in enums() {
+            let default_buffer = matches!(attachment, gl::COLOR | gl::DEPTH | gl::STENCIL);
+            if default_buffer != (framebuffer == 0) {
+                shadow.record_error(gl::INVALID_ENUM);
+                return;
+            }
+            if extension_attachment(attachment) {
+                continue;
+            }
+            ext_compatible = false;
+            if attachment == gl::DEPTH_STENCIL_ATTACHMENT {
+                continue;
+            }
+            if (gl::COLOR_ATTACHMENT0..=gl::COLOR_ATTACHMENT31).contains(&attachment) {
+                let mut max_colors = 1;
+                if gles.is_es3() {
+                    gles.GetIntegerv(gl::MAX_COLOR_ATTACHMENTS, &mut max_colors);
+                }
+                if attachment - gl::COLOR_ATTACHMENT0 >= max_colors as u32 {
+                    shadow.record_error(gl::INVALID_OPERATION);
+                    return;
+                }
+            } else {
+                shadow.record_error(gl::INVALID_ENUM);
+                return;
+            }
+        }
+        // A whole-framebuffer discard cannot implement a subrectangle or a
+        // separately bound read framebuffer. The EXT call itself is not
+        // forwarded (see the `ext` early return above), so there is nothing
+        // to do here for a compatible ES3 invalidation either.
+        let _ = ext_compatible;
+    });
+}
+
 fn glDiscardFramebufferEXT(
     env: &mut Environment,
     target: GLenum,
-    numAttachments: GLsizei,
+    num_attachments: GLsizei,
     attachments: ConstPtr<GLenum>,
 ) {
-    // GL_EXT_discard_framebuffer is a bandwidth hint. On tile-based GPUs
-    // (ARM Mali, Qualcomm Adreno, PowerVR) honouring it lets the driver skip
-    // writing tile memory back to system RAM at the end of the frame. The
-    // guest attachment enums (GL_COLOR_EXT / GL_DEPTH_EXT / GL_STENCIL_EXT)
-    // share their values with the host extension, so forward them unchanged.
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        // Discarding is only a bandwidth hint; on backends without
-        // GL_EXT_discard_framebuffer there is nothing to forward, and asking
-        // anyway would log an "unimplemented GLES API" warning per frame.
-        if !gles.discard_ext_supported() {
-            return;
-        }
-        let n = numAttachments.max(0) as GuestUSize;
-        let ptr = if n == 0 || attachments.is_null() {
-            std::ptr::null()
-        } else {
-            mem.bytes_at(attachments.cast(), n * 4).as_ptr().cast()
-        };
-        gles.DiscardFramebufferEXT(target, numAttachments, ptr);
-    });
+    framebuffer_hint(
+        env,
+        FramebufferHint::Discard,
+        target,
+        num_attachments,
+        attachments,
+    );
 }
 
 /// `glPushGroupMarkerEXT` — debug marker from `GL_EXT_debug_marker`.
@@ -2056,6 +2329,12 @@ fn glPushGroupMarkerEXT(_env: &mut Environment, _length: GLsizei, _marker: Const
 /// `glPopGroupMarkerEXT` — debug marker from `GL_EXT_debug_marker`.
 /// No-op on hosts that don't expose the extension.
 fn glPopGroupMarkerEXT(_env: &mut Environment) {
+    // Debug markers are hints; safe to ignore.
+}
+
+/// `glInsertEventMarkerEXT` — event marker from `GL_EXT_debug_marker`.
+/// No-op: it only labels the frame for GPU debuggers.
+fn glInsertEventMarkerEXT(_env: &mut Environment, _length: GLsizei, _marker: ConstPtr<u8>) {
     // Debug markers are hints; safe to ignore.
 }
 
@@ -2103,7 +2382,10 @@ fn glDeleteVertexArraysOES(env: &mut Environment, n: GLsizei, arrays: ConstPtr<G
         let count = n as GuestUSize;
         if gles.supports_vao_oes() {
             let slice = mem.bytes_at(arrays.cast(), count * 4);
-            for array in slice.chunks_exact(4).map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap())) {
+            for array in slice
+                .chunks_exact(4)
+                .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
+            {
                 if array == shadow.current_vertex_array {
                     shadow.current_vertex_array = 0;
                     shadow.invalidate_vao_state();
@@ -2196,11 +2478,22 @@ fn glWeightPointerOES(
 }
 fn glGetBufferPointervOES(
     env: &mut Environment,
-    _target: GLenum,
-    _pname: GLenum,
+    target: GLenum,
+    pname: GLenum,
     params: MutPtr<ConstVoidPtr>,
 ) {
-    env.mem.write(params, Ptr::null());
+    with_ctx_mem_and_buffers(env, |gles, mem, _shadow, objects| {
+        let buffer = buffer_mapping::binding(gles, target)?;
+        if pname != 0x88bd {
+            // GL_BUFFER_MAP_POINTER[_OES]
+            return Err(gles11::INVALID_ENUM);
+        }
+        let pointer = objects
+            .mapping(buffer)
+            .map_or(Ptr::null(), |m| m.guest.cast_const());
+        mem.write(params, pointer);
+        Ok(())
+    });
 }
 
 /// Guard against a whole-emulator crash caused by enabled *client-side* vertex
@@ -2294,6 +2587,93 @@ unsafe fn guard_client_vertex_arrays(
 // Keep the opt-in draw diagnostics bounded for long-running games.
 const DRAW_TRACE_INITIAL_LIMIT: u32 = 12;
 const DRAW_TRACE_LARGE_LIMIT: u32 = 128;
+/// Pointer setters specify storage; they must not change client-array enable
+/// bits. Guard undefined NULL client reads only for the duration of a draw,
+/// using the tracked state instead of querying the mobile driver per array.
+/// https://registry.khronos.org/OpenGL-Refpages/es1.1/xhtml/glVertexPointer.xml
+#[derive(Default)]
+struct NativeClientArraysGuard {
+    fixed: u8,
+    tex_coords: u8,
+    client_unit: usize,
+}
+
+const GUARDED_FIXED_ARRAYS: [FixedArray; 5] = [
+    FixedArray::Normal,
+    FixedArray::Color,
+    FixedArray::PointSize,
+    FixedArray::MatrixIndex,
+    FixedArray::Weight,
+];
+
+fn has_unbacked_client_storage(state: &software_vao::ArrayState) -> bool {
+    state.enabled && state.pointer.buffer == 0 && state.pointer.pointer == 0
+}
+
+unsafe fn guard_native_client_arrays(
+    gles: &mut dyn GLES,
+    shadow: &GLShadowState,
+) -> Option<NativeClientArraysGuard> {
+    let mut guard = NativeClientArraysGuard::default();
+    if !gles.is_native_es1() {
+        return Some(guard);
+    }
+    let state = &shadow.vertex_array_state;
+    if has_unbacked_client_storage(state.fixed(FixedArray::Vertex)) {
+        log_once!("Skipping draw with an enabled NULL vertex array and no VBO");
+        return None;
+    }
+    guard.client_unit = shadow.client_active_texture;
+    for (index, &array) in GUARDED_FIXED_ARRAYS.iter().enumerate() {
+        if has_unbacked_client_storage(state.fixed(array)) {
+            gles.DisableClientState(array.client_state());
+            guard.fixed |= 1 << index;
+        }
+    }
+    for unit in 0..software_vao::MAX_TEXTURE_UNITS {
+        if has_unbacked_client_storage(state.tex_coord(unit).unwrap()) {
+            gles.ClientActiveTexture(gles11::TEXTURE0 + unit as GLenum);
+            gles.DisableClientState(gles11::TEXTURE_COORD_ARRAY);
+            guard.tex_coords |= 1 << unit;
+        }
+    }
+    if guard.tex_coords != 0 {
+        gles.ClientActiveTexture(gles11::TEXTURE0 + guard.client_unit as GLenum);
+    }
+    Some(guard)
+}
+
+impl NativeClientArraysGuard {
+    unsafe fn restore(self, gles: &mut dyn GLES) {
+        for (index, &array) in GUARDED_FIXED_ARRAYS.iter().enumerate() {
+            if self.fixed & (1 << index) != 0 {
+                gles.EnableClientState(array.client_state());
+            }
+        }
+        for unit in 0..software_vao::MAX_TEXTURE_UNITS {
+            if self.tex_coords & (1 << unit) != 0 {
+                gles.ClientActiveTexture(gles11::TEXTURE0 + unit as GLenum);
+                gles.EnableClientState(gles11::TEXTURE_COORD_ARRAY);
+            }
+        }
+        if self.tex_coords != 0 {
+            gles.ClientActiveTexture(gles11::TEXTURE0 + self.client_unit as GLenum);
+        }
+    }
+}
+
+/// Valid primitive modes for GLES1/2 draw calls. A guest passing anything else
+/// would raise GL_INVALID_ENUM (0x500) on the host driver; we filter those
+/// draws out with a one-time warning instead of feeding the driver garbage.
+const VALID_DRAW_MODES: [GLenum; 7] = [
+    0x0000, // GL_POINTS
+    0x0001, // GL_LINES
+    0x0002, // GL_LINE_LOOP
+    0x0003, // GL_LINE_STRIP
+    0x0004, // GL_TRIANGLES
+    0x0005, // GL_TRIANGLE_STRIP
+    0x0006, // GL_TRIANGLE_FAN
+];
 
 fn should_trace_draw(draw_index: u32, count: GLsizei, large_draw_index: Option<u32>) -> bool {
     draw_index < DRAW_TRACE_INITIAL_LIMIT
@@ -2390,9 +2770,8 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
             static COUNT: AtomicU32 = AtomicU32::new(0);
             static LARGE_COUNT: AtomicU32 = AtomicU32::new(0);
             let n = COUNT.fetch_add(1, Ordering::Relaxed);
-            let log_large = n >= 120
-                && count > 12
-                && LARGE_COUNT.fetch_add(1, Ordering::Relaxed) < 256;
+            let log_large =
+                n >= 120 && count > 12 && LARGE_COUNT.fetch_add(1, Ordering::Relaxed) < 256;
             if n < 120 || log_large {
                 log!(
                     "[POTATO RENDER TRACE] glDrawArrays #{} mode=0x{:x} first={} count={}",
@@ -2505,7 +2884,10 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
                                 }) {
                                     let rd = |o: usize| {
                                         f32::from_le_bytes([
-                                            bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3],
+                                            bytes[o],
+                                            bytes[o + 1],
+                                            bytes[o + 2],
+                                            bytes[o + 3],
                                         ])
                                     };
                                     tc.push_str(&format!(" ({:.4},{:.4})", rd(base), rd(base + 4)));
@@ -2513,7 +2895,13 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
                                     tc.push_str(" (oob)");
                                 }
                             }
-                            log!("  DRAW-TC vbo={} off={} stride={} tc:{}", vbo, off, stride, tc);
+                            log!(
+                                "  DRAW-TC vbo={} off={} stride={} tc:{}",
+                                vbo,
+                                off,
+                                stride,
+                                tc
+                            );
                         } else {
                             log!("  DRAW-TC vbo={} not in cache", vbo);
                         }
@@ -2521,6 +2909,9 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
                 }
             }
         }
+        let Some(native_arrays) = guard_native_client_arrays(gles, shadow) else {
+            return;
+        };
         let disabled_arrays = guard_client_vertex_arrays(gles, mem, shadow);
         let fog_state_backup = clamp_fog_state_values(gles, shadow);
         if crate::env_flag_cached!("TOUCHHLE_POTATO_NATIVE_GLES2_PC_STATE") {
@@ -2541,35 +2932,43 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
         crate::gles::perf_overlay::record_draw();
         gles.DrawArrays(mode, first, count);
         restore_fog_state_values(gles, fog_state_backup);
+        native_arrays.restore(gles);
         for index in disabled_arrays {
             gles.EnableVertexAttribArray(index);
         }
     })
 }
 
-/// One-shot state dump at the first larger indexed draw, gated by
-/// `TOUCHHLE_DEBUG_ES2_DRAW`. Helps diagnose "render loop alive but
-/// renderbuffer stays black" situations.
+/// Bounded state dump for each program, gated by `TOUCHHLE_DEBUG_ES2_DRAW`.
+/// Sampling more than the first program includes lit meshes as well as UI.
 unsafe fn log_es2_draw_state_once(gles: &mut dyn GLES, shadow: &GLShadowState, mem: &Mem) {
-    if !crate::env_flag_cached!("TOUCHHLE_DEBUG_ES2_DRAW") {
+    if !trace_debug_draw_enabled() || !gles.is_es2() {
         return;
     }
-    static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    let mut fbo: GLint = 0;
-    gles.GetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &mut fbo);
     let mut program: GLint = 0;
     gles.GetIntegerv(0x8B8D /* GL_CURRENT_PROGRAM */, &mut program);
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(usize, GLint)>>> =
+        std::sync::OnceLock::new();
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap();
+    if program == 0 || seen.len() >= 64 || !seen.insert((shadow.resource_group_token, program)) {
+        return;
+    }
+    drop(seen);
+    let mut fbo: GLint = 0;
+    gles.GetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, &mut fbo);
     let mut tex: GLint = 0;
     gles.GetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &mut tex);
     let mut arr_buf: GLint = 0;
     gles.GetIntegerv(0x8894 /* GL_ARRAY_BUFFER_BINDING */, &mut arr_buf);
     let mut elem_buf: GLint = 0;
-    gles.GetIntegerv(0x8895 /* GL_ELEMENT_ARRAY_BUFFER_BINDING */, &mut elem_buf);
+    gles.GetIntegerv(
+        0x8895, /* GL_ELEMENT_ARRAY_BUFFER_BINDING */
+        &mut elem_buf,
+    );
     let mut viewport = [0 as GLint; 4];
     gles.GetIntegerv(0x0BA2 /* GL_VIEWPORT */, viewport.as_mut_ptr());
+    let mut scissor = [0 as GLint; 4];
+    gles.GetIntegerv(0x0C10 /* GL_SCISSOR_BOX */, scissor.as_mut_ptr());
     let mut rb: GLint = 0;
     gles.GetIntegerv(0x8CA7 /* GL_RENDERBUFFER_BINDING */, &mut rb);
     let status = gles.CheckFramebufferStatus(0x8D40 /* GL_FRAMEBUFFER */);
@@ -2581,14 +2980,18 @@ unsafe fn log_es2_draw_state_once(gles: &mut dyn GLES, shadow: &GLShadowState, m
         err = gles.GetError();
     }
     let mut color_mask = [0u8; 4];
-    gles.GetBooleanv(0x0C23 /* GL_COLOR_WRITEMASK */, color_mask.as_mut_ptr());
-    let states = [0x0BE2, 0x0B71, 0x0B44, 0x0C11, 0x0B90]
-        .map(|cap| gles.IsEnabled(cap) != 0);
+    gles.GetBooleanv(
+        0x0C23, /* GL_COLOR_WRITEMASK */
+        color_mask.as_mut_ptr(),
+    );
+    let states = [0x0BE2, 0x0B71, 0x0B44, 0x0C11, 0x0B90].map(|cap| gles.IsEnabled(cap) != 0);
     let mut attribs = Vec::new();
     for name in ["a_position", "a_texCoord", "a_color"] {
         let name_c = std::ffi::CString::new(name).unwrap();
         let loc = gles.GetAttribLocation(program as GLuint, name_c.as_ptr());
-        if loc < 0 { continue; }
+        if loc < 0 {
+            continue;
+        }
         let i = loc as GLuint;
         let mut enabled = 0;
         let mut size = 0;
@@ -2602,13 +3005,33 @@ unsafe fn log_es2_draw_state_once(gles: &mut dyn GLES, shadow: &GLShadowState, m
         gles.GetVertexAttribiv(i, 0x8624, &mut stride);
         gles.GetVertexAttribiv(i, 0x889F, &mut buffer);
         gles.GetVertexAttribPointerv(i, 0x8645, &mut ptr);
-        let first = if buffer == 0 && type_ as u32 == 0x1406 && !ptr.is_null() && mem.is_host_ptr_in_guest_mem(ptr) {
+        let first = if buffer == 0
+            && type_ as u32 == 0x1406
+            && !ptr.is_null()
+            && mem.is_host_ptr_in_guest_mem(ptr)
+        {
             Some(std::slice::from_raw_parts(ptr.cast::<f32>(), (size as usize).min(4)).to_vec())
-        } else { None };
-        attribs.push((name, loc, enabled, size, type_, stride, buffer, ptr as usize, first));
+        } else {
+            None
+        };
+        attribs.push((
+            name,
+            loc,
+            enabled,
+            size,
+            type_,
+            stride,
+            buffer,
+            ptr as usize,
+            first,
+        ));
     }
     let mut active_count = 0;
-    gles.GetProgramiv(program as GLuint, 0x8B89 /* GL_ACTIVE_ATTRIBUTES */, &mut active_count);
+    gles.GetProgramiv(
+        program as GLuint,
+        0x8B89, /* GL_ACTIVE_ATTRIBUTES */
+        &mut active_count,
+    );
     let mut active_attribs = Vec::new();
     for index in 0..active_count.clamp(0, 32) as GLuint {
         let mut name = [0_u8; 128];
@@ -2625,34 +3048,102 @@ unsafe fn log_es2_draw_state_once(gles: &mut dyn GLES, shadow: &GLShadowState, m
             name.as_mut_ptr().cast(),
         );
         let used = length.clamp(0, name.len() as GLsizei) as usize;
-        active_attribs.push((String::from_utf8_lossy(&name[..used]).into_owned(), size, type_));
+        let c_name = std::ffi::CString::new(&name[..used]).unwrap();
+        let location = gles.GetAttribLocation(program as GLuint, c_name.as_ptr());
+        let mut current = [0.0_f32; 4];
+        if location >= 0 {
+            gles.GetVertexAttribfv(location as GLuint, 0x8626, current.as_mut_ptr());
+        }
+        active_attribs.push((
+            String::from_utf8_lossy(&name[..used]).into_owned(),
+            size,
+            type_,
+            location,
+            current,
+        ));
     }
     let mut enabled_attribs = Vec::new();
     let mut max_attribs: GLint = 0;
     gles.GetIntegerv(0x8869 /* GL_MAX_VERTEX_ATTRIBS */, &mut max_attribs);
     for index in 0..max_attribs.clamp(0, 32) as GLuint {
         let mut enabled = 0;
-        gles.GetVertexAttribiv(index, 0x8622 /* GL_VERTEX_ATTRIB_ARRAY_ENABLED */, &mut enabled);
-        if enabled == 0 { continue; }
+        gles.GetVertexAttribiv(
+            index,
+            0x8622, /* GL_VERTEX_ATTRIB_ARRAY_ENABLED */
+            &mut enabled,
+        );
+        if enabled == 0 {
+            continue;
+        }
         let mut size = 0;
         let mut type_ = 0;
+        let mut normalized = 0;
         let mut stride = 0;
         let mut buffer = 0;
         let mut ptr: *mut GLvoid = std::ptr::null_mut();
-        gles.GetVertexAttribiv(index, 0x8623 /* GL_VERTEX_ATTRIB_ARRAY_SIZE */, &mut size);
-        gles.GetVertexAttribiv(index, 0x8625 /* GL_VERTEX_ATTRIB_ARRAY_TYPE */, &mut type_);
-        gles.GetVertexAttribiv(index, 0x8624 /* GL_VERTEX_ATTRIB_ARRAY_STRIDE */, &mut stride);
-        gles.GetVertexAttribiv(index, 0x889F /* GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */, &mut buffer);
-        gles.GetVertexAttribPointerv(index, 0x8645 /* GL_VERTEX_ATTRIB_ARRAY_POINTER */, &mut ptr);
-        let first = if buffer == 0 && type_ as u32 == 0x1406 && !ptr.is_null() && mem.is_host_ptr_in_guest_mem(ptr) {
+        gles.GetVertexAttribiv(
+            index, 0x8623, /* GL_VERTEX_ATTRIB_ARRAY_SIZE */
+            &mut size,
+        );
+        gles.GetVertexAttribiv(
+            index, 0x8625, /* GL_VERTEX_ATTRIB_ARRAY_TYPE */
+            &mut type_,
+        );
+        gles.GetVertexAttribiv(index, 0x886A, &mut normalized);
+        gles.GetVertexAttribiv(
+            index,
+            0x8624, /* GL_VERTEX_ATTRIB_ARRAY_STRIDE */
+            &mut stride,
+        );
+        gles.GetVertexAttribiv(
+            index,
+            0x889F, /* GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */
+            &mut buffer,
+        );
+        gles.GetVertexAttribPointerv(
+            index, 0x8645, /* GL_VERTEX_ATTRIB_ARRAY_POINTER */
+            &mut ptr,
+        );
+        let first = if buffer == 0
+            && type_ as u32 == 0x1406
+            && !ptr.is_null()
+            && mem.is_host_ptr_in_guest_mem(ptr)
+        {
             Some(std::slice::from_raw_parts(ptr.cast::<f32>(), (size as usize).min(4)).to_vec())
-        } else { None };
-        enabled_attribs.push((index, size, type_, stride, buffer, ptr as usize, first));
+        } else {
+            None
+        };
+        let buffer_sample = if buffer > 0 {
+            let cache = diag_buffer_cache().lock().unwrap();
+            cache.get(&(shadow.resource_group_token, buffer as GLuint)).and_then(|bytes| {
+                bytes
+                    .get(ptr as usize..(ptr as usize).saturating_add(16))
+                    .map(|bytes| format!("{:02x?}", bytes))
+            })
+        } else {
+            None
+        };
+        enabled_attribs.push((
+            index,
+            size,
+            type_,
+            normalized,
+            stride,
+            buffer,
+            ptr as usize,
+            first,
+            buffer_sample,
+        ));
     }
     let mut active_uniform_count: GLint = 0;
-    gles.GetProgramiv(program as GLuint, 0x8B86 /* GL_ACTIVE_UNIFORMS */, &mut active_uniform_count);
+    gles.GetProgramiv(
+        program as GLuint,
+        0x8B86, /* GL_ACTIVE_UNIFORMS */
+        &mut active_uniform_count,
+    );
     let mut active_uniforms = Vec::new();
-    for index in 0..active_uniform_count.clamp(0, 32) as GLuint {
+    let mut samplers = Vec::new();
+    for index in 0..active_uniform_count.clamp(0, 128) as GLuint {
         let mut name = [0_u8; 128];
         let mut length: GLsizei = 0;
         let mut size: GLint = 0;
@@ -2686,11 +3177,40 @@ unsafe fn log_es2_draw_state_once(gles: &mut dyn GLES, shadow: &GLShadowState, m
                 _ => 1,
             };
             format!("{:?}", &value[..components])
+        } else if matches!(type_, 0x8B5E | 0x8B60) {
+            let mut unit = 0;
+            gles.GetUniformiv(program as GLuint, location, &mut unit);
+            samplers.push((uniform_name.clone(), unit, type_));
+            format!("unit={}", unit)
         } else {
             "non-float uniform".to_string()
         };
         active_uniforms.push((uniform_name, size, type_, location, value));
     }
+    let mut active_texture = 0;
+    gles.GetIntegerv(0x84E0 /* GL_ACTIVE_TEXTURE */, &mut active_texture);
+    let mut textures = Vec::new();
+    for (name, unit, type_) in samplers {
+        if !(0..32).contains(&unit) {
+            continue;
+        }
+        gles.ActiveTexture(gles11::TEXTURE0 + unit as GLenum);
+        let target = if type_ == 0x8B60 {
+            TEXTURE_CUBE_MAP
+        } else {
+            gles11::TEXTURE_2D
+        };
+        let binding = current_bound_texture(gles, target).unwrap_or(0);
+        let mut parameters = [0; 4];
+        for (pname, value) in [0x2801, 0x2800, 0x2802, 0x2803]
+            .into_iter()
+            .zip(&mut parameters)
+        {
+            gles.GetTexParameteriv(target, pname, value);
+        }
+        textures.push((name, unit, target, binding, parameters));
+    }
+    gles.ActiveTexture(active_texture as GLenum);
     let mut err = gles.GetError();
     while err != 0 && errs.len() < 16 {
         errs.push(err);
@@ -2698,8 +3218,8 @@ unsafe fn log_es2_draw_state_once(gles: &mut dyn GLES, shadow: &GLShadowState, m
     }
     log!(
         "ES2 draw state: fbo={} status={:#x} program={} texture={} \
-         array_buf={} elem_buf={} renderbuffer={} viewport={:?} color_mask={:?} states={:?} attribs={:?} \
-         active_count={} active_attribs={:?} enabled_attribs={:?} active_uniform_count={} active_uniforms={:?} generic_attribs_used={} err={:?}",
+         array_buf={} elem_buf={} renderbuffer={} viewport={:?} scissor={:?} color_mask={:?} states={:?} attribs={:?} \
+         active_count={} active_attribs={:?} enabled_attribs={:?} active_uniform_count={} active_uniforms={:?} textures={:?} generic_attribs_used={} err={:?}",
         fbo,
         status,
         program,
@@ -2708,6 +3228,7 @@ unsafe fn log_es2_draw_state_once(gles: &mut dyn GLES, shadow: &GLShadowState, m
         elem_buf,
         rb,
         viewport,
+        scissor,
         color_mask,
         states,
         attribs,
@@ -2716,6 +3237,7 @@ unsafe fn log_es2_draw_state_once(gles: &mut dyn GLES, shadow: &GLShadowState, m
         enabled_attribs,
         active_uniform_count,
         active_uniforms,
+        textures,
         shadow.generic_attribs_used,
         errs,
     );
@@ -2788,6 +3310,43 @@ unsafe fn log_indexed_draw_trace(
     );
 }
 
+unsafe fn trace_native_draw_state(gles: &mut dyn GLES, shadow: &GLShadowState) {
+    if !gles.is_native_es1() || !crate::env_flag_cached!("TOUCHHLE_TRACE_NATIVE_GL_STATE") {
+        return;
+    }
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static DRAWS: AtomicU32 = AtomicU32::new(0);
+    let draw = DRAWS.fetch_add(1, Ordering::Relaxed);
+    if !matches!(draw, 0 | 100 | 1000 | 5000 | 10000 | 20000 | 40000) {
+        return;
+    }
+    let mut modelview = [0.0; 16];
+    let mut projection = [0.0; 16];
+    let mut colour = [0.0; 4];
+    let mut viewport = [0; 4];
+    let mut colour_mask = [0; 4];
+    gles.GetFloatv(gles11::MODELVIEW_MATRIX, modelview.as_mut_ptr());
+    gles.GetFloatv(gles11::PROJECTION_MATRIX, projection.as_mut_ptr());
+    gles.GetFloatv(gles11::CURRENT_COLOR, colour.as_mut_ptr());
+    gles.GetIntegerv(gles11::VIEWPORT, viewport.as_mut_ptr());
+    gles.GetBooleanv(gles11::COLOR_WRITEMASK, colour_mask.as_mut_ptr());
+    let states = [
+        gles11::VERTEX_ARRAY,
+        gles11::COLOR_ARRAY,
+        gles11::TEXTURE_COORD_ARRAY,
+        gles11::TEXTURE_2D,
+        gles11::LIGHTING,
+        gles11::ALPHA_TEST,
+        gles11::DEPTH_TEST,
+        gles11::CULL_FACE,
+        gles11::SCISSOR_TEST,
+        gles11::BLEND,
+    ]
+    .map(|cap| (cap, gles.IsEnabled(cap)));
+    log!("Native draw #{}: viewport={:?} colour={:?} mask={:?} states={:?} arrays={:?} modelview={:?} projection={:?}",
+        draw, viewport, colour, colour_mask, states, shadow.vertex_array_state, modelview, projection);
+}
+
 fn glDrawElements(
     env: &mut Environment,
     mode: GLenum,
@@ -2810,9 +3369,8 @@ fn glDrawElements(
             static COUNT: AtomicU32 = AtomicU32::new(0);
             static LARGE_COUNT: AtomicU32 = AtomicU32::new(0);
             let n = COUNT.fetch_add(1, Ordering::Relaxed);
-            let log_large = n >= 160
-                && count > 3
-                && LARGE_COUNT.fetch_add(1, Ordering::Relaxed) < 256;
+            let log_large =
+                n >= 160 && count > 3 && LARGE_COUNT.fetch_add(1, Ordering::Relaxed) < 256;
             if n < 160 || log_large {
                 log!(
                     "[POTATO RENDER TRACE] glDrawElements #{} mode=0x{:x} count={} type=0x{:x} indices=0x{:x}",
@@ -2833,14 +3391,7 @@ fn glDrawElements(
             );
             return;
         }
-        if count > 3 && crate::env_flag_cached!("TOUCHHLE_DEBUG_ES2_DRAW") {
-            log!(
-                "ES2 first larger indexed draw: mode=0x{:x} count={} type=0x{:x} indices=0x{:x}",
-                mode,
-                count,
-                type_,
-                indices.to_bits()
-            );
+        if count > 3 && trace_debug_draw_enabled() {
             log_es2_draw_state_once(gles, shadow, mem);
         }
         if trace_draws {
@@ -2854,6 +3405,9 @@ fn glDrawElements(
                 log_indexed_draw_trace(gles, draw_index, native_es1, mode, count, type_, indices);
             }
         }
+        let Some(native_arrays) = guard_native_client_arrays(gles, shadow) else {
+            return;
+        };
         let disabled_arrays = guard_client_vertex_arrays(gles, mem, shadow);
         let fog_state_backup = clamp_fog_state_values(gles, shadow);
         if crate::env_flag_cached!("TOUCHHLE_POTATO_NATIVE_GLES2_PC_STATE") {
@@ -2873,10 +3427,12 @@ fn glDrawElements(
 
         let indices =
             translate_pointer_or_offset_to_host(gles, mem, shadow, indices, ELEMENT_ARRAY_BUFFER);
+        trace_native_draw_state(gles, shadow);
         crate::gles::perf_overlay::record_draw();
         gles.DrawElements(mode, count, type_, indices);
-        if count > 3 && crate::env_flag_cached!("TOUCHHLE_DEBUG_ES2_DRAW") {
-            static FB_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if count > 3 && trace_debug_draw_enabled() {
+            static FB_DUMPED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
             if !FB_DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 let mut vp = [0 as GLint; 4];
                 gles.GetIntegerv(0x0BA2 /* GL_VIEWPORT */, vp.as_mut_ptr());
@@ -2909,6 +3465,7 @@ fn glDrawElements(
             }
         }
         restore_fog_state_values(gles, fog_state_backup);
+        native_arrays.restore(gles);
         for index in disabled_arrays {
             gles.EnableVertexAttribArray(index);
         }
@@ -3189,10 +3746,7 @@ fn glDeleteTextures(env: &mut Environment, n: GLsizei, textures: ConstPtr<GLuint
         unsafe { gles.DeleteTextures(n, deleted.as_ptr()) };
         for texture in &deleted {
             shadow.forget_pvrtc_texture(*texture);
-            crate::gles::perf_overlay::delete_gl_texture(
-                shadow.resource_group_token,
-                *texture,
-            );
+            crate::gles::perf_overlay::delete_gl_texture(shadow.resource_group_token, *texture);
         }
     })
 }
@@ -3810,8 +4364,9 @@ fn glTexImage2D(
                 storage_size,
             );
         }
-        if crate::env_flag_cached!("TOUCHHLE_DEBUG_ES2_DRAW") {
-            static TEX_DUMP_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if trace_debug_draw_enabled() {
+            static TEX_DUMP_COUNT: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
             let n = TEX_DUMP_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 8 && !pixels.is_null() && level == 0 {
                 let tex_id = {
@@ -3933,29 +4488,6 @@ fn glCompressedTexImage2D(
         if let Some(texture) = bound_texture {
             shadow.forget_pvrtc_texture_level(target, texture, level);
         }
-        // Pre-flight: drain any sticky GL error left by the previous call
-        // (e.g. an oversized RGBA8 glTexImage2D on a strict Mali driver),
-        // so when we check post-upload below we can attribute a fresh error
-        // to *this* compressed upload only. Without this, every PVRTC /
-        // paletted upload that follows a failed glTexImage2D would report
-        // a misleading "compressed upload failed" on the very first call —
-        // that's exactly what was happening on Mali-G57 with Temple Run
-        // (HyperHLE log: 1024x1024 RGBA8 upload immediately followed by
-        // 256x256 PVRTC upload, both blamed on the PVRTC path).
-        let mut drained = 0u32;
-        loop {
-            let e = gles.GetError();
-            if e == 0 {
-                break;
-            }
-            drained += 1;
-            if drained > 16 {
-                // Pathological driver that won't clear; bail out instead of
-                // looping forever.
-                break;
-            }
-        }
-
         let image_size_usize = match usize::try_from(image_size) {
             Ok(size) => size,
             Err(_) => return,
@@ -3977,20 +4509,15 @@ fn glCompressedTexImage2D(
             mem.ptr_at(data.cast::<u8>(), image_size_usize as GuestUSize)
                 .cast()
         };
-        let is_pvrtc = matches!(
-            internalformat,
-            gles11::COMPRESSED_RGBA_PVRTC_2BPPV1_IMG
-                | gles11::COMPRESSED_RGBA_PVRTC_4BPPV1_IMG
-                | gles11::COMPRESSED_RGB_PVRTC_2BPPV1_IMG
-                | gles11::COMPRESSED_RGB_PVRTC_4BPPV1_IMG
-        );
+        let emulate_pvrtc = crate::gles::util::pvrtc_format_properties(internalformat).is_some()
+            && !gles.pvrtc_native();
         // PVRTC storage allocated with no data: desktop GL can't honour the
         // PVRTC internalformat, so our decode path uploads RGBA instead.
         // Mirror that for the allocate-only case by reserving RGBA storage of
         // the same dimensions (uninitialised), so the texture object is
         // complete and later CompressedTexSubImage2D updates have somewhere to
         // land. Without this the texture would be left in its default state.
-        if is_pvrtc && data_was_null && width > 0 && height > 0 {
+        if emulate_pvrtc && data_was_null && width > 0 && height > 0 {
             gles.TexImage2D(
                 target,
                 level,
@@ -4041,7 +4568,7 @@ fn glCompressedTexImage2D(
             }
             return;
         }
-        if is_pvrtc && !data.is_null() && image_size > 0 {
+        if emulate_pvrtc && !data.is_null() && image_size > 0 {
             let payload = std::slice::from_raw_parts(data.cast::<u8>(), image_size_usize);
             if crate::gles::try_decode_pvrtc(
                 gles,
@@ -4088,6 +4615,30 @@ fn glCompressedTexImage2D(
                 return;
             }
         }
+        // Pre-flight: drain any sticky GL error left by the previous call
+        // (e.g. an oversized RGBA8 glTexImage2D on a strict Mali driver),
+        // so when we check post-upload below we can attribute a fresh error
+        // to *this* compressed upload only. Without this, every PVRTC /
+        // paletted upload that follows a failed glTexImage2D would report
+        // a misleading "compressed upload failed" on the very first call —
+        // that's exactly what was happening on Mali-G57 with Temple Run
+        // (HyperHLE log: 1024x1024 RGBA8 upload immediately followed by
+        // 256x256 PVRTC upload, both blamed on the PVRTC path).
+        let mut drained = 0u32;
+        loop {
+            let e = gles.GetError();
+            if e == 0 {
+                break;
+            }
+            shadow.record_error(e);
+            drained += 1;
+            if drained > 16 {
+                // Pathological driver that won't clear; bail out instead of
+                // looping forever.
+                break;
+            }
+        }
+
         gles.CompressedTexImage2D(
             target,
             level,
@@ -4113,16 +4664,12 @@ fn glCompressedTexImage2D(
                     target,
                     texture,
                     level,
-                    compressed_texture_level_bytes(
-                        internalformat,
-                        width,
-                        height,
-                        image_size_usize,
-                    ),
+                    compressed_texture_level_bytes(internalformat, width, height, image_size_usize),
                 );
             }
         }
         if post_err != 0 {
+            shadow.record_error(post_err);
             use std::sync::atomic::{AtomicU64, Ordering};
             // Pack (internalformat << 32) | post_err into a single 64-bit
             // slot per "ever seen" entry; cap at 8 distinct entries.
@@ -4400,6 +4947,17 @@ fn glBindFramebufferOES(env: &mut Environment, target: GLenum, framebuffer: GLui
     })
 }
 fn glBindRenderbufferOES(env: &mut Environment, target: GLenum, renderbuffer: GLuint) {
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_NATIVE_GL_STATE") {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static BINDS: AtomicU32 = AtomicU32::new(0);
+        if BINDS.fetch_add(1, Ordering::Relaxed) < 16 {
+            log!(
+                "Guest glBindRenderbufferOES(target={:#x}, rb={:#x})",
+                target,
+                renderbuffer
+            );
+        }
+    }
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.BindRenderbufferOES(target, renderbuffer)
     })
@@ -4762,6 +5320,15 @@ fn glDeleteFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: Cons
     }
 }
 fn glDeleteRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: ConstPtr<GLuint>) {
+    if n < 0 {
+        with_ctx_and_mem(env, |gles, _| unsafe {
+            gles.DeleteRenderbuffersOES(n, std::ptr::null())
+        });
+        return;
+    }
+    let deleted = (0..n as GuestUSize)
+        .map(|i| env.mem.read(renderbuffers + i))
+        .collect::<Vec<_>>();
     with_ctx_mem_and_shadow(env, |gles, mem, shadow| {
         let n_usize: GuestUSize = n.try_into().unwrap();
         let renderbuffers = mem.ptr_at(renderbuffers, n_usize);
@@ -4772,7 +5339,8 @@ fn glDeleteRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: Co
             }
         }
         unsafe { gles.DeleteRenderbuffersOES(n, renderbuffers) }
-    })
+    });
+    super::eagl::forget_renderbuffer_drawables(env, &deleted);
 }
 fn glGenerateMipmapOES(env: &mut Environment, target: GLenum) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.GenerateMipmapOES(target) })
@@ -4826,7 +5394,11 @@ pub fn dump_rgb_ppm(
             }
         }
         _ => {
-            log!("dump_rgb_ppm: unsupported format=0x{:x} type=0x{:x}", format, type_);
+            log!(
+                "dump_rgb_ppm: unsupported format=0x{:x} type=0x{:x}",
+                format,
+                type_
+            );
             return;
         }
     }
@@ -4839,7 +5411,7 @@ pub fn dump_rgb_ppm(
     }
 }
 
-fn glBindFramebuffer(env: &mut Environment, target: GLenum, framebuffer: GLuint) {
+pub(crate) fn glBindFramebuffer(env: &mut Environment, target: GLenum, framebuffer: GLuint) {
     glBindFramebufferOES(env, target, framebuffer)
 }
 fn glBindRenderbuffer(env: &mut Environment, target: GLenum, renderbuffer: GLuint) {
@@ -4903,252 +5475,53 @@ fn glGenerateMipmap(env: &mut Environment, target: GLenum) {
     glGenerateMipmapOES(env, target)
 }
 
-fn _get_currently_bound_buffer_object_name(env: &mut Environment, target: GLenum) -> GLuint {
-    let binding = match target {
-        ARRAY_BUFFER => gles11::ARRAY_BUFFER_BINDING,
-        ELEMENT_ARRAY_BUFFER => ELEMENT_ARRAY_BUFFER_BINDING,
-        other => {
-            // Anything else is a malformed call from the guest. Real GL
-            // would set GL_INVALID_ENUM; we have nothing sensible to bind
-            // against so just report "no object bound" and continue.
-            log!(
-                "Warning: _get_currently_bound_buffer_object_name(): unsupported buffer target {:#x}; returning 0.",
-                other
-            );
-            return 0;
-        }
-    };
-    with_ctx_and_mem(env, |gles, _mem| unsafe {
-        let mut name: GLint = 0;
-        gles.GetIntegerv(binding, &mut name);
-        name as GLuint
-    })
-}
-
-fn _get_buffer_size(env: &mut Environment, target: GLenum) -> GLint {
-    with_ctx_and_mem(env, |gles, _mem| unsafe {
-        let mut size: GLint = 0;
-        gles.GetBufferParameteriv(target, gles11::BUFFER_SIZE, &mut size);
-        size
-    })
-}
-
 fn glGetBufferParameteriv(
     env: &mut Environment,
     target: GLenum,
     pname: GLenum,
     params: MutPtr<GLint>,
 ) {
-    let params = env.mem.ptr_at_mut(params, 1);
-    with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.GetBufferParameteriv(target, pname, params)
+    with_ctx_mem_and_buffers(env, |gles, mem, _shadow, objects| {
+        let buffer = buffer_mapping::binding(gles, target)?;
+        if let Some(value) = objects.parameter(buffer, pname) {
+            mem.write(params, value as GLint);
+        } else {
+            let params = mem.ptr_at_mut(params, 1);
+            unsafe { gles.GetBufferParameteriv(target, pname, params) };
+        }
+        Ok(())
+    });
+}
+
+fn glMapBufferOES(env: &mut Environment, target: GLenum, access: GLenum) -> MutPtr<GLvoid> {
+    with_ctx_mem_and_buffers(env, |gles, mem, _shadow, objects| {
+        objects.map_oes(gles, mem, target, access)
     })
 }
-fn glMapBufferOES(env: &mut Environment, target: GLenum, access: GLenum) -> MutPtr<GLvoid> {
-    // Real drivers accept the three buffer-access modes; only the target and
-    // the access value have to be legal. Returning nil for anything else (the
-    // previous behaviour) made the caller write vertex/index data through a
-    // NULL pointer, which is exactly the silent nil-page write flood seen in
-    // Asphalt 8's drift events. Accept the full set instead of WRITE_ONLY.
-    const READ_ONLY: GLenum = 0x88B8;
-    const READ_WRITE: GLenum = 0x88BA;
-    if !matches!(target, ARRAY_BUFFER | ELEMENT_ARRAY_BUFFER)
-        || !matches!(access, WRITE_ONLY_OES | READ_ONLY | READ_WRITE)
-    {
-        log!(
-            "Warning: glMapBufferOES(target={:#x}, access={:#x}) is not a supported \
-             combination; returning NULL. If the app then writes through it, expect \
-             nil-page writes.",
-            target,
-            access
-        );
-        return nil.cast();
-    }
-    // glMapBufferOES requires a current context (Apple: "An EAGLContext must
-    // be current on the thread before any GL calls"). Without one the call
-    // fails and glMapBufferOES returns NULL.
-    let Some(current_ctx) = *env
-        .framework_state
-        .opengles
-        .current_ctx_for_thread(env.current_thread)
-    else {
-        log!(
-            "Warning: glMapBufferOES on thread {} with no current EAGLContext; \
-             returning NULL.",
-            env.current_thread
-        );
-        return nil.cast();
-    };
-    let buffer_object_name = _get_currently_bound_buffer_object_name(env, target);
-    let buffer_size = match usize::try_from(_get_buffer_size(env, target)) {
-        Ok(size) if size > 0 => size,
-        _ => {
-            // GL_OES_mapbuffer: mapping succeeds only if the buffer has a
-            // data store; a buffer created with size 0 has none.
-            log!(
-                "Warning: glMapBufferOES(target={:#x}, access={:#x}) on buffer {} whose \
-                 data store is empty or unreadable; returning NULL.",
-                target,
-                access,
-                buffer_object_name
-            );
-            return nil.cast();
-        }
-    };
-    // The mapping the guest sees is a mirror in guest memory, uploaded to the
-    // buffer object by glUnmapBufferOES. The driver's own mapping is never
-    // held across a guest call, because the driver is free to invalidate it
-    // whenever the buffer is re-specified, re-mapped or deleted, and writing
-    // through the stale pointer afterwards corrupted the heap and killed the
-    // emulator with a SIGSEGV at a garbage address (Republique, Unity 4.5).
-    let guest_buffer: MutVoidPtr = env.mem.alloc(buffer_size as GuestUSize).cast();
-    // Mirror the buffer's current contents only when the app is allowed to
-    // read them. With GL_WRITE_ONLY_OES the contents are undefined until the
-    // app writes them, so the read would be pure overhead. Either way the
-    // map/copy/unmap happens here, with no guest code in between, so the
-    // driver pointer cannot outlive this function.
-    if access != WRITE_ONLY_OES {
-        let host_buffer = with_ctx_and_mem(env, |gles, _mem| unsafe {
-            gles.MapBufferOES(target, access)
-        });
-        if !host_buffer.is_null() {
-            unsafe {
-                env.mem
-                    .bytes_at_mut(guest_buffer.cast(), buffer_size as GuestUSize)
-                    .copy_from_slice(from_raw_parts(host_buffer as *const u8, buffer_size));
-            }
-            with_ctx_and_mem(env, |gles, _mem| unsafe {
-                gles.UnmapBufferOES(target);
-            });
-        }
-    }
-    let host_object = env.objc.borrow_mut::<EAGLContextHostObject>(current_ctx);
-    // Per the GL_OES_mapbuffer spec, calling glMapBufferOES while a buffer is
-    // already mapped is a GL_INVALID_OPERATION and returns NULL. Some apps
-    // (e.g. ZAS) accidentally re-map without unmapping first; the previous
-    // guest mirror is still owned by the guest, so we drop it and install the
-    // new one so the app can continue uploading data instead of crashing.
-    if let Some((stale_guest_buffer, _stale_host_ptr, _stale_size)) = host_object
-        .mapped_buffers
-        .remove(&(target, buffer_object_name))
-    {
-        log!(
-            "Warning: glMapBufferOES called on buffer {} that was already mapped; \
-             discarding the previous mapping (the previous pointer is no longer valid).",
-            buffer_object_name
-        );
-        env.mem.free(stale_guest_buffer);
-    }
-    host_object
-        .mapped_buffers
-        .insert((target, buffer_object_name), (guest_buffer, None, buffer_size));
-    guest_buffer
-}
-fn unmap_buffer(env: &mut Environment, target: GLenum, oes: bool) -> GLboolean {
+
+fn unmap_buffer(env: &mut Environment, target: GLenum, _oes: bool) -> GLboolean {
     let trace_draws = trace_gl_draws_enabled(env);
-    let buffer_object_name = _get_currently_bound_buffer_object_name(env, target);
-    let Some(current_ctx) = env
-        .framework_state
-        .opengles
-        .current_ctx_for_thread(env.current_thread)
-        .as_ref()
-        .copied()
-    else {
-        return gles11::FALSE;
-    };
-    let resource_group_token = env
-        .objc
-        .borrow::<EAGLContextHostObject>(current_ctx)
-        .shadow
-        .resource_group_token;
-    let mapping = env
-        .objc
-        .borrow_mut::<EAGLContextHostObject>(current_ctx)
-        .mapped_buffers
-        .remove(&(target, buffer_object_name));
-    let Some((guest_buffer, host_ptr, buffer_size)) = mapping else {
-        // An unbalanced unmap (no guest mapping recorded for this buffer):
-        // every driver-side mapping is owned by a recorded guest mapping, so
-        // the buffer cannot be driver-mapped here. Forwarding the call would
-        // only raise a spurious GL_INVALID_OPERATION (seen with Asphalt 8's
-        // Jet engine, which unmaps buffers it failed to map). Treat it as a
-        // no-op reporting success, matching Apple's lenient behaviour.
-        log_dbg!(
-            "glUnmapBuffer{} on buffer {} with no matching mapping; ignoring",
-            if oes { "OES" } else { "" },
-            buffer_object_name
-        );
-        return gles11::TRUE;
-    };
-    // Upload the guest's mirror to the buffer object. A mapping recorded by
-    // glMapBufferRange still owns a real driver mapping, so it is filled and
-    // then unmapped; a mapping recorded by glMapBufferOES has no driver
-    // pointer (see the comment there) and is uploaded with glBufferSubData.
-    // Either way the guest never gets to see, or write through, a driver
-    // pointer that may have been invalidated in the meantime.
-    match host_ptr {
-        Some(host_ptr) => unsafe {
-            host_ptr.copy_from(
-                env.mem
-                    .bytes_at(guest_buffer.cast(), buffer_size as GuestUSize)
-                    .as_ptr() as *mut GLvoid,
-                buffer_size,
-            );
-        },
-        None => {
-            with_ctx_and_mem(env, |gles, mem| unsafe {
-                let data = mem
-                    .bytes_at(guest_buffer.cast(), buffer_size as GuestUSize)
-                    .as_ptr() as *const GLvoid;
-                gles.BufferSubData(target, 0, buffer_size as HostGLsizeiptr, data);
-            });
+    with_ctx_mem_and_buffers(env, |gles, mem, shadow, objects| {
+        let buffer = buffer_mapping::binding(gles, target)?;
+        if trace_draws && target == ARRAY_BUFFER {
+            if let Some(mapping) = objects.mapping(buffer) {
+                let end = mapping.offset + mapping.length;
+                let key = (shadow.resource_group_token, buffer);
+                let mut cache = diag_buffer_cache().lock().unwrap();
+                if end <= DIAG_BUFFER_CACHE_BYTES
+                    && diag_buffer_cache_has_room(cache.len(), cache.contains_key(&key))
+                {
+                    let bytes = cache.entry(key).or_default();
+                    bytes.resize(bytes.len().max(end), 0);
+                    bytes[mapping.offset..end].copy_from_slice(
+                        mem.bytes_at(mapping.guest.cast(), mapping.length as GuestUSize),
+                    );
+                } else {
+                    cache.remove(&key);
+                }
+            }
         }
-    }
-    // DIAG: cache the unmapped buffer content so draw tracing can read
-    // texcoords at draw time (the game streams its vertex data via map/unmap,
-    // not glBufferData, so it was otherwise invisible to the cache).
-    if trace_draws && target == ARRAY_BUFFER {
-        let mut cache = diag_buffer_cache().lock().unwrap();
-        let key = (resource_group_token, buffer_object_name);
-        if buffer_size <= DIAG_BUFFER_CACHE_BYTES
-            && diag_buffer_cache_has_room(cache.len(), cache.contains_key(&key))
-        {
-            let bytes = env
-                .mem
-                .bytes_at(guest_buffer.cast(), buffer_size as GuestUSize)
-                .to_vec();
-            cache.insert(key, bytes);
-        } else {
-            cache.remove(&key);
-        }
-    }
-    env.mem.free(guest_buffer);
-    with_ctx_and_mem(env, |gles, _mem| unsafe {
-        let result = if host_ptr.is_none() {
-            // The data was already uploaded with glBufferSubData above and no
-            // driver mapping is open, so there is nothing left to unmap.
-            gles11::TRUE
-        } else if oes {
-            gles.UnmapBufferOES(target)
-        } else {
-            gles.UnmapBuffer(target)
-        };
-        // Strict drivers (e.g. Qualcomm Adreno) can raise GL_INVALID_OPERATION
-        // here even for mappings we believe are balanced, poisoning the error
-        // queue for the app's own glGetError() polling. Apple's unmap never
-        // surfaces such phantom errors, so purge whatever this call raised and
-        // keep reporting success (same lenient philosophy as the unbalanced
-        // unmap path above).
-        let raised = gles.GetError();
-        if raised != 0 {
-            log_dbg!(
-                "glUnmapBuffer{}: driver raised error {:#x} on unmap of target {:#x}; purging (treated as benign)",
-                if oes { "OES" } else { "" },
-                raised,
-                target
-            );
-        }
-        result
+        objects.unmap(gles, mem, target)
     })
 }
 
@@ -5215,13 +5588,15 @@ fn glGetUniformLocation(env: &mut Environment, program: GLuint, name: ConstPtr<G
     with_ctx_and_mem_no_skip(env, |gles, mem| unsafe {
         let cstr = read_guest_cstring(mem, name);
         let loc = gles.GetUniformLocation(program, cstr.as_ptr());
-        if crate::env_flag_cached!("TOUCHHLE_DEBUG_ES2_DRAW") {
+        if trace_debug_draw_enabled() || crate::env_flag_cached!("TOUCHHLE_TRACE_UNIFORMS") {
             static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n < 64 {
+            if n < 4096 {
                 log!(
                     "[ES2DIAG] glGetUniformLocation(program={}, \"{}\") = {}",
-                    program,  String::from_utf8_lossy(cstr.as_bytes()).to_string(), loc
+                    program,
+                    String::from_utf8_lossy(cstr.as_bytes()).to_string(),
+                    loc
                 );
             }
         }
@@ -5264,7 +5639,7 @@ fn glUniformMatrix4fv(
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let n = (count as usize) * 16;
         let ptr = mem.ptr_at(value, n.try_into().unwrap_or(0));
-        if crate::env_flag_cached!("TOUCHHLE_DEBUG_ES2_DRAW") && location >= 0 {
+        if trace_debug_draw_enabled() && location >= 0 {
             static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if seen < 8 {
@@ -5272,7 +5647,10 @@ fn glUniformMatrix4fv(
                 std::ptr::copy_nonoverlapping(ptr, m.as_mut_ptr(), 16);
                 log!(
                     "[ES2DIAG] glUniformMatrix4fv(loc={}, count={}, transpose={}, m0={:?})",
-                    location, count, transpose, m
+                    location,
+                    count,
+                    transpose,
+                    m
                 );
             }
         }
@@ -5347,6 +5725,9 @@ fn glAttachShader(env: &mut Environment, program: GLuint, shader: GLuint) {
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.AttachShader(program, shader);
         record_shader_attach(program, shader);
+        if crate::env_flag_cached!("TOUCHHLE_DUMP_SHADER_SOURCE") {
+            log!("SHADER-DIAG attach program={} shader={}", program, shader);
+        }
     });
 }
 fn glDetachShader(env: &mut Environment, program: GLuint, shader: GLuint) {
@@ -5459,13 +5840,17 @@ fn glLinkProgram(env: &mut Environment, program: GLuint) {
                     1,
                     &["normal", "a_normal", "aNormal", "inNormal", "rm_Normal"][..],
                 ),
-                (
-                    1,
-                    &["a_color"][..],
-                ),
+                (1, &["a_color"][..]),
                 (
                     2,
-                    &["color", "aColor", "inColor", "inVtxColor", "rm_Color", "a_texCoord"][..],
+                    &[
+                        "color",
+                        "aColor",
+                        "inColor",
+                        "inVtxColor",
+                        "rm_Color",
+                        "a_texCoord",
+                    ][..],
                 ),
                 (
                     3,
@@ -5699,11 +6084,9 @@ fn glGetActiveUniform(
     type_: MutPtr<GLenum>,
     name: MutPtr<GLubyte>,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        if bufSize <= 0 {
-            if !length.is_null() {
-                mem.write(length, 0);
-            }
+    with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+        if bufSize < 0 {
+            shadow.record_error(gles11::INVALID_VALUE);
             return;
         }
         let mut host_length: GLsizei = 0;
@@ -5717,8 +6100,26 @@ fn glGetActiveUniform(
             &mut host_length,
             &mut host_size,
             &mut host_type,
-            buf.as_mut_ptr().cast(),
+            if bufSize == 0 {
+                std::ptr::null_mut()
+            } else {
+                buf.as_mut_ptr().cast()
+            },
         );
+        if crate::env_flag_cached!("TOUCHHLE_TRACE_UNIFORMS") {
+            static QUERIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4096 {
+                log!(
+                    "ACTIVE-UNIFORM program={} index={} buf_size={} size={} type={:#x} name={:?}",
+                    program,
+                    index,
+                    bufSize,
+                    host_size,
+                    host_type,
+                    String::from_utf8_lossy(&buf[..host_length.clamp(0, bufSize) as usize])
+                );
+            }
+        }
         if !length.is_null() {
             mem.write(length, host_length);
         }
@@ -5746,11 +6147,9 @@ fn glGetActiveAttrib(
     type_: MutPtr<GLenum>,
     name: MutPtr<GLubyte>,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        if bufSize <= 0 {
-            if !length.is_null() {
-                mem.write(length, 0);
-            }
+    with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+        if bufSize < 0 {
+            shadow.record_error(gles11::INVALID_VALUE);
             return;
         }
         let mut host_length: GLsizei = 0;
@@ -5764,8 +6163,26 @@ fn glGetActiveAttrib(
             &mut host_length,
             &mut host_size,
             &mut host_type,
-            buf.as_mut_ptr().cast(),
+            if bufSize == 0 {
+                std::ptr::null_mut()
+            } else {
+                buf.as_mut_ptr().cast()
+            },
         );
+        if crate::env_flag_cached!("TOUCHHLE_TRACE_UNIFORMS") {
+            static QUERIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 1024 {
+                log!(
+                    "ACTIVE-ATTRIB program={} index={} buf_size={} size={} type={:#x} name={:?}",
+                    program,
+                    index,
+                    bufSize,
+                    host_size,
+                    host_type,
+                    String::from_utf8_lossy(&buf[..host_length.clamp(0, bufSize) as usize])
+                );
+            }
+        }
         if !length.is_null() {
             mem.write(length, host_length);
         }
@@ -5972,6 +6389,446 @@ fn hoist_shader_extension_directives(source: &str) -> String {
     }
     if source.ends_with('\n') {
         out.push('\n');
+    }
+    out
+}
+
+/// Replace the contents of comments and preprocessor directives with spaces
+/// while preserving every newline, so the result has exactly the same byte
+/// length as the input. Structure-sensitive scans for the global-initializer
+/// rewrite can then run on the masked text while edits are spliced into the
+/// original source using the same indices.
+fn mask_glsl_for_analysis(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_line_comment {
+            if c == b'\n' {
+                in_line_comment = false;
+            } else {
+                out[i] = b' ';
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if c == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                out[i] = b' ';
+                out[i + 1] = b' ';
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            if c != b'\n' {
+                out[i] = b' ';
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                out[i] = b' ';
+                out[i + 1] = b' ';
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                out[i] = b' ';
+                out[i + 1] = b' ';
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+        if c == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| source.to_string())
+}
+
+fn is_glsl_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// Split `text` on `sep`, ignoring separators nested inside parentheses or
+/// square brackets.
+fn split_top_level<'a>(text: &'a str, sep: char) -> Vec<&'a str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    for (i, &c) in bytes.iter().enumerate() {
+        match c {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            _ if c as char == sep && depth == 0 => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// GLSL ES type names that can act as constant-expression constructors.
+const GLSL_TYPE_CONSTRUCTORS: &[&str] = &[
+    "float", "int", "bool", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "bvec2", "bvec3",
+    "bvec4", "mat2", "mat3", "mat4", "mat2x2", "mat2x3", "mat2x4", "mat3x2", "mat3x3", "mat3x4",
+    "mat4x2", "mat4x3", "mat4x4",
+];
+
+/// Conservative constant-expression check for a GLSL initializer: an
+/// expression built purely from literals, operators and type constructors
+/// whose arguments are themselves constant. Any other identifier (uniform,
+/// varying, another global, a function call) makes the expression
+/// non-constant. Being over-conservative is safe here: rewriting a legal
+/// initializer into an assignment at the top of `main()` preserves its
+/// semantics.
+fn is_constant_glsl_expr(expr: &str) -> bool {
+    let text = expr.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            while i < bytes.len() && is_glsl_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                if !GLSL_TYPE_CONSTRUCTORS.contains(&ident) {
+                    return false;
+                }
+                let mut depth = 0i32;
+                let mut k = j;
+                while k < bytes.len() {
+                    match bytes[k] {
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                if k >= bytes.len() {
+                    return false;
+                }
+                let args = &text[j + 1..k];
+                if args.trim().is_empty() {
+                    return false;
+                }
+                for arg in split_top_level(args, ',') {
+                    if !is_constant_glsl_expr(arg) {
+                        return false;
+                    }
+                }
+                i = k + 1;
+            } else {
+                return false;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Find the byte index just after the opening `{` of `main`'s definition
+/// (`void main(...) {`). Returns `None` when `main` has no body.
+fn find_main_body_open(masked: &str) -> Option<usize> {
+    let bytes = masked.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let start = i;
+        while i < bytes.len() && is_glsl_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if &masked[start..i] != "main" {
+            continue;
+        }
+        if start > 0 && is_glsl_ident_byte(bytes[start - 1]) {
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b'(' {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut k = j;
+        while k < bytes.len() {
+            match bytes[k] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        if k >= bytes.len() {
+            return None;
+        }
+        let mut m = k + 1;
+        while m < bytes.len() && bytes[m].is_ascii_whitespace() {
+            m += 1;
+        }
+        if m < bytes.len() && bytes[m] == b'{' {
+            return Some(m + 1);
+        }
+    }
+    None
+}
+
+/// Parse one top-level declaration statement (`masked[s..e]`, including the
+/// trailing `;`). If any declarator has a non-constant initializer, return
+/// the statement rewritten without initializers plus the assignment
+/// statements that reproduce them. Returns `None` for anything that should
+/// be left untouched (function prototypes, struct definitions, qualified
+/// declarations like `uniform`/`const`, array initializers, statements with
+/// no non-constant initializer).
+fn rewrite_global_declaration(
+    source: &str,
+    masked: &str,
+    start: usize,
+    end: usize,
+) -> Option<(String, Vec<String>)> {
+    const SKIP_QUALIFIERS: &[&str] = &[
+        "uniform",
+        "attribute",
+        "varying",
+        "const",
+        "in",
+        "out",
+        "centroid",
+        "flat",
+        "invariant",
+        "layout",
+        "struct",
+        "void",
+        "precision",
+    ];
+    const PRECISION_QUALIFIERS: &[&str] = &["lowp", "mediump", "highp"];
+
+    let stmt = &masked[start..end];
+    let bytes = stmt.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut skip = false;
+    loop {
+        let tok_start = i;
+        while i < bytes.len() && is_glsl_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if i == tok_start {
+            skip = true;
+            break;
+        }
+        let tok = &stmt[tok_start..i];
+        if SKIP_QUALIFIERS.contains(&tok) {
+            skip = true;
+            break;
+        }
+        if PRECISION_QUALIFIERS.contains(&tok) {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if skip {
+        return None;
+    }
+    // Take the qualifier/type prefix from the original source so any
+    // comments between the qualifiers and the type survive the rewrite.
+    let prefix = source[start..start + i].trim_end();
+    let trimmed = stmt.trim_end();
+    if !trimmed.ends_with(';') {
+        return None;
+    }
+    let decls_text = &stmt[i..trimmed.len() - 1];
+
+    let mut new_parts: Vec<String> = Vec::new();
+    let mut assignments: Vec<String> = Vec::new();
+    let mut changed = false;
+    for part in split_top_level(decls_text, ',') {
+        let p = part.trim();
+        let mut depth = 0i32;
+        let mut eq: Option<usize> = None;
+        let mut function = false;
+        for (j, &c) in p.as_bytes().iter().enumerate() {
+            match c {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                b'=' if depth == 0 => {
+                    eq = Some(j);
+                    break;
+                }
+                b'(' if depth == 0 => {
+                    function = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if function {
+            return None;
+        }
+        match eq {
+            None => new_parts.push(p.to_string()),
+            Some(k) => {
+                let name = p[..k].trim();
+                let init = p[k + 1..].trim();
+                if name.is_empty() || init.is_empty() || name.contains('[') {
+                    return None;
+                }
+                if is_constant_glsl_expr(init) {
+                    new_parts.push(p.to_string());
+                } else {
+                    new_parts.push(name.to_string());
+                    assignments.push(format!("{} = {};", name, init));
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !changed {
+        return None;
+    }
+    Some((format!("{} {};", prefix, new_parts.join(", ")), assignments))
+}
+
+/// Move non-constant global variable initializers into `main()`.
+///
+/// GLSL ES requires global variable initializers to be constant expressions,
+/// but the lenient PowerVR drivers on real iPhone-era hardware accepted them
+/// anyway, so games (e.g. Modern Combat 4) ship shaders that violate the
+/// rule. Strict compilers (ANGLE, modern Mesa/Adreno) reject such shaders
+/// with "global variable initializers must be constant expressions".
+/// GLSL global initializers are evaluated exactly once when the program is
+/// first used, so replacing them with assignments at the top of `main()` is
+/// semantically equivalent. Only default-qualified global declarations are
+/// touched (`const`/`uniform`/`attribute`/`varying`/arrays and anything
+/// ambiguous are left alone); if nothing needs rewriting, the source is
+/// returned unchanged.
+fn rewrite_nonconstant_global_initializers(source: &str) -> String {
+    let masked = mask_glsl_for_analysis(source);
+    let main_open = match find_main_body_open(&masked) {
+        Some(i) => i,
+        None => return source.to_string(),
+    };
+
+    let bytes = masked.as_bytes();
+    let mut statements: Vec<(usize, usize)> = Vec::new();
+    let mut brace = 0i32;
+    let mut paren = 0i32;
+    let mut stmt_start: Option<usize> = None;
+    for (i, &c) in bytes.iter().enumerate() {
+        match c {
+            b'{' => brace += 1,
+            b'}' => {
+                brace = (brace - 1).max(0);
+                if brace == 0 {
+                    stmt_start = None;
+                }
+            }
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b';' if brace == 0 && paren == 0 => {
+                if let Some(s) = stmt_start.take() {
+                    statements.push((s, i + 1));
+                }
+            }
+            _ => {}
+        }
+        if brace == 0 && stmt_start.is_none() && !c.is_ascii_whitespace() && c != b';' {
+            stmt_start = Some(i);
+        }
+    }
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut assignments: Vec<String> = Vec::new();
+    for (s, e) in statements {
+        // Declarations after `main` can never be referenced from `main`, so
+        // moving their initializers there would produce out-of-order
+        // declarations; leave them alone.
+        if s >= main_open {
+            continue;
+        }
+        if let Some((replacement, assigns)) = rewrite_global_declaration(source, &masked, s, e) {
+            edits.push((s, e, replacement));
+            assignments.extend(assigns);
+        }
+    }
+    if assignments.is_empty() {
+        return source.to_string();
+    }
+
+    let mut out = String::with_capacity(source.len() + 64);
+    let mut last = 0usize;
+    for (s, e, replacement) in &edits {
+        out.push_str(&source[last..*s]);
+        out.push_str(replacement);
+        last = *e;
+    }
+    out.push_str(&source[last..]);
+
+    let masked_out = mask_glsl_for_analysis(&out);
+    if let Some(open) = find_main_body_open(&masked_out) {
+        let mut insert = String::new();
+        for a in &assignments {
+            insert.push_str("\n    ");
+            insert.push_str(a);
+        }
+        let trailing = match masked_out.as_bytes().get(open) {
+            Some(&b'\n') => "",
+            _ => "\n",
+        };
+        insert.push_str(trailing);
+        out.insert_str(open, &insert);
     }
     out
 }
@@ -6334,10 +7191,7 @@ fn collect_int_defines(source: &str) -> std::collections::HashMap<String, u32> {
             continue;
         }
         let Some(name) = tokens.next() else { continue };
-        if !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             continue;
         }
         let Some(value) = tokens.next() else { continue };
@@ -6395,7 +7249,10 @@ fn parse_uniform_array_declarations(
             None
         } else if let Ok(n) = trimmed.parse::<u32>() {
             Some(n)
-        } else if trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        } else if trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
             defines.get(trimmed).copied()
         } else {
             None
@@ -6452,7 +7309,7 @@ fn rewrite_uniform_array_sizes(
                 .map(|(_, size)| (d.digits_span, *size))
         })
         .collect();
-    spans.sort_by(|a, b| b.0.0.cmp(&a.0.0));
+    spans.sort_by(|a, b| b.0 .0.cmp(&a.0 .0));
     let mut out = source.to_string();
     for ((s, e), size) in spans {
         out.replace_range(s..e, &size.to_string());
@@ -6527,8 +7384,7 @@ unsafe fn reconcile_uniform_array_sizes(gles: &mut dyn GLES, program: GLuint) {
     let vertex_defines = collect_int_defines(&vertex_stripped);
     let fragment_defines = collect_int_defines(&fragment_stripped);
     let vertex_uniforms = parse_uniform_array_declarations(&vertex_stripped, &vertex_defines);
-    let fragment_uniforms =
-        parse_uniform_array_declarations(&fragment_stripped, &fragment_defines);
+    let fragment_uniforms = parse_uniform_array_declarations(&fragment_stripped, &fragment_defines);
     if vertex_uniforms.is_empty() || fragment_uniforms.is_empty() {
         return;
     }
@@ -6667,8 +7523,8 @@ fn parse_struct_definitions(source: &str) -> Vec<StructDefinition> {
         let prev_ok =
             idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
         let next = idx + "struct".len();
-        let next_ok = next >= bytes.len()
-            || !(bytes[next].is_ascii_alphanumeric() || bytes[next] == b'_');
+        let next_ok =
+            next >= bytes.len() || !(bytes[next].is_ascii_alphanumeric() || bytes[next] == b'_');
         if !prev_ok || !next_ok {
             continue;
         }
@@ -7060,7 +7916,12 @@ fn glShaderSource(
     // 3. Hoist `#extension` directives to the top — strict compilers (ANGLE
     //    etc.) reject them after non-preprocessor tokens; see
     //    `hoist_shader_extension_directives`.
-    let src = hoist_shader_extension_directives(&src);
+    let src = hoist_shader_extension_directives(&src); // 4. Move non-constant global variable initializers into `main()` —
+                                                       //    strict GLES compilers (ANGLE) reject them with "global variable
+                                                       //    initializers must be constant expressions" (e.g. Modern Combat 4's
+                                                       //    shaders), which the lenient PowerVR drivers on real iPhone-era
+                                                       //    hardware accepted; see `rewrite_nonconstant_global_initializers`.
+    let src = rewrite_nonconstant_global_initializers(&src);
     let bytes_vec = strip_captain_tomato_shader_precision(&src).into_bytes();
 
     let cs = std::ffi::CString::new(bytes_vec).unwrap_or_default();
@@ -7069,10 +7930,7 @@ fn glShaderSource(
     // the vertex shader at link time without depending on optional backend
     // entry points (GetShaderSource / GetAttachedShaders are unimplemented
     // on some backends, e.g. GLES2Native's GetAttachedShaders panics).
-    record_shader_source(
-        shader,
-        String::from_utf8_lossy(cs.as_bytes()).into_owned(),
-    );
+    record_shader_source(shader, String::from_utf8_lossy(cs.as_bytes()).into_owned());
     if crate::env_flag_cached!("TOUCHHLE_DUMP_SHADER_SOURCE") {
         let _ = std::fs::write(format!("shader_dump_{}.glsl", shader), cs.as_bytes());
     }
@@ -7131,9 +7989,8 @@ fn glVertexAttrib1f(env: &mut Environment, index: GLuint, x: GLfloat) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.VertexAttrib1f(index, x) });
 }
 fn glVertexAttrib1fv(env: &mut Environment, index: GLuint, values: ConstPtr<GLfloat>) {
-    let value = env.mem.read(values);
-    with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.VertexAttrib1fv(index, &value)
+    with_ctx_and_mem(env, |gles, mem| unsafe {
+        gles.VertexAttrib1fv(index, mem.ptr_at(values, 1))
     });
 }
 fn glVertexAttrib2f(env: &mut Environment, index: GLuint, x: GLfloat, y: GLfloat) {
@@ -7238,8 +8095,15 @@ fn glUniform4f(
             use std::sync::atomic::{AtomicU32, Ordering};
             static UN: AtomicU32 = AtomicU32::new(0);
             let un = UN.fetch_add(1, Ordering::Relaxed);
-            if un < 40 {
-                log!("UNIFORM4F loc={} vals=[{},{},{},{}]", location, v0, v1, v2, v3);
+            if un < 256 {
+                log!(
+                    "UNIFORM4F loc={} vals=[{},{},{},{}]",
+                    location,
+                    v0,
+                    v1,
+                    v2,
+                    v3
+                );
             }
         }
         gles.Uniform4f(location, v0, v1, v2, v3)
@@ -7306,7 +8170,15 @@ fn glUniform4fv(env: &mut Environment, location: GLint, count: GLsizei, value: C
             if un < 40 {
                 let mut v = vec![0.0f32; n.min(16)];
                 std::ptr::copy_nonoverlapping(ptr, v.as_mut_ptr(), v.len());
-                log!("UNIFORM4FV loc={} count={} vals={:?}", location, count, v);
+                let mut program = 0;
+                gles.GetIntegerv(0x8B8D, &mut program);
+                log!(
+                    "UNIFORM4FV program={} loc={} count={} vals={:?}",
+                    program,
+                    location,
+                    count,
+                    v
+                );
             }
         }
         // EXPERIMENT (TOUCHHLE_FORCE_IDENTITY_TC): rewrite a shear-looking
@@ -7649,6 +8521,8 @@ fn glUnmapBuffer(env: &mut Environment, target: GLenum) -> GLboolean {
 // the host driver sees host addresses.
 
 // -- Buffer object operations --
+/// GL_EXT_map_buffer_range is available to ES 2.0 apps as well as ES 3.0.
+/// All mappings expose guest memory, never an untranslated driver pointer.
 fn glMapBufferRange(
     env: &mut Environment,
     target: GLenum,
@@ -7656,73 +8530,9 @@ fn glMapBufferRange(
     length: GuestGLsizeiptr,
     access: GLbitfield,
 ) -> MutVoidPtr {
-    let host_ptr: *mut GLvoid = with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.MapBufferRange(
-            target,
-            offset as HostGLintptr,
-            length as HostGLsizeiptr,
-            access,
-        )
-    });
-    // The host pointer cannot be observed by the guest directly. EAGL
-    // tracks pending mappings in `EAGLContextHostObject::mapped_buffers`;
-    // the matching `glUnmapBuffer` consults that table. Allocate a guest
-    // buffer of `length` bytes, copy the contents from the host pointer,
-    // and remember the pairing.
-    if host_ptr.is_null() || length == 0 {
-        log!(
-            "Warning: glMapBufferRange(target={:#x}, offset={}, length={}, access={:#x}) \
-             produced a NULL host pointer or zero length; returning NULL.",
-            target,
-            offset,
-            length,
-            access
-        );
-        return Ptr::null();
-    }
-    let length_usize = match usize::try_from(length) {
-        Ok(size) => size,
-        Err(_) => {
-            log!(
-                "Warning: glMapBufferRange with negative/overflowing length {}; returning NULL.",
-                length
-            );
-            return Ptr::null();
-        }
-    };
-    let guest_buf: MutPtr<GLvoid> = env.mem.alloc(length_usize as GuestUSize).cast();
-    unsafe {
-        let host_slice = from_raw_parts(host_ptr as *const u8, length_usize);
-        let guest_slice = env
-            .mem
-            .bytes_at_mut(guest_buf.cast(), length_usize as GuestUSize);
-        guest_slice.copy_from_slice(host_slice);
-    }
-    let current_ctx: Option<crate::objc::id> = *env
-        .framework_state
-        .opengles
-        .current_ctx_for_thread(env.current_thread);
-    let Some(ctx) = current_ctx else {
-        log!(
-            "Warning: glMapBufferRange on thread {} with no current EAGLContext; \
-             returning NULL.",
-            env.current_thread
-        );
-        env.mem.free(guest_buf);
-        with_ctx_and_mem(env, |gles, _mem| unsafe {
-            gles.UnmapBuffer(target);
-        });
-        return Ptr::null();
-    };
-    let buffer_object_name = _get_currently_bound_buffer_object_name(env, target);
-    let host_obj = env.objc.borrow_mut::<EAGLContextHostObject>(ctx);
-    if let Some((old_guest_buf, _, _)) = host_obj.mapped_buffers.insert(
-        (target, buffer_object_name),
-        (guest_buf, Some(host_ptr), length_usize),
-    ) {
-        env.mem.free(old_guest_buf);
-    }
-    guest_buf.cast()
+    with_ctx_mem_and_buffers(env, |gles, mem, _shadow, objects| {
+        objects.map(gles, mem, target, offset, length, access)
+    })
 }
 
 fn glFlushMappedBufferRange(
@@ -7731,66 +8541,8 @@ fn glFlushMappedBufferRange(
     offset: GuestGLintptr,
     length: GuestGLsizeiptr,
 ) {
-    // Copy the relevant slice of the guest-visible buffer back to the
-    // host-mapped buffer so the driver sees the writes.
-    let current_ctx: Option<crate::objc::id> = *env
-        .framework_state
-        .opengles
-        .current_ctx_for_thread(env.current_thread);
-    if let Some(ctx) = current_ctx {
-        let buffer_object_name = _get_currently_bound_buffer_object_name(env, target);
-        let mapping = env
-            .objc
-            .borrow::<EAGLContextHostObject>(ctx)
-            .mapped_buffers
-            .get(&(target, buffer_object_name))
-            .copied();
-        if let Some((guest_buf, host_ptr, mapped_size)) = mapping {
-            let offset_usize = match usize::try_from(offset) {
-                Ok(value) => value,
-                Err(_) => return,
-            };
-            let length_usize = match usize::try_from(length) {
-                Ok(value) => value,
-                Err(_) => return,
-            };
-            let end = match offset_usize.checked_add(length_usize) {
-                Some(value) if value <= mapped_size => value,
-                _ => return,
-            };
-            match host_ptr {
-                Some(host_ptr) => {
-                    let guest_slice = env.mem.bytes_at(guest_buf.cast(), end as GuestUSize);
-                    unsafe {
-                        let host_slice = std::slice::from_raw_parts_mut(
-                            (host_ptr as *mut u8).add(offset_usize),
-                            length_usize,
-                        );
-                        host_slice.copy_from_slice(&guest_slice[offset_usize..end]);
-                    }
-                }
-                None => {
-                    // A glMapBufferOES mapping has no driver pointer; flushing
-                    // it means uploading the requested range. No driver-side
-                    // mapping exists, so there is nothing to forward the flush
-                    // to either.
-                    with_ctx_and_mem(env, |gles, mem| unsafe {
-                        let data = mem.bytes_at(guest_buf.cast(), end as GuestUSize).as_ptr()
-                            .add(offset_usize) as *const GLvoid;
-                        gles.BufferSubData(
-                            target,
-                            offset as HostGLintptr,
-                            length_usize as HostGLsizeiptr,
-                            data,
-                        );
-                    });
-                    return;
-                }
-            }
-        }
-    }
-    with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.FlushMappedBufferRange(target, offset as HostGLintptr, length as HostGLsizeiptr)
+    with_ctx_mem_and_buffers(env, |gles, mem, _shadow, objects| {
+        objects.flush(gles, mem, target, offset, length)
     });
 }
 
@@ -8036,10 +8788,13 @@ fn glInvalidateFramebuffer(
     num_attachments: GLsizei,
     attachments: ConstPtr<GLenum>,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(attachments.cast(), (num_attachments as GuestUSize) * 4);
-        gles.InvalidateFramebuffer(target, num_attachments, slice.as_ptr().cast())
-    });
+    framebuffer_hint(
+        env,
+        FramebufferHint::Invalidate,
+        target,
+        num_attachments,
+        attachments,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8053,18 +8808,13 @@ fn glInvalidateSubFramebuffer(
     width: GLsizei,
     height: GLsizei,
 ) {
-    with_ctx_and_mem(env, |gles, mem| unsafe {
-        let slice = mem.bytes_at(attachments.cast(), (num_attachments as GuestUSize) * 4);
-        gles.InvalidateSubFramebuffer(
-            target,
-            num_attachments,
-            slice.as_ptr().cast(),
-            x,
-            y,
-            width,
-            height,
-        )
-    });
+    framebuffer_hint(
+        env,
+        FramebufferHint::Region(x, y, width, height),
+        target,
+        num_attachments,
+        attachments,
+    );
 }
 
 // -- 3D textures and immutable storage --
@@ -8676,9 +9426,15 @@ fn glGetBufferParameteri64v(
     pname: GLenum,
     params: MutPtr<i64>,
 ) {
-    let params = env.mem.ptr_at_mut(params, 1);
-    with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.GetBufferParameteri64v(target, pname, params)
+    with_ctx_mem_and_buffers(env, |gles, mem, _shadow, objects| {
+        let buffer = buffer_mapping::binding(gles, target)?;
+        if let Some(value) = objects.parameter(buffer, pname) {
+            mem.write(params, value);
+        } else {
+            let params = mem.ptr_at_mut(params, 1);
+            unsafe { gles.GetBufferParameteri64v(target, pname, params) };
+        }
+        Ok(())
     });
 }
 
@@ -8914,26 +9670,16 @@ fn glGetTransformFeedbackVarying(
     }
 }
 
-/// `void glGetBufferPointerv(GLenum target, GLenum pname, void **params)` —
-/// ES 3.0 §6.1.15. The only valid `pname` is `GL_BUFFER_MAP_POINTER`, which
-/// is NULL unless the buffer is currently mapped. touchHLE exposes buffer
-/// mappings to the guest via glMapBufferOES (which hands the app a *guest*
-/// pointer and keeps its own host<->guest mirror), so the raw host pointer
-/// the driver returns is not meaningful in the guest address space. We still
-/// forward the real query, and report the guest-visible result, which is NULL
-/// when no guest-visible mapping is active — the GL default and common case.
+/// Return the guest address belonging to the current buffer's mapping.
+/// The core and OES queries share this state; a host driver pointer cannot
+/// be represented directly in the 32-bit guest address space.
 fn glGetBufferPointerv(
     env: &mut Environment,
     target: GLenum,
     pname: GLenum,
     params: MutPtr<MutVoidPtr>,
 ) {
-    let mut host_ptr: *mut GLvoid = std::ptr::null_mut();
-    with_ctx_and_mem(env, |gles, _mem| unsafe {
-        gles.GetBufferPointerv(target, pname, &mut host_ptr);
-    });
-    let _ = host_ptr;
-    env.mem.write(params, Ptr::null());
+    glGetBufferPointervOES(env, target, pname, params.cast());
 }
 
 // -- Integer uniforms --
@@ -9156,7 +9902,11 @@ fn has_current_ctx(env: &mut Environment) -> bool {
 }
 
 fn lookup_sync(env: &Environment, sync: GuestGLsync) -> Option<GuestSyncObject> {
-    env.framework_state.opengles.sync_objects.get(&sync).copied()
+    env.framework_state
+        .opengles
+        .sync_objects
+        .get(&sync)
+        .copied()
 }
 
 /// Observe an emulated (`host == None`) fence, returning whether it is now
@@ -9452,10 +10202,7 @@ fn glGetInteger64vAPPLE(env: &mut Environment, pname: GLenum, params: MutPtr<i64
         return;
     }
     let count = get_integer_value_count(pname);
-    let tmp: MutPtr<GLint> = env
-        .mem
-        .alloc((count.max(16) * 4) as GuestUSize)
-        .cast();
+    let tmp: MutPtr<GLint> = env.mem.alloc((count.max(16) * 4) as GuestUSize).cast();
     glGetIntegerv(env, pname, tmp);
     for i in 0..count {
         let value: GLint = env.mem.read(tmp + i as GuestUSize);
@@ -9488,20 +10235,55 @@ fn get_integer_value_count(pname: GLenum) -> u32 {
 }
 
 // -- Misc --
+// ES3 extension enumeration must describe the same HLE capabilities as
+// glGetString, rather than expose unrelated host-only extensions.
+// https://registry.khronos.org/OpenGL-Refpages/es3.0/html/glGetString.xhtml
 fn glGetStringi(env: &mut Environment, name: GLenum, index: GLuint) -> ConstPtr<u8> {
-    let host_ptr: *const GLubyte =
-        with_ctx_and_mem(env, |gles, _mem| unsafe { gles.GetStringi(name, index) });
-    if host_ptr.is_null() {
+    let Some(context) = *env
+        .framework_state
+        .opengles
+        .current_ctx_for_thread(env.current_thread)
+    else {
+        return Ptr::null();
+    };
+    let api = env.objc.borrow::<EAGLContextHostObject>(context).api;
+    if api < 3 || name != gles11::EXTENSIONS {
+        with_ctx_mem_and_shadow(env, |_gles, _mem, shadow| {
+            shadow.record_error(gles11::INVALID_ENUM)
+        });
         return Ptr::null();
     }
-    // Copy the C string into guest memory once and intern the pointer in
-    // EAGL's per-context string cache.
-    let bytes = unsafe { std::ffi::CStr::from_ptr(host_ptr as *const _) }.to_bytes_with_nul();
-    let guest_buf: MutPtr<u8> = env.mem.alloc(bytes.len() as GuestUSize).cast();
-    env.mem
-        .bytes_at_mut(guest_buf, bytes.len() as GuestUSize)
-        .copy_from_slice(bytes);
-    guest_buf.cast_const()
+    if let Some(&pointer) = env
+        .framework_state
+        .opengles
+        .indexed_strings_cache
+        .get(&(api, index))
+    {
+        return pointer;
+    }
+    let extensions = glGetString(env, name);
+    let extension = env
+        .mem
+        .cstr_at_utf8(extensions)
+        .unwrap()
+        .split_whitespace()
+        .nth(index as usize)
+        .map(str::to_owned);
+    let Some(extension) = extension else {
+        with_ctx_mem_and_shadow(env, |_gles, _mem, shadow| {
+            shadow.record_error(gles11::INVALID_VALUE)
+        });
+        return Ptr::null();
+    };
+    let pointer = env
+        .mem
+        .alloc_and_write_cstr(extension.as_bytes())
+        .cast_const();
+    env.framework_state
+        .opengles
+        .indexed_strings_cache
+        .insert((api, index), pointer);
+    pointer
 }
 
 fn glGetFragDataLocation(env: &mut Environment, program: GLuint, name: ConstPtr<u8>) -> GLint {
@@ -9700,6 +10482,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(glDiscardFramebufferEXT(_, _, _)),
     export_c_func!(glPushGroupMarkerEXT(_, _)),
     export_c_func!(glPopGroupMarkerEXT()),
+    export_c_func!(glInsertEventMarkerEXT(_, _)),
     export_c_func!(glBindVertexArrayOES(_)),
     export_c_func!(glDeleteVertexArraysOES(_, _)),
     export_c_func!(glGenVertexArraysOES(_, _)),
@@ -10054,7 +10837,90 @@ mod pvrtc_subimage_matching_tests {
 
 #[cfg(test)]
 mod shader_preprocessor_normalization_tests {
-    use super::{normalize_asphalt8_shader_source, normalize_shader_preprocessor_whitespace};
+    use super::{
+        normalize_asphalt8_shader_source, normalize_shader_preprocessor_whitespace,
+        rewrite_nonconstant_global_initializers,
+    };
+
+    #[test]
+    fn moves_nonconstant_global_initializer_into_main() {
+        let src = "uniform vec4 u_fog;\nvec4 fog = u_fog;\nvoid main() { gl_FragColor = fog; }";
+        let out = rewrite_nonconstant_global_initializers(src);
+        assert!(out.contains("vec4 fog;"));
+        let main_at = out.find("void main()").unwrap();
+        let assign_at = out.find("fog = u_fog;").unwrap();
+        let use_at = out.find("gl_FragColor = fog;").unwrap();
+        assert!(main_at < assign_at && assign_at < use_at);
+    }
+
+    #[test]
+    fn leaves_constant_global_initializers_untouched() {
+        let src = "vec4 c = vec4(1.0, 2.0, 3.0, 4.0);\nfloat s = 2.0 * 3.0;\nvoid main() { gl_FragColor = c; }";
+        assert_eq!(rewrite_nonconstant_global_initializers(src), src);
+    }
+
+    #[test]
+    fn leaves_qualified_declarations_untouched() {
+        let src = "uniform vec4 u_fog;\nconst float k = 1.0;\nvarying float v;\nattribute vec4 a_pos;\nvoid main() { gl_FragColor = u_fog; }";
+        assert_eq!(rewrite_nonconstant_global_initializers(src), src);
+    }
+
+    #[test]
+    fn handles_multiline_constructor_initializer() {
+        let src =
+            "uniform float u_s;\nvec4 col =\n    vec4(u_s);\nvoid main() { gl_FragColor = col; }";
+        let out = rewrite_nonconstant_global_initializers(src);
+        assert!(out.contains("vec4 col;"));
+        assert!(out.contains("col = vec4(u_s);"));
+    }
+
+    #[test]
+    fn moves_function_call_initializer_into_main() {
+        let src = "float s = sin(1.0);\nvoid main() { gl_FragColor = vec4(s); }";
+        let out = rewrite_nonconstant_global_initializers(src);
+        assert!(out.contains("float s;"));
+        assert!(out.contains("s = sin(1.0);"));
+    }
+
+    #[test]
+    fn splits_declarator_lists_preserving_uninitialized_names() {
+        let src = "uniform vec2 u_v;\nvec2 uv = u_v, st;\nvoid main() { gl_FragColor = vec4(uv + st, 0.0, 1.0); }";
+        let out = rewrite_nonconstant_global_initializers(src);
+        assert!(out.contains("vec2 uv, st;"));
+        assert!(out.contains("uv = u_v;"));
+    }
+
+    #[test]
+    fn returns_original_without_main() {
+        let src = "vec4 x = y;";
+        assert_eq!(rewrite_nonconstant_global_initializers(src), src);
+    }
+
+    #[test]
+    fn leaves_declarations_after_main_untouched() {
+        let src = "void main() { gl_FragColor = vec4(1.0); }\nvec4 x = u_fog;";
+        assert_eq!(rewrite_nonconstant_global_initializers(src), src);
+    }
+
+    #[test]
+    fn preserves_comments_and_directives() {
+        let src = "// leading comment\nuniform float u_s;\n/* block */ vec4 c = vec4(u_s);\n#ifdef FOO\n#endif\nvoid main() { gl_FragColor = c; }";
+        let out = rewrite_nonconstant_global_initializers(src);
+        assert!(out.contains("// leading comment"));
+        assert!(out.contains("/* block */"));
+        assert!(out.contains("#ifdef FOO"));
+        assert!(out.contains("vec4 c;"));
+        assert!(out.contains("c = vec4(u_s);"));
+    }
+
+    #[test]
+    fn orders_multiple_assignments_in_declaration_order() {
+        let src = "uniform float u_a;\nfloat b = u_a * 2.0;\nfloat c = b + 1.0;\nvoid main() { gl_FragColor = vec4(c); }";
+        let out = rewrite_nonconstant_global_initializers(src);
+        let b_at = out.find("b = u_a * 2.0;").unwrap();
+        let c_at = out.find("c = b + 1.0;").unwrap();
+        assert!(b_at < c_at);
+    }
 
     #[test]
     fn normalizes_asphalt8_multiline_and_numeric_shader_tokens() {
@@ -10148,7 +11014,8 @@ mod shader_extension_hoisting_tests {
 
     #[test]
     fn keeps_version_first_and_normalizes_whitespace() {
-        let src = "#version 100\nvoid main() {}\n#  extension GL_OES_standard_derivatives : enable\n";
+        let src =
+            "#version 100\nvoid main() {}\n#  extension GL_OES_standard_derivatives : enable\n";
         let out = hoist_shader_extension_directives(src);
         assert!(
             out.starts_with("#version 100\n#extension GL_OES_standard_derivatives : enable\n"),
@@ -10188,7 +11055,8 @@ mod varying_declaration_parsing_tests {
     fn fragment_only_varyings_detected_as_missing() {
         // The Gangstar case: fragment declares vAlpha, vertex does not.
         let vert = parse_varying_declarations("varying vec2 vUV;\nvoid main() {}\n");
-        let frag = parse_varying_declarations("varying vec4 vAlpha;\nvarying vec2 vUV;\nvoid main() {}\n");
+        let frag =
+            parse_varying_declarations("varying vec4 vAlpha;\nvarying vec2 vUV;\nvoid main() {}\n");
         let missing: Vec<_> = frag
             .into_iter()
             .filter(|(_, n)| !vert.iter().any(|(_, vn)| vn == n))
@@ -10228,8 +11096,7 @@ mod uniform_array_reconciliation_tests {
     #[test]
     fn parses_array_sizes_and_rewrites_both_stages_to_max() {
         let vertex = "uniform vec4 light[4];\nuniform float pad;\nvoid main() {}\n";
-        let fragment =
-            "precision mediump float;\nuniform highp vec4 light[2];\nvoid main() {}\n";
+        let fragment = "precision mediump float;\nuniform highp vec4 light[2];\nvoid main() {}\n";
         let defines = std::collections::HashMap::new();
         let vd = parse_uniform_array_declarations(vertex, &defines);
         let fd = parse_uniform_array_declarations(fragment, &defines);
@@ -10360,10 +11227,7 @@ mod performance_texture_size_tests {
             400
         );
         assert_eq!(texture_storage_level_bytes(16, 8, 0x8058), 512);
-        assert_eq!(
-            texture_storage_level_bytes(16, 8, gles11::RGB565_OES),
-            256
-        );
+        assert_eq!(texture_storage_level_bytes(16, 8, gles11::RGB565_OES), 256);
         assert_eq!(texture_storage_volume_bytes(8, 4, 2, 0x8058), 256);
         assert_eq!(texture_storage_level_bytes(0, 8, 0x8058), 0);
         assert_eq!(texture_storage_level_bytes(16, 8, 0x83F1), 0);
@@ -10470,5 +11334,136 @@ mod entry_point_tests {
         assert_eq!(driver.attribs[0], (7, vec![1.5, -2.0]));
         assert_eq!(driver.attribs[1], (7, vec![1.5, -2.0, 3.25]));
         assert_eq!(driver.attribs[2], (7, vec![1.5, -2.0, 3.25, 4.0]));
+    }
+}
+
+#[cfg(test)]
+mod native_client_array_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct NativeArrays {
+        client_unit: usize,
+        disabled: Vec<(GLenum, usize)>,
+    }
+    #[allow(non_snake_case)]
+    impl GLES for NativeArrays {
+        fn is_native_es1(&self) -> bool {
+            true
+        }
+        unsafe fn ClientActiveTexture(&mut self, unit: GLenum) {
+            self.client_unit = (unit - gles11::TEXTURE0) as usize;
+        }
+        unsafe fn DisableClientState(&mut self, array: GLenum) {
+            self.disabled.push((
+                array,
+                if array == gles11::TEXTURE_COORD_ARRAY {
+                    self.client_unit
+                } else {
+                    0
+                },
+            ));
+        }
+        unsafe fn EnableClientState(&mut self, array: GLenum) {
+            let unit = if array == gles11::TEXTURE_COORD_ARRAY {
+                self.client_unit
+            } else {
+                0
+            };
+            let index = self
+                .disabled
+                .iter()
+                .position(|&entry| entry == (array, unit))
+                .unwrap();
+            self.disabled.remove(index);
+        }
+    }
+
+    #[test]
+    fn null_array_guard_restores_enables_and_client_texture_unit() {
+        let mut shadow = GLShadowState::default();
+        shadow.client_active_texture = 3;
+        shadow
+            .vertex_array_state
+            .set_client_state(gles11::COLOR_ARRAY, 0, true);
+        shadow
+            .vertex_array_state
+            .set_client_state(gles11::TEXTURE_COORD_ARRAY, 1, true);
+        shadow
+            .vertex_array_state
+            .set_client_state(gles11::TEXTURE_COORD_ARRAY, 3, true);
+        let original = shadow.vertex_array_state.clone();
+        let mut host = NativeArrays {
+            client_unit: 3,
+            ..Default::default()
+        };
+        unsafe {
+            let guard = guard_native_client_arrays(&mut host, &shadow).unwrap();
+            assert_eq!(
+                host.disabled,
+                [
+                    (gles11::COLOR_ARRAY, 0),
+                    (gles11::TEXTURE_COORD_ARRAY, 1),
+                    (gles11::TEXTURE_COORD_ARRAY, 3)
+                ]
+            );
+            assert_eq!(host.client_unit, 3);
+            guard.restore(&mut host);
+        }
+        assert!(host.disabled.is_empty());
+        assert_eq!(host.client_unit, 3);
+        assert_eq!(shadow.vertex_array_state, original);
+    }
+
+    // NULL denotes offset zero when a buffer was bound at pointer setup.
+    // https://registry.khronos.org/OpenGL-Refpages/es1.1/xhtml/glVertexPointer.xml
+    #[test]
+    fn buffer_offset_zero_and_valid_client_pointers_are_not_disabled() {
+        let mut shadow = GLShadowState::default();
+        for array in [FixedArray::Vertex, FixedArray::Color] {
+            shadow
+                .vertex_array_state
+                .set_client_state(array.client_state(), 0, true);
+            shadow.vertex_array_state.set_fixed_pointer(
+                array,
+                software_vao::ArrayPointer {
+                    buffer: 7,
+                    ..Default::default()
+                },
+            );
+        }
+        shadow
+            .vertex_array_state
+            .set_client_state(gles11::NORMAL_ARRAY, 0, true);
+        shadow.vertex_array_state.set_fixed_pointer(
+            FixedArray::Normal,
+            software_vao::ArrayPointer {
+                pointer: 0x1000,
+                ..Default::default()
+            },
+        );
+        // The current binding does not replace the buffer captured by Pointer.
+        shadow.array_buffer = 0;
+        let mut host = NativeArrays::default();
+        unsafe {
+            guard_native_client_arrays(&mut host, &shadow)
+                .unwrap()
+                .restore(&mut host);
+        }
+        assert!(host.disabled.is_empty());
+    }
+
+    #[test]
+    fn enabled_vertex_array_without_storage_skips_draw_before_mutating_host() {
+        let mut shadow = GLShadowState::default();
+        shadow
+            .vertex_array_state
+            .set_client_state(gles11::VERTEX_ARRAY, 0, true);
+        shadow
+            .vertex_array_state
+            .set_client_state(gles11::COLOR_ARRAY, 0, true);
+        let mut host = NativeArrays::default();
+        assert!(unsafe { guard_native_client_arrays(&mut host, &shadow) }.is_none());
+        assert!(host.disabled.is_empty());
     }
 }

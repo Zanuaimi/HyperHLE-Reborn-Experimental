@@ -717,8 +717,8 @@ pub struct Mem {
     /// The flag to control if memory is zeroed out on free (`true`, default)
     /// or on alloc (`false`).
     ///
-    /// Right now only one game, Spore Origin, is setting this value to `false`
-    /// via a game-specific hack.
+    /// Selected legacy apps and `--zero-memory-on-alloc` set this to `false`.
+    /// Allocations are still reclaimed immediately; only scrubbing moves.
     /// See [crate::Environment] for more info.
     pub(super) zero_memory_on_free: bool,
 
@@ -873,7 +873,7 @@ impl Mem {
     }
 
     pub(crate) fn enable_fastmem(&mut self) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
         {
             if self.null_segment_size == 0 {
                 log!("Dynarmic Fastmem enabled (no reserved null segment).");
@@ -901,9 +901,33 @@ impl Mem {
                 }
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(windows)]
         {
-            false
+            if self.null_segment_size == 0 {
+                log!("Dynarmic Fastmem enabled (no reserved null segment).");
+                return true;
+            }
+            match unsafe {
+                crate::mem::host::protect_guest_null_segment(
+                    self.bytes.cast(),
+                    self.null_segment_size as usize,
+                )
+            } {
+                Ok(()) => {
+                    log!(
+                        "Dynarmic Fastmem enabled with a {}-byte guarded null segment.",
+                        self.null_segment_size
+                    );
+                    true
+                }
+                Err(error) => {
+                    log!(
+                        "Dynarmic Fastmem unavailable (could not guard null segment: {}); using page table.",
+                        error
+                    );
+                    false
+                }
+            }
         }
     }
 

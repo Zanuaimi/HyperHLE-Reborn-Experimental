@@ -163,6 +163,9 @@ jobs:
             target/${{ matrix.target }}/cargo-timings/
           if-no-files-found: ignore
 
+      - name: Verify macOS executable architecture
+        run: lipo target/${{ matrix.target }}/release/touchHLE -verify_arch ${{ matrix.arch }}
+
       - name: Create .app bundle and DMG
         # `hdiutil create` periodically fails on GitHub-hosted macOS arm64
         # runners with `hdiutil: create failed - Resource busy` when

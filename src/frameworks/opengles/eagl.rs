@@ -38,6 +38,7 @@ struct EaglPresentOptions {
     trace_gl_errors: bool,
     present_mode: PresentMode,
     present_finish: bool,
+    angle_backend: bool,
     /// The framebuffer that draws to the window. This is 0 everywhere except
     /// iOS, where SDL2 renders the window through a framebuffer object of its
     /// own (see `EAGLContextHostObject::drawable_framebuffer`).
@@ -51,6 +52,20 @@ struct EaglPresentOptions {
     /// plus those of its ancestors). Zero when the layer is not transformed or
     /// when the drawable is not the layer that is being presented as fullscreen.
     layer_rotation: f32,
+}
+
+// EAGL drawables belong to the Core Animation layer tree. A movie layer
+// above the drawable must be composited with it, even if the game keeps
+// presenting or has enabled the iOS ES2 direct-presentation workaround.
+// https://developer.apple.com/documentation/quartzcore/caeagllayer
+fn can_present_without_composition(
+    drawable: id,
+    fullscreen_layer: id,
+    ios_es2_direct: bool,
+    video_overlay_active: bool,
+) -> bool {
+    !video_overlay_active
+        && (drawable == fullscreen_layer || fullscreen_layer != nil || ios_es2_direct)
 }
 
 // These are used by the EAGLDrawable protocol implemented by CAEAGLayer.
@@ -100,18 +115,28 @@ const kEAGLRenderingAPIOpenGLES3: EAGLRenderingAPI = 3;
 /// rendering with shader entry points (`glUseProgram`, `glCreateShader`, …)
 /// route through the real native ES 2.0 backend instead of falling through
 /// to the GLES 1.1-only stubs in `gles_generic`.
+///
+/// With `--no-gles3` (`no_gles3`) the result is capped at ES 2.0: a context
+/// creation that asks for ES 3.0 is refused before this function is reached
+/// (see [`rejects_gles3_request`]), and nothing else may silently hand the
+/// app an ES 3.0 driver either.
 fn effective_eagl_api(
     requested: EAGLRenderingAPI,
     prefer_gles2_context: bool,
     force_gles1_context: bool,
+    no_gles3: bool,
 ) -> EAGLRenderingAPI {
     // Hardcoded driver pin: TOUCHHLE_FORCE_EAGL_API forces the reported/
     // effective EAGL rendering API (1, 2 or 3) regardless of what the guest
     // app requested. This pins the GPU driver surface the app sees, mirroring
     // TOUCHHLE_FORCE_GLES1 on the context-creation side.
+    //
+    // `--no-gles3` still wins over the pin: a context that pretends the GPU
+    // has no ES 3.0 support must not hand out an ES 3.0 driver after all.
     if let Ok(forced) = std::env::var("TOUCHHLE_FORCE_EAGL_API") {
         let forced = forced.trim();
         if let Ok(v) = forced.parse::<EAGLRenderingAPI>() {
+            let v = clamp_forced_api_for_no_gles3(v, no_gles3);
             if (1..=3).contains(&v) && v != requested {
                 log!(
                     "EAGL: TOUCHHLE_FORCE_EAGL_API active, overriding requested API {} with {}",
@@ -138,7 +163,97 @@ fn effective_eagl_api(
         );
         return kEAGLRenderingAPIOpenGLES2;
     }
+    // Defensive cap, mirroring `clamp_forced_api_for_no_gles3`: normal
+    // context creation refuses ES 3.0 requests earlier (see
+    // `rejects_gles3_request`), but if this function is ever reached with
+    // `no_gles3` set and an ES 3.0 request it must not hand out an ES 3.0
+    // driver either.
+    if no_gles3 && requested == kEAGLRenderingAPIOpenGLES3 {
+        log!(
+            "EAGL: --no-gles3 active, capping requested \
+             kEAGLRenderingAPIOpenGLES3 at kEAGLRenderingAPIOpenGLES2"
+        );
+        return kEAGLRenderingAPIOpenGLES2;
+    }
     requested
+}
+
+/// Apply the `--no-gles3` pretence to a forced EAGL API.
+///
+/// `TOUCHHLE_FORCE_EAGL_API=3` normally pins the driver to an ES 3.0 one, but
+/// with `--no-gles3` the emulated GPU is supposed to have no ES 3.0 support at
+/// all, so the pin is capped to the newest API such a device would offer.
+fn clamp_forced_api_for_no_gles3(api: EAGLRenderingAPI, no_gles3: bool) -> EAGLRenderingAPI {
+    if no_gles3 && api == kEAGLRenderingAPIOpenGLES3 {
+        log!(
+            "EAGL: --no-gles3 active, capping TOUCHHLE_FORCE_EAGL_API=3 at \
+             kEAGLRenderingAPIOpenGLES2"
+        );
+        kEAGLRenderingAPIOpenGLES2
+    } else {
+        api
+    }
+}
+
+/// Should an `initWithAPI:` request be refused because `--no-gles3` is set?
+///
+/// On every iPhone/iPad before the A7 the GPU has no OpenGL ES 3.0 driver, so
+/// `-[EAGLContext initWithAPI:kEAGLRenderingAPIOpenGLES3]` returns `nil`.
+/// Engines that ship both a 3.0 and an older renderer (Unity 4.x, many
+/// cocos2d-x and Gameloft titles) feature-test exactly that way: a `nil`
+/// context sends them down their ES 2.0 / ES 1.1 path. Returning `nil` here
+/// reproduces the real device instead of quietly upgrading the app to a
+/// driver it did not ask for.
+fn rejects_gles3_request(requested: EAGLRenderingAPI, no_gles3: bool) -> bool {
+    no_gles3 && requested == kEAGLRenderingAPIOpenGLES3
+}
+
+#[cfg(test)]
+mod no_gles3_tests {
+    use super::*;
+
+    #[test]
+    fn gles3_context_requests_are_refused_only_with_the_pretence_on() {
+        assert!(rejects_gles3_request(kEAGLRenderingAPIOpenGLES3, true));
+        assert!(!rejects_gles3_request(kEAGLRenderingAPIOpenGLES3, false));
+        assert!(!rejects_gles3_request(kEAGLRenderingAPIOpenGLES2, true));
+        assert!(!rejects_gles3_request(kEAGLRenderingAPIOpenGLES1, true));
+    }
+
+    #[test]
+    fn a_forced_api_pin_cannot_hand_out_es3_when_the_gpu_has_none() {
+        assert_eq!(clamp_forced_api_for_no_gles3(3, true), 2);
+        assert_eq!(clamp_forced_api_for_no_gles3(2, true), 2);
+        assert_eq!(clamp_forced_api_for_no_gles3(1, true), 1);
+        assert_eq!(clamp_forced_api_for_no_gles3(3, false), 3);
+    }
+
+    #[test]
+    fn the_effective_api_never_reaches_es3_with_the_pretence_on() {
+        for requested in 1..=3 {
+            assert_ne!(
+                effective_eagl_api(requested, false, false, true),
+                kEAGLRenderingAPIOpenGLES3
+            );
+            assert_ne!(
+                effective_eagl_api(requested, true, false, true),
+                kEAGLRenderingAPIOpenGLES3
+            );
+        }
+        // The other context downgrades/upgrades still behave as before.
+        assert_eq!(
+            effective_eagl_api(2, false, true, true),
+            kEAGLRenderingAPIOpenGLES1
+        );
+        assert_eq!(
+            effective_eagl_api(1, true, false, true),
+            kEAGLRenderingAPIOpenGLES2
+        );
+        assert_eq!(
+            effective_eagl_api(3, false, false, false),
+            kEAGLRenderingAPIOpenGLES3
+        );
+    }
 }
 
 /// Host-side mirror of a few pieces of guest-visible OpenGL ES state.
@@ -158,6 +273,8 @@ fn effective_eagl_api(
 /// context (the presenter) always restores what it found, so the mirror stays
 /// valid across presents.
 pub(super) struct GLShadowState {
+    /// Errors raised while emulating operations outside the host driver.
+    pub(super) errors: std::collections::VecDeque<GLenum>,
     pub(super) resource_group_token: usize,
     /// `GL_ARRAY_BUFFER_BINDING`.
     pub(super) array_buffer: GLuint,
@@ -226,6 +343,7 @@ pub(super) struct GLShadowState {
 impl Default for GLShadowState {
     fn default() -> Self {
         GLShadowState {
+            errors: std::collections::VecDeque::new(),
             resource_group_token: 0,
             array_buffer: 0,
             element_array_buffer: Some(0),
@@ -251,11 +369,16 @@ impl Default for GLShadowState {
             client_active_texture: 0,
             vertex_array_state: VertexArrayState::default(),
             software_vao_states: HashMap::new(),
-    pending_guest_errors: std::collections::VecDeque::new(),
+            pending_guest_errors: std::collections::VecDeque::new(),
         }
     }
 }
 impl GLShadowState {
+    pub(super) fn record_error(&mut self, error: GLenum) {
+        if error != gles11::NO_ERROR && !self.errors.contains(&error) {
+            self.errors.push_back(error);
+        }
+    }
     /// Forget everything that is stored in vertex array object state.
     pub(super) fn invalidate_vao_state(&mut self) {
         self.element_array_buffer = None;
@@ -485,17 +608,29 @@ pub(super) struct EAGLContextHostObject {
     renderbuffer_drawable_bindings: Rc<RefCell<HashMap<GLuint, id>>>,
     fps_counter: Option<FpsCounter>,
     next_frame_due: Option<Instant>,
-    /// Buffers the guest currently has mapped, keyed by target and buffer
-    /// object name: `(guest mirror, driver mapping, size)`.
-    ///
-    /// The driver mapping is only set for `glMapBufferRange`, whose mapping is
-    /// still open; `glMapBufferOES` keeps the data in the guest mirror alone
-    /// and uploads it on unmap, so it never holds a driver pointer across a
-    /// guest call (see `gles_guest::glMapBufferOES`).
-    pub mapped_buffers:
-        HashMap<(GLenum, GLuint), (MutPtr<GLvoid>, Option<*mut GLvoid>, usize)>,
+    last_profiled_frame: Option<Instant>,
+    profiled_frame_intervals: Vec<f64>,
+    /// Buffer mappings are object state, shared by every context in the group.
+    pub(super) buffers: Rc<RefCell<super::buffer_mapping::BufferObjects>>,
 }
 impl HostObject for EAGLContextHostObject {}
+
+/// Deleting a renderbuffer also drops its retained EAGLDrawable association.
+/// The mapping is shared by all contexts in the EAGLSharegroup, just like GL
+/// renderbuffer names. Otherwise resizing a GLKView leaks each previous layer.
+pub(crate) fn forget_renderbuffer_drawables(env: &mut Environment, renderbuffers: &[GLuint]) {
+    let Some(context) = *env.framework_state.opengles.current_ctx_for_thread(env.current_thread) else {
+        return;
+    };
+    let drawables = {
+        let host = env.objc.borrow::<EAGLContextHostObject>(context);
+        let mut bindings = host.renderbuffer_drawable_bindings.borrow_mut();
+        renderbuffers.iter().filter_map(|buffer| bindings.remove(buffer)).collect::<Vec<_>>()
+    };
+    for drawable in drawables {
+        release(env, drawable);
+    }
+}
 
 #[derive(Default)]
 struct EAGLSharegroupHostObject {
@@ -505,6 +640,7 @@ struct EAGLSharegroupHostObject {
     retired_context: Option<Box<dyn GLESContext>>,
     resource_group_token: usize,
     renderbuffer_drawable_bindings: Rc<RefCell<HashMap<GLuint, id>>>,
+    buffers: Rc<RefCell<super::buffer_mapping::BufferObjects>>,
 }
 impl HostObject for EAGLSharegroupHostObject {}
 
@@ -519,6 +655,7 @@ fn attach_sharegroup(objc: &mut ObjC, mem: &mut crate::mem::Mem, context: id, gr
             retired_context: None,
             resource_group_token: host.present_token,
             renderbuffer_drawable_bindings: host.renderbuffer_drawable_bindings.clone(),
+            buffers: host.buffers.clone(),
         };
         let class = objc.get_known_class("EAGLSharegroup", mem);
         objc.alloc_object(class, Box::new(object), mem)
@@ -526,12 +663,13 @@ fn attach_sharegroup(objc: &mut ObjC, mem: &mut crate::mem::Mem, context: id, gr
         objc.increment_refcount(group);
         group
     };
-    let (token, bindings) = {
+    let (token, bindings, buffers) = {
         let host = objc.borrow_mut::<EAGLSharegroupHostObject>(group);
         host.contexts.push(context);
         (
             host.resource_group_token,
             host.renderbuffer_drawable_bindings.clone(),
+            host.buffers.clone(),
         )
     };
     let host = objc.borrow_mut::<EAGLContextHostObject>(context);
@@ -539,6 +677,7 @@ fn attach_sharegroup(objc: &mut ObjC, mem: &mut crate::mem::Mem, context: id, gr
     host.resource_group_token = token;
     host.shadow.resource_group_token = token;
     host.renderbuffer_drawable_bindings = bindings;
+    host.buffers = buffers;
     group
 }
 
@@ -595,6 +734,7 @@ fn sharegroup_preserves_type_identity_and_resources() {
         &first_host.renderbuffer_drawable_bindings,
         &second_host.renderbuffer_drawable_bindings
     ));
+    assert!(Rc::ptr_eq(&first_host.buffers, &second_host.buffers));
     assert_eq!(detach_sharegroup(&mut objc, first), group);
     assert!(!objc.decrement_refcount(group));
     objc.dealloc_object(first, &mut mem);
@@ -650,6 +790,22 @@ fn log_fix_min_filter_status(enabled: bool) {
     }
 }
 
+// Resolve both halves of the existing single-drawable compatibility route.
+// Keeping the driver's depth-RB name after selecting the colour drawable
+// made every presenter copy depth storage instead of the rendered image.
+fn resolve_presented_renderbuffer(
+    bindings: &HashMap<GLuint, id>,
+    reported: GLuint,
+) -> Option<(GLuint, id)> {
+    if let Some(&drawable) = bindings.get(&reported) {
+        Some((reported, drawable))
+    } else if bindings.len() == 1 {
+        bindings.iter().next().map(|(&rb, &drawable)| (rb, drawable))
+    } else {
+        None
+    }
+}
+
 pub const CLASSES: ClassExports = objc_classes! {
 
 (env, this, _cmd);
@@ -668,7 +824,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         renderbuffer_drawable_bindings: Rc::new(RefCell::new(HashMap::new())),
         fps_counter: None,
         next_frame_due: None,
-        mapped_buffers: HashMap::new(),
+        last_profiled_frame: None,
+        profiled_frame_intervals: Vec::new(),
+        buffers: Rc::default(),
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -708,6 +866,15 @@ pub const CLASSES: ClassExports = objc_classes! {
         return nil;
     }
 
+    if rejects_gles3_request(api, env.options.no_gles3) {
+        log!(
+            "App requested EAGL initWithAPI:3 (kEAGLRenderingAPIOpenGLES3) sharegroup:{:?}, \
+             returning nil: --no-gles3 reports that the GPU has no OpenGL ES 3.0 support",
+            group
+        );
+        return nil;
+    }
+
     if group == nil {
         return msg![env; this initWithAPI:api];
     }
@@ -736,6 +903,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         api,
         env.options.prefer_gles2_context,
         env.options.force_gles1_context,
+        env.options.no_gles3,
     );
 
 // Context creation can fail (e.g. no usable GL driver); like the
@@ -798,12 +966,21 @@ let mut gles_ins = match gles_ins {
         return nil;
     }
 
+    if rejects_gles3_request(api, env.options.no_gles3) {
+        log!(
+            "App requested EAGL initWithAPI:3 (kEAGLRenderingAPIOpenGLES3), returning nil: \
+             --no-gles3 reports that the GPU has no OpenGL ES 3.0 support"
+        );
+        return nil;
+    }
+
     let resource_group_token = env.objc.borrow::<EAGLContextHostObject>(this).present_token;
 
     let effective_api = effective_eagl_api(
         api,
         env.options.prefer_gles2_context,
         env.options.force_gles1_context,
+        env.options.no_gles3,
     );
 
 // Context creation can fail (e.g. no usable GL driver); report it and
@@ -861,13 +1038,8 @@ let mut gles_ins = match gles_ins {
 
 - (())dealloc {
     let group = detach_sharegroup(&mut env.objc, this);
-    let (resource_group_token, drawables, mapped_guest_buffers) = {
+    let (resource_group_token, drawables) = {
         let host_obj = env.objc.borrow_mut::<EAGLContextHostObject>(this);
-        let mapped_guest_buffers = host_obj
-            .mapped_buffers
-            .values()
-            .map(|&(guest_buf, _, _)| guest_buf)
-            .collect::<Vec<_>>();
         let resource_group_token = host_obj.resource_group_token;
         host_obj.resource_group_token = 0;
         host_obj.shadow.resource_group_token = 0;
@@ -877,11 +1049,8 @@ let mut gles_ins = match gles_ins {
         } else {
             Vec::new()
         };
-        (resource_group_token, drawables, mapped_guest_buffers)
+        (resource_group_token, drawables)
     };
-    for guest_buffer in mapped_guest_buffers {
-        env.mem.free(guest_buffer);
-    }
     for drawable in drawables {
         release(env, drawable);
     }
@@ -974,20 +1143,23 @@ let mut gles_ins = match gles_ins {
     let format_key = get_static_str(env, kEAGLDrawablePropertyColorFormat);
     let format_rgba8 = get_static_str(env, kEAGLColorFormatRGBA8);
     let format_rgb565 = get_static_str(env, kEAGLColorFormatRGB565);
+    let format_srgba8 = get_static_str(env, kEAGLColorFormatSRGBA8);
 
     let format: id = msg![env; props objectForKey:format_key];
-    // Theoretically this should map formats like:
-    // - kColorFormatRGBA8 => RGBA8_OES
-    // - kColorFormatRGB565 => RGB565_OES
-    // However, the specification of EXT_framebuffer_object allows the
-    // implementation to arbitrarily restrict which formats can be rendered to,
-    // and it seems like RGB565 isn't supported, at least on a machine with
-    // Intel HD Graphics 615 running macOS Monterey. I don't think RGBA8 is
-    // guaranteed either, but it at least seems to work.
-    if !msg![env; format isEqual:format_rgba8] && !msg![env; format isEqual:format_rgb565] {
-        log!("[renderbufferStorage:{:?} fromDrawable:{:?}] Warning: unhandled format {:?}, using RGBA8", target, drawable, format);
-    }
-    let internalformat = gles11::RGBA8_OES;
+    // EAGLDrawable.h specifies RGBA8 as the default, RGB565, and (iOS 7+)
+    // SRGBA8. Keep the resolve buffer's format consistent with GLKit's MSAA
+    // buffer; silently forcing RGBA8 makes RGB565/sRGB resolves invalid.
+    // https://developer.apple.com/documentation/opengles/eagldrawable
+    let internalformat = if format == nil || msg![env; format isEqual:format_rgba8] {
+        gles11::RGBA8_OES
+    } else if msg![env; format isEqual:format_rgb565] {
+        0x8d62 // GL_RGB565
+    } else if msg![env; format isEqual:format_srgba8] {
+        0x8c43 // GL_SRGB8_ALPHA8
+    } else {
+        log!("Unsupported EAGL drawable color format {:?}", format);
+        return false;
+    };
 
     let (width, height) = {
         // ULTRAHLE_MINIONJUMP_RENDERBUFFER_BEGIN
@@ -1263,6 +1435,21 @@ let mut gles_ins = match gles_ins {
     // plain log!() would flood, but the very first call is a key signal that
     // the app actually got past splash/init and is rendering.
     log_once!("[EAGLContext presentRenderbuffer:] first call (app reached first frame)");
+    if crate::env_flag_cached!("TOUCHHLE_FRAME_TIMES") {
+        let host = env.objc.borrow_mut::<EAGLContextHostObject>(this);
+        let now = Instant::now();
+        if let Some(previous) = host.last_profiled_frame.replace(now) {
+            host.profiled_frame_intervals.push(now.duration_since(previous).as_secs_f64() * 1000.0);
+            // Batch output to keep profiling from introducing a blocking
+            // write on every frame. Only explicit diagnostic runs collect it.
+            if host.profiled_frame_intervals.len() == 120 {
+                let samples = host.profiled_frame_intervals.iter()
+                    .map(|ms| format!("{ms:.3}")).collect::<Vec<_>>().join(",");
+                host.profiled_frame_intervals.clear();
+                log!("FRAME-TIMES context={:?} ms={}", this, samples);
+            }
+        }
+    }
     {
         static INPUT_POLL_THREAD_LOGGED: std::sync::Once = std::sync::Once::new();
         INPUT_POLL_THREAD_LOGGED.call_once(|| {
@@ -1318,10 +1505,12 @@ let mut gles_ins = match gles_ins {
             .count_frame(format_args!("EAGLContext {this:?}"), env.options.print_fps);
     }
 
+    let video_overlay_active = crate::frameworks::media_player::has_active_video(env);
     let mut fullscreen_layer = find_fullscreen_eagl_layer(env);
 
     // Unclear from documentation if this method requires the context to be
     // current, but it would be weird if it didn't?
+    let host_uses_angle = env.window.as_ref().is_some_and(|window| window.is_angle_backend());
     let Some(window) = env.window.as_mut() else {
         log_dbg!(
             "[EAGLContext presentRenderbuffer:{:#x}] ignored in headless mode",
@@ -1348,7 +1537,7 @@ let mut gles_ins = match gles_ins {
         return false;
     };
 
-    let (renderbuffer, backend_is_translator, backend_is_native_es1, backend_is_es2) = unsafe {
+    let (reported_renderbuffer, backend_is_translator, backend_is_native_es1, backend_is_es2) = unsafe {
         let mut renderbuffer = 0;
         gles.GetIntegerv(gles11::RENDERBUFFER_BINDING_OES, &mut renderbuffer);
         (
@@ -1367,51 +1556,36 @@ let mut gles_ins = match gles_ins {
         .renderbuffer_drawable_bindings
         .borrow();
 
-    // The renderbuffer reported by the driver must be the drawable's colour
-    // renderbuffer, and that is what gets keyed in the map. Some engines
-    // (cocos2d 2.x, e.g. Geometry Dash) leave a different binding current
-    // around presentRenderbuffer:, which makes the driver-reported id miss
-    // the map — on iOS the renderbuffer attached to the drawable is still
-    // presented, so fall back to the single registered binding instead of
-    // silently dropping the frame (the silent drop manifests as a permanent
-    // black screen).
-    let drawable = match bindings.get(&renderbuffer) {
-        Some(&drawable) => drawable,
-        None => {
-            if bindings.len() == 1 {
-                let (&rb, &drawable) = bindings.iter().next().unwrap();
-                {
-                    static MISMATCH_LOGGED: std::sync::Once = std::sync::Once::new();
-                    MISMATCH_LOGGED.call_once(|| {
-                        log!(
-                            "[EAGLContext presentRenderbuffer:] renderbuffer binding \
-                             mismatch: driver reports {:#x}, drawable is bound to \
-                             {:#x}; presenting the bound drawable anyway. \
-                             [this log will only be shown once]",
-                            renderbuffer,
-                            rb
-                        );
-                    });
-                }
-                drawable
-            } else {
-                log!(
-                    "Warning: can't present a renderbuffer {:#x} not bound to a \
-                     drawable ({} bound renderbuffer(s): {:?}) - frame skipped.",
-                    renderbuffer,
-                    bindings.len(),
-                    bindings.keys().copied().collect::<Vec<_>>(),
-                );
-                drop(bindings);
-                if let Some(frame_due) = frame_due {
-                    pace_frame(env, frame_due);
-                }
-                return false;
-            }
+    let Some((renderbuffer, drawable)) =
+        resolve_presented_renderbuffer(&bindings, reported_renderbuffer)
+    else {
+        log!(
+            "Warning: can't present renderbuffer {:#x} not bound to a drawable \
+             ({} bound renderbuffer(s)) - frame skipped.",
+            reported_renderbuffer,
+            bindings.len(),
+        );
+        drop(bindings);
+        if let Some(frame_due) = frame_due {
+            pace_frame(env, frame_due);
         }
+        return false;
     };
+    if renderbuffer != reported_renderbuffer {
+        static MISMATCH_LOGGED: std::sync::Once = std::sync::Once::new();
+        MISMATCH_LOGGED.call_once(|| {
+            log!(
+                "EAGL presentation binding mismatch: driver bound {:#x}; copying \
+                 registered colour renderbuffer {:#x} for drawable {:?}.",
+                reported_renderbuffer, renderbuffer, drawable
+            );
+        });
+    }
     drop(bindings);
-    if fullscreen_layer != drawable && attach_orphaned_eagl_view_to_root(env, drawable) {
+    if !video_overlay_active
+        && fullscreen_layer != drawable
+        && attach_orphaned_eagl_view_to_root(env, drawable)
+    {
         fullscreen_layer = find_fullscreen_eagl_layer(env);
     }
 
@@ -1433,11 +1607,28 @@ let mut gles_ins = match gles_ins {
         && env.options.ios_es2_direct_present
         && fullscreen_layer == nil
         && env.objc.borrow::<EAGLContextHostObject>(this).api == kEAGLRenderingAPIOpenGLES2;
-    if use_ios_es2_direct_path {
+    if use_ios_es2_direct_path && !video_overlay_active {
         log_once!("Using the iOS ES2 direct presenter for a non-fullscreen CAEAGLLayer.");
     }
 
-    if drawable == fullscreen_layer || fullscreen_layer != nil || use_ios_es2_direct_path {
+    let bypass_composition = can_present_without_composition(
+        drawable,
+        fullscreen_layer,
+        use_ios_es2_direct_path,
+        video_overlay_active,
+    );
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_PRESENT_ROUTE") {
+        static ROUTE_SAMPLES: AtomicU32 = AtomicU32::new(0);
+        let sample = ROUTE_SAMPLES.fetch_add(1, Ordering::Relaxed);
+        if sample < 8 || sample % 60 == 0 {
+            log!(
+                "PRESENT-ROUTE video_active={} bypass_composition={} drawable={:?}",
+                video_overlay_active, bypass_composition, drawable
+            );
+        }
+    }
+
+    if bypass_composition {
         // Decide between presenting on the GPU (copy the renderbuffer into a
         // texture and draw it into the window — cheap) and reading the frame
         // back to RAM and pushing it through the compositor (a full pipeline
@@ -1498,6 +1689,7 @@ let mut gles_ins = match gles_ins {
                 trace_gl_errors: env.options.trace_gl_errors,
                 present_mode: env.options.present_mode,
                 present_finish: env.options.present_finish,
+                angle_backend: host_uses_angle,
                 window_framebuffer: env
                     .objc
                     .borrow::<EAGLContextHostObject>(this)
@@ -1522,7 +1714,7 @@ let mut gles_ins = match gles_ins {
             }
         }
     } else {
-        if fullscreen_layer != nil {
+        if fullscreen_layer != nil && !video_overlay_active {
             // If there's a single layer that covers the screen, and this isn't
             // it, there's no point in presenting the output because it won't be
             // seen. Using a noisy log because it's a weird scenario and might
@@ -1681,6 +1873,7 @@ let mut gles_ins = match gles_ins {
     }
 
     if let Some(frame_due) = frame_due {
+        let _profile = crate::runtime_profile::scope(env.current_thread, "eagl.frame-sync");
         pace_frame(env, frame_due);
         }
 
@@ -1693,6 +1886,7 @@ let mut gles_ins = match gles_ins {
 - (())dealloc {
     let drawables = {
         let host = env.objc.borrow_mut::<EAGLSharegroupHostObject>(this);
+        host.buffers.borrow_mut().free_all(&mut env.mem);
         std::mem::take(&mut *host.renderbuffer_drawable_bindings.borrow_mut())
             .into_values().collect::<Vec<_>>()
     };
@@ -2243,6 +2437,7 @@ const FRAME_PACING_SPIN_BUDGET: Duration = Duration::from_millis(2);
 ///   milliseconds lands the wake-up within tens of microseconds of the
 ///   deadline — the frame pacing equivalent of a vsync phase-lock.
 fn pace_frame(env: &mut Environment, frame_due: Instant) {
+    let _profile = crate::runtime_profile::scope(env.current_thread, "eagl.frame-sync");
     let now = Instant::now();
     if frame_due <= now {
         return;
@@ -2305,7 +2500,130 @@ unsafe fn get_floats<const N: usize>(gles: &mut dyn GLES, pname: GLenum) -> [GLf
     gles.GetFloatv(pname, res.as_mut_ptr());
     res
 }
-unsafe fn get_renderbuffer_size(gles: &mut dyn GLES) -> (GLsizei, GLsizei) {
+#[cfg(test)]
+mod presentation_buffer_tests {
+    use super::*;
+
+    // BackStab keeps its ES2 render loop alive underneath MPMoviePlayer.
+    // A game-only swap must yield to the movie compositor, then resume once
+    // playback ends. Also cover the forced iOS presenter and a second layer.
+    #[test]
+    fn movie_overlay_prevents_game_only_swaps_and_gameplay_resumes() {
+        let drawable: id = crate::mem::Ptr::from_bits(0x1234);
+        let other_layer: id = crate::mem::Ptr::from_bits(0x5678);
+        for (fullscreen, ios_direct, gameplay_direct) in [
+            (drawable, false, true),
+            (other_layer, false, true),
+            (nil, true, true),
+            (nil, false, false),
+        ] {
+            assert_eq!(
+                can_present_without_composition(drawable, fullscreen, ios_direct, false),
+                gameplay_direct
+            );
+            assert!(!can_present_without_composition(
+                drawable, fullscreen, ios_direct, true
+            ));
+            assert_eq!(
+                can_present_without_composition(drawable, fullscreen, ios_direct, false),
+                gameplay_direct
+            );
+        }
+    }
+
+    struct ReadbackBackend {
+        renderbuffer: GLuint,
+        framebuffer: GLuint,
+        fail_read: bool,
+    }
+
+    #[allow(non_snake_case)]
+    impl GLES for ReadbackBackend {
+        unsafe fn GetIntegerv(&mut self, pname: GLenum, value: *mut GLint) {
+            *value = match pname {
+                gles11::RENDERBUFFER_BINDING_OES => self.renderbuffer as GLint,
+                gles11::FRAMEBUFFER_BINDING_OES => self.framebuffer as GLint,
+                _ => panic!("unexpected query {pname:#x}"),
+            };
+        }
+        unsafe fn BindRenderbufferOES(&mut self, target: GLenum, rb: GLuint) {
+            assert_eq!(target, gles11::RENDERBUFFER_OES);
+            self.renderbuffer = rb;
+        }
+        unsafe fn GetRenderbufferParameterivOES(&mut self, _target: GLenum, pname: GLenum, value: *mut GLint) {
+            let (width, height) = if self.renderbuffer == 1 { (2, 1) } else { (8, 4) };
+            *value = match pname {
+                gles11::RENDERBUFFER_WIDTH_OES => width,
+                gles11::RENDERBUFFER_HEIGHT_OES => height,
+                _ => panic!("unexpected size query {pname:#x}"),
+            };
+        }
+        unsafe fn GetFramebufferAttachmentParameterivOES(
+            &mut self, _target: GLenum, attachment: GLenum, _pname: GLenum, value: *mut GLint,
+        ) {
+            assert_eq!(self.framebuffer, 10);
+            assert_eq!(attachment, gles11::COLOR_ATTACHMENT0_OES);
+            *value = 1;
+        }
+        unsafe fn CheckFramebufferStatusOES(&mut self, _target: GLenum) -> GLenum {
+            gles11::FRAMEBUFFER_COMPLETE_OES
+        }
+        unsafe fn Finish(&mut self) {}
+        unsafe fn ReadPixels(&mut self, _x: GLint, _y: GLint, width: GLsizei, height: GLsizei,
+                            format: GLenum, type_: GLenum, pixels: *mut GLvoid) {
+            assert_eq!((width, height), (2, 1));
+            assert_eq!(self.framebuffer, 10);
+            assert_eq!((format, type_), (gles11::RGBA, gles11::UNSIGNED_BYTE));
+            if !self.fail_read {
+                let colours = [255u8, 0, 0, 255, 0, 255, 0, 255];
+                std::ptr::copy_nonoverlapping(colours.as_ptr(), pixels.cast(), colours.len());
+            }
+        }
+    }
+
+    // A depth binding must not replace either the colour image or its size.
+    // https://registry.khronos.org/OpenGL/extensions/OES/OES_framebuffer_object.txt
+    #[test]
+    fn colour_readback_keeps_guest_depth_binding_and_framebuffer() {
+        let drawable: id = crate::mem::Ptr::from_bits(0x1234);
+        let bindings = HashMap::from([(1, drawable)]);
+        let (rb, selected) = resolve_presented_renderbuffer(&bindings, 2).unwrap();
+        assert_eq!((rb, selected), (1, drawable));
+        let mut backend = ReadbackBackend { renderbuffer: 2, framebuffer: 10, fail_read: false };
+        let (pixels, width, height) = unsafe { read_renderbuffer(&mut backend, rb, Vec::new()) };
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(pixels, [255, 0, 0, 255, 0, 255, 0, 255]);
+        assert_eq!((backend.renderbuffer, backend.framebuffer), (2, 10));
+        // The default backend methods panic if a temporary FBO is created:
+        // the real application's colour attachment must remain the source.
+    }
+
+    #[test]
+    fn multiple_drawables_require_an_explicit_binding() {
+        let first: id = crate::mem::Ptr::from_bits(0x1234);
+        let second: id = crate::mem::Ptr::from_bits(0x5678);
+        let bindings = HashMap::from([(1, first), (3, second)]);
+        assert_eq!(resolve_presented_renderbuffer(&bindings, 3), Some((3, second)));
+        assert_eq!(resolve_presented_renderbuffer(&bindings, 2), None);
+        assert_eq!(resolve_presented_renderbuffer(&HashMap::new(), 2), None);
+    }
+
+    #[test]
+    fn failed_readback_does_not_expose_old_or_uninitialized_pixels() {
+        let mut backend = ReadbackBackend { renderbuffer: 2, framebuffer: 10, fail_read: true };
+        let (pixels, _, _) = unsafe { read_renderbuffer(&mut backend, 1, vec![0xaa; 8]) };
+        assert_eq!(pixels, [0; 8]);
+    }
+}
+
+// Size queries address the bound RB, not a framebuffer's colour attachment.
+// Select the requested object temporarily and preserve the guest binding.
+// https://registry.khronos.org/OpenGL/extensions/OES/OES_framebuffer_object.txt
+unsafe fn get_renderbuffer_size(gles: &mut dyn GLES, renderbuffer: GLuint) -> (GLsizei, GLsizei) {
+    let old_renderbuffer = get_int(gles, gles11::RENDERBUFFER_BINDING_OES) as GLuint;
+    if old_renderbuffer != renderbuffer {
+        gles.BindRenderbufferOES(gles11::RENDERBUFFER_OES, renderbuffer);
+    }
     let mut width: GLint = 0;
     let mut height: GLint = 0;
     gles.GetRenderbufferParameterivOES(
@@ -2318,20 +2636,22 @@ unsafe fn get_renderbuffer_size(gles: &mut dyn GLES) -> (GLsizei, GLsizei) {
         gles11::RENDERBUFFER_HEIGHT_OES,
         &mut height,
     );
+    if old_renderbuffer != renderbuffer {
+        gles.BindRenderbufferOES(gles11::RENDERBUFFER_OES, old_renderbuffer);
+    }
     (width, height)
 }
 
-/// Copies the pixels in a renderbuffer bound to `GL_RENDERBUFFER_BINDING_OES`
-/// (which should be provided by the app) to a provided [Vec], trying to avoid
+/// Copies the selected colour renderbuffer to a provided [Vec], trying to avoid
 /// noticeably modifying OpenGL ES state while doing so.
 ///
 /// This uses `glReadPixels()`, with all the associated performance risks. Any
-/// existing content in the [Vec] will bereplaced. The format is RGBA8.
+/// existing content in the [Vec] will be replaced. The format is RGBA8.
 /// The returned values are the [Vec], the width and height.
 ///
 /// The provided context must be current.
 unsafe fn read_renderbuffer(gles: &mut dyn GLES, renderbuffer: GLuint, mut pixel_buffer: Vec<u8>) -> (Vec<u8>, u32, u32) {
-    let (width, height) = get_renderbuffer_size(gles);
+    let (width, height) = get_renderbuffer_size(gles, renderbuffer);
     let width_u32: u32 = width.try_into().unwrap();
     let height_u32: u32 = height.try_into().unwrap();
 
@@ -2393,8 +2713,10 @@ unsafe fn read_renderbuffer(gles: &mut dyn GLES, renderbuffer: GLuint, mut pixel
         .unwrap()
         .checked_mul(4)
         .unwrap();
+    // ReadPixels can fail without writing anything (e.g. an incomplete
+    // framebuffer). Never expose uninitialized allocation bytes as a frame.
     pixel_buffer.clear();
-    pixel_buffer.reserve_exact(size);
+    pixel_buffer.resize(size, 0);
     let before = Instant::now();
     gles.ReadPixels(
         0,
@@ -2411,7 +2733,23 @@ unsafe fn read_renderbuffer(gles: &mut dyn GLES, renderbuffer: GLuint, mut pixel
         height,
         Instant::now().saturating_duration_since(before)
     );
-    pixel_buffer.set_len(size);
+
+    if gles.is_native_es1() {
+        static READBACK_FRAMES: AtomicU32 = AtomicU32::new(0);
+        let frame = READBACK_FRAMES.fetch_add(1, Ordering::Relaxed);
+        if matches!(frame, 0 | 60 | 300 | 600 | 1800 | 3600) {
+            let step = (pixel_buffer.len() / 4 / 256).max(1);
+            let colour_samples = pixel_buffer.chunks_exact(4).step_by(step)
+                .filter(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0).count();
+            log!(
+                "Native ES1 readback #{}: rb={:#x} {}x{}, guest_fbo={:#x}, \
+                 colour_attachment={:#x}, status={:#x}, app_fbo={}, \
+                 nonblack_samples={}",
+                frame, renderbuffer, width, height, old_framebuffer,
+                attached_renderbuffer, framebuffer_status, use_bound_framebuffer, colour_samples
+            );
+        }
+    }
 
     if !use_bound_framebuffer {
         gles.DeleteFramebuffersOES(1, &src_framebuffer);
@@ -2477,13 +2815,7 @@ unsafe fn present_renderbuffer_es2(
     // Resolve the renderbuffer supplied by `-presentRenderbuffer:` into a
     // texture with cached ES 2.0 objects. Passing this explicit object avoids
     // trusting a guest's later renderbuffer binding.
-    let (width, height) = {
-        let mut w: GLint = 0;
-        let mut h: GLint = 0;
-        gles.GetRenderbufferParameteriv(gles2::RENDERBUFFER, gles2::RENDERBUFFER_WIDTH, &mut w);
-        gles.GetRenderbufferParameteriv(gles2::RENDERBUFFER, gles2::RENDERBUFFER_HEIGHT, &mut h);
-        (w, h)
-    };
+    let (width, height) = get_renderbuffer_size(gles, renderbuffer);
 
     let present_objects = ensure_present_objects(gles);
     if width > 0 && height > 0 {
@@ -2756,6 +3088,7 @@ unsafe fn present_renderbuffer_es2(
     crate::gles::perf_overlay::draw_es2(gles, viewport, context_token);
     crate::trainer_ui::draw_es2(gles, viewport, context_token);
     crate::quick_menu::draw_es2(gles, viewport, context_token);
+    crate::button_bind::draw_es2(gles, viewport, context_token);
 
     // Optional: virtual cursor.
     if let Some((cx, cy, pressed)) = virtual_cursor_visible_at {
@@ -2926,6 +3259,8 @@ thread_local! {
     // 1.1 present path.
     static PRESENT_ES1_REJECTED_CAPS: std::cell::Cell<Option<RejectedCaps>> =
         const { std::cell::Cell::new(None) };
+    static PRESENT_ES1_TEXTURE_UNITS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
     /// GL object names are context-local unless contexts share a sharegroup.
     /// Keep every presenter cache tied to the EAGLContext host object so a game
     /// switching contexts cannot use another context's program/FBO/texture.
@@ -2953,6 +3288,7 @@ fn invalidate_present_cache_for_context(context_token: usize) {
         // frame against the previous session's route would report a route
         // "change" that never happened within either session.
         LAST_PRESENT_ROUTE.store(PRESENT_ROUTE_UNSET, Ordering::Relaxed);
+        PRESENT_ES1_TEXTURE_UNITS.with(|cell| cell.set(None));
         log!("EAGL presenter: invalidated cached GL objects after EAGL context switch");
     }
 }
@@ -3535,6 +3871,54 @@ unsafe fn ensure_present_objects(gles: &mut dyn GLES) -> PresentObjects {
     result
 }
 
+/// A presentation quad uses server and client texture unit zero. Both
+/// selectors are independent, and every enabled server unit participates
+/// in fixed-function drawing, even when no coordinate array is enabled.
+/// https://registry.khronos.org/OpenGL-Refpages/es1.1/xhtml/glActiveTexture.xml
+struct PresentTextureUnits {
+    server: GLenum,
+    client: GLenum,
+    enabled: Vec<GLenum>,
+}
+impl PresentTextureUnits {
+    unsafe fn capture(gles: &mut dyn GLES) -> Self {
+        let server = get_int(gles, gles11::ACTIVE_TEXTURE) as GLenum;
+        let client = get_int(gles, gles11::CLIENT_ACTIVE_TEXTURE) as GLenum;
+        let count = PRESENT_ES1_TEXTURE_UNITS.with(|cell| {
+            if let Some(count) = cell.get() {
+                return count;
+            }
+            let count = get_int(gles, gles11::MAX_TEXTURE_UNITS).max(1) as usize;
+            cell.set(Some(count));
+            count
+        });
+        let mut enabled = Vec::new();
+        for unit in 1..count {
+            let texture = gles11::TEXTURE0 + unit as GLenum;
+            gles.ActiveTexture(texture);
+            if gles.IsEnabled(gles11::TEXTURE_2D) != gles11::FALSE {
+                gles.Disable(gles11::TEXTURE_2D);
+                enabled.push(texture);
+            }
+        }
+        gles.ActiveTexture(gles11::TEXTURE0);
+        gles.ClientActiveTexture(gles11::TEXTURE0);
+        Self {
+            server,
+            client,
+            enabled,
+        }
+    }
+    unsafe fn restore(self, gles: &mut dyn GLES) {
+        for texture in self.enabled {
+            gles.ActiveTexture(texture);
+            gles.Enable(gles11::TEXTURE_2D);
+        }
+        gles.ActiveTexture(self.server);
+        gles.ClientActiveTexture(self.client);
+    }
+}
+
 /// Copies the pixels in a renderbuffer bound to `GL_RENDERBUFFER_BINDING_OES`
 /// (which should be provided by the app) to a texture and presents it with
 /// [present_frame], trying to avoid noticeably modifying OpenGL ES state while
@@ -3579,6 +3963,9 @@ unsafe fn present_renderbuffer(
     options: EaglPresentOptions,
     context_token: usize,
 ) {
+    let _profile = crate::runtime_profile::scope(env.current_thread, "eagl.presentation");
+    crate::runtime_profile::report();
+
     // Capture this up front because the env borrow is moved into the GL
     // context machinery below.
     let trace_gl_errors = options.trace_gl_errors;
@@ -3791,7 +4178,10 @@ unsafe fn present_renderbuffer(
             context_token,
         );
         std::mem::drop(gles_boxed);
-        env.window.as_mut().unwrap().swap_window();
+        {
+            let _profile = crate::runtime_profile::scope(env.current_thread, "eagl.swap");
+            env.window.as_mut().unwrap().swap_window();
+        }
         return;
     }
     if gles.is_translator() {
@@ -3815,7 +4205,7 @@ unsafe fn present_renderbuffer(
     // draw to the default framebuffer via a textured quad, which can be
     // rotated, scaled or letterboxed as appropriate.
 
-    let (width, height) = get_renderbuffer_size(gles);
+    let (width, height) = get_renderbuffer_size(gles, renderbuffer);
     {
         static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -3845,11 +4235,7 @@ unsafe fn present_renderbuffer(
     // To avoid confusing the guest app, we need to be able to undo any
     // state changes we make.
     let old_framebuffer: GLuint = get_int(gles, gles11::FRAMEBUFFER_BINDING_OES) as _;
-    let old_active_texture: GLuint = get_int(gles, gles11::ACTIVE_TEXTURE) as _;
-    // The present texture must be bound on unit 0: the guest may have left a
-    // different unit active, and binding to it would both draw the present
-    // quad with the wrong texture and corrupt the guest's unit binding.
-    gles.ActiveTexture(gles11::TEXTURE0);
+    let texture_units = PresentTextureUnits::capture(gles);
     let old_texture_2d: GLuint = get_int(gles, gles11::TEXTURE_BINDING_2D) as _;
     {
         static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -3988,58 +4374,21 @@ unsafe fn present_renderbuffer(
             );
             (texture, false)
         };
-    // glCopyTex(Sub)Image2D from the bound framebuffer is ordered after the
-    // app's draws into it by the driver; that's what the spec guarantees and
-    // what every driver we've seen honours. We used to glFinish() here
-    // regardless, on the suspicion that a Mali-G57 r32p1 "title menu renders
-    // as a uniform colour" bug was a missing tile resolve — it turned out to
-    // be mipmap-incomplete textures (see fix_texture_min_filter). A full
-    // pipeline drain every frame is the single most expensive thing a
-    // presenter can do on a tile-based GPU (it serialises CPU and GPU and
-    // defeats the driver's frame pipelining), so it is opt-in now:
-    // --present-finish / TOUCHHLE_PRESENT_FINISH=1.
-    // Tile-based GPUs resolve the app's draws to the renderbuffer's main
-    // memory at well-defined sync points. CopyTex(Sub)Image2D is spec-ordered
-    // after the app's draws, but real ES 1.1 surfaces (Adreno/Mali, native or
-    // over ANGLE) have historically needed an explicit drain for alpha-blended
-    // 2D scenes (many small quads): without it, the copy can race the tile
-    // resolve and produce partially-drawn / garbled frames, while 3D scenes
-    // (few big depth-tested draws) usually happen to be fine. Keep the full
-    // drain as the default on native ES 1.1 backends (it was unconditional
-    // before the GPU-present rework); on ES 2.0 shader backends the resolve
-    // is reliable, so it stays opt-in there.
-    let native_es1 = gles.is_native_es1();
+    // Copies are ordered after draws. ANGLE's Vulkan path explicitly records
+    // source transfer reads and destination writes and closes the render pass;
+    // it needs no CPU/GPU pipeline drain. Retain the vendor-native ES1 option
+    // for older drivers, and the user's explicit --present-finish override.
+    // https://github.com/google/angle/blob/b7a90a6cc08e52857a6addc2bc2e569b7b01e9df/src/libANGLE/renderer/vulkan/TextureVk.cpp
     let finish_before_copy = options.present_finish
-        || (native_es1 && !crate::env_flag_cached!("TOUCHHLE_NO_PRESENT_FINISH"));
-    if finish_before_copy && !options.present_finish {
-        log_once!(
-            "EAGL presenter: native ES1.1 backend - forcing glFinish before the \
-             renderbuffer copy (tile-resolve safety for 2D alpha-blended games; \
-             opt out with TOUCHHLE_NO_PRESENT_FINISH=1)."
-        );
-    }
+        || (gles.is_native_es1()
+            && !options.angle_backend
+            && !crate::env_flag_cached!("TOUCHHLE_NO_PRESENT_FINISH"));
     if finish_before_copy {
         gles.Finish();
     }
-    // A guest that renders 2D UI (level-select lists, HUD panels, ...) very
-    // commonly leaves GL_SCISSOR_TEST enabled at present time — iOS titles
-    // never notice because iOS's own present path ignores scissor when
-    // resolving the drawable. Our CopyTex(Sub)Image2D readout is NOT
-    // ignored: pixels outside the guest's scissor box are never copied, so
-    // every frame would present only the scissored sub-region while the
-    // rest of the texture keeps stale content from older frames (the
-    // "Geometry Dash glitched frame" symptom). Disable the test for the
-    // copy; the generic caps save/restore loop below puts the enable flag
-    // back for the guest after the present quad.
-    let old_scissor_box: [GLint; 4] = get_ints(gles, gles11::SCISSOR_BOX);
-    gles.Disable(gles11::SCISSOR_TEST);
-    // Same story for the pack alignment: glCopyTex(Sub)Image2D reads rows
-    // with GL_PACK_ALIGNMENT, and a guest that uploaded odd-stride data
-    // with a non-default alignment skews every copied row and mangles the
-    // presented image. RGBA8 rows are always 4-byte aligned, so alignment
-    // 1 is always valid here and never changes the image.
-    let old_pack_alignment: GLint = get_int(gles, gles11::PACK_ALIGNMENT);
-    gles.PixelStorei(gles11::PACK_ALIGNMENT, 1);
+    // CopyTex(Sub)Image2D is unaffected by scissor and pixel pack state.
+    // Save the guest enables below before disabling them for the quad.
+    // https://registry.khronos.org/OpenGL-Refpages/es1.1/xhtml/glCopyTexSubImage2D.xml
     if storage_valid {
         // Steady state: copy into the preallocated storage without
         // redefining it.
@@ -4101,17 +4450,6 @@ unsafe fn present_renderbuffer(
             "after Finish + CopyTexImage2D",
         );
     }
-    // Restore the guest's pixel-store state now that the copy is done; the
-    // scissor box is restored too so a guest that reads pixels itself
-    // (screenshots) is unaffected. The scissor TEST stays disabled until
-    // the generic caps restore loop re-enables it after the present quad.
-    gles.PixelStorei(gles11::PACK_ALIGNMENT, old_pack_alignment);
-    gles.Scissor(
-        old_scissor_box[0],
-        old_scissor_box[1],
-        old_scissor_box[2],
-        old_scissor_box[3],
-    );
     // Black-frame detector, part 1: sample the source while the framebuffer
     // we copied from is still bound.
     let probe_source_max = if probe_active {
@@ -4663,15 +5001,6 @@ unsafe fn present_renderbuffer(
     // the app's previous texture, which also unbinds ours.
 
     // Restore all the state saved before rendering
-    for (&is_enabled, info) in old_arrays.iter().zip(gles1_on_gl2::ARRAYS.iter()) {
-        // Any non-zero GLboolean counts as enabled: a driver answering a
-        // query with garbage must not be able to panic the emulator here.
-        if is_enabled != gles11::FALSE {
-            gles.EnableClientState(info.name);
-        } else {
-            gles.DisableClientState(info.name);
-        }
-    }
     for (&saved, &name) in old_capabilities
         .iter()
         .zip(gles1_on_gl2::CAPABILITIES.iter())
@@ -4741,6 +5070,15 @@ unsafe fn present_renderbuffer(
         old_tex_coord_array_pointer,
     );
     gles.BindBuffer(gles11::ARRAY_BUFFER, old_array_buffer);
+    for (&is_enabled, info) in old_arrays.iter().zip(gles1_on_gl2::ARRAYS.iter()) {
+        // Any non-zero GLboolean counts as enabled: a driver answering a
+        // query with garbage must not be able to panic the emulator here.
+        if is_enabled != gles11::FALSE {
+            gles.EnableClientState(info.name);
+        } else {
+            gles.DisableClientState(info.name);
+        }
+    }
     gles.BlendFunc(old_blend_sfactor, old_blend_dfactor);
     {
         static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4788,7 +5126,7 @@ unsafe fn present_renderbuffer(
     // (see the ActiveTexture switch at the top), so restore both the unit
     // and the texture binding.
     gles.BindTexture(gles11::TEXTURE_2D, old_texture_2d);
-    gles.ActiveTexture(old_active_texture);
+    texture_units.restore(gles);
     gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, old_framebuffer);
     {
         static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5147,5 +5485,65 @@ mod present_rotation_tests {
         let override_matrix = turn(std::f32::consts::PI);
         let result = present_rotation_matrix(override_matrix, false, 0.0, true);
         assert_eq!(quarter_turns(result), 2);
+    }
+}
+
+#[cfg(test)]
+mod present_texture_unit_tests {
+    use super::*;
+
+    struct TextureUnits {
+        server: usize,
+        client: usize,
+        enabled: [bool; 4],
+    }
+    #[allow(non_snake_case)]
+    impl GLES for TextureUnits {
+        unsafe fn GetIntegerv(&mut self, name: GLenum, value: *mut GLint) {
+            *value = match name {
+                gles11::ACTIVE_TEXTURE => gles11::TEXTURE0 as GLint + self.server as GLint,
+                gles11::CLIENT_ACTIVE_TEXTURE => gles11::TEXTURE0 as GLint + self.client as GLint,
+                gles11::MAX_TEXTURE_UNITS => self.enabled.len() as GLint,
+                _ => panic!("Unexpected query: {name:#x}"),
+            };
+        }
+        unsafe fn ActiveTexture(&mut self, unit: GLenum) {
+            self.server = (unit - gles11::TEXTURE0) as usize;
+        }
+        unsafe fn ClientActiveTexture(&mut self, unit: GLenum) {
+            self.client = (unit - gles11::TEXTURE0) as usize;
+        }
+        unsafe fn IsEnabled(&mut self, name: GLenum) -> GLboolean {
+            assert_eq!(name, gles11::TEXTURE_2D);
+            self.enabled[self.server] as GLboolean
+        }
+        unsafe fn Enable(&mut self, name: GLenum) {
+            assert_eq!(name, gles11::TEXTURE_2D);
+            self.enabled[self.server] = true;
+        }
+        unsafe fn Disable(&mut self, name: GLenum) {
+            assert_eq!(name, gles11::TEXTURE_2D);
+            self.enabled[self.server] = false;
+        }
+    }
+
+    #[test]
+    fn presentation_isolates_unit_zero_and_restores_independent_selectors() {
+        invalidate_present_cache_for_context(crate::gles::perf_overlay::allocate_context_token());
+        let mut host = TextureUnits {
+            server: 2,
+            client: 3,
+            enabled: [true, false, true, true],
+        };
+        unsafe {
+            let saved = PresentTextureUnits::capture(&mut host);
+            assert_eq!(host.server, 0);
+            assert_eq!(host.client, 0);
+            assert_eq!(host.enabled, [true, false, false, false]);
+            saved.restore(&mut host);
+        }
+        assert_eq!(host.server, 2);
+        assert_eq!(host.client, 3);
+        assert_eq!(host.enabled, [true, false, true, true]);
     }
 }

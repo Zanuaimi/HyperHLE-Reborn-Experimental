@@ -151,16 +151,22 @@ fn CGFontCreateWithDataProvider(env: &mut Environment, provider: CGDataProviderR
     let bytes = cg_data_provider::borrow_bytes(env, provider).to_vec();
     // Per Apple's Core Graphics documentation, CGFontCreateWithDataProvider
     // returns NULL if a font can't be created from the provided data, rather
-    // than crashing. Honour that contract instead of panicking on bad data.
+    // than crashing. `--fix-text` honours that contract; the legacy path keeps
+    // the old Liberation Sans fallback so text stays visible.
     let font = match Font::from_vec(bytes) {
         Some(f) => f,
         None => {
-            // The font data could not be parsed — most likely a CFF/OTTO OpenType
-            // font, which rusttype does not support. Fall back to the bundled
-            // sans-serif font so text is at least visible rather than invisible.
+            if env.options.fix_text {
+                log!("CGFontCreateWithDataProvider: invalid font data");
+                return Ptr::null();
+            }
+            // Legacy behavior: many Unity games ship a font this rasterizer
+            // cannot parse (older CFF/OTTO or otherwise unusual tables).
+            // Returning NULL made their text disappear completely, so fall
+            // back to the bundled sans-serif font so it stays visible.
             log!(
-                "CGFontCreateWithDataProvider: could not parse font data (possibly CFF/OTTO); \
-                  falling back to Liberation Sans"
+                "CGFontCreateWithDataProvider: could not parse font data \
+                 (possibly CFF/OTTO); falling back to Liberation Sans"
             );
             Font::sans_regular()
         }
@@ -306,56 +312,8 @@ fn CGFontCopyGlyphNameForGlyph(
 // MARK: - Name queries
 // =========================================================================
 
-/// `CFStringRef CGFontCopyPostScriptName(CGFontRef font)`
-fn CGFontCopyPostScriptName(env: &mut Environment, font: CGFontRef) -> CFStringRef {
-    if font.is_null() {
-        return nil;
-    }
-    if is_data_provider_font(env, font) {
-        // Try to extract PostScript name from the 'name' table (nameID=6).
-        let name_data = env
-            .objc
-            .borrow::<CGFontHostObject>(font)
-            .font
-            .table_data(0x6E616D65 /* 'name' */);
-        if let Some(data) = name_data {
-            if let Some(ps_name) = extract_name_from_name_table(&data, 6) {
-                return ns_string::from_rust_string(env, ps_name);
-            }
-        }
-        return nil;
-    }
-    // UIFont-backed path
-    let name: id = msg![env; font fontName];
-    if name == nil {
-        return nil;
-    }
-    msg![env; name copy]
-}
-
-/// `CFStringRef CGFontCopyFullName(CGFontRef font)`
-fn CGFontCopyFullName(env: &mut Environment, font: CGFontRef) -> CFStringRef {
-    if font.is_null() {
-        return nil;
-    }
-    if is_data_provider_font(env, font) {
-        // Full name is nameID=4 in the 'name' table.
-        let name_data = env
-            .objc
-            .borrow::<CGFontHostObject>(font)
-            .font
-            .table_data(0x6E616D65 /* 'name' */);
-        if let Some(data) = name_data {
-            if let Some(full_name) = extract_name_from_name_table(&data, 4) {
-                return ns_string::from_rust_string(env, full_name);
-            }
-        }
-        return nil;
-    }
-    CGFontCopyPostScriptName(env, font)
-}
-
-/// Extract a name record from a TrueType 'name' table.
+/// Extract a name record from a TrueType 'name' table the way the legacy
+/// code did (platform 3/encoding 1, platform 1/encoding 0, or platform 0).
 /// `name_id`: 1=family, 2=subfamily, 4=full name, 6=PostScript name
 fn extract_name_from_name_table(data: &[u8], name_id: u16) -> Option<String> {
     if data.len() < 6 {
@@ -411,6 +369,66 @@ fn extract_name_from_name_table(data: &[u8], name_id: u16) -> Option<String> {
         }
     }
     None
+}
+
+/// `CFStringRef CGFontCopyPostScriptName(CGFontRef font)`
+fn CGFontCopyPostScriptName(env: &mut Environment, font: CGFontRef) -> CFStringRef {
+    if font.is_null() {
+        return nil;
+    }
+    if is_data_provider_font(env, font) {
+        if env.options.fix_text {
+            if let Some(name) = env.objc.borrow::<CGFontHostObject>(font).font.name(6) {
+                return ns_string::from_rust_string(env, name);
+            }
+        } else {
+            // Legacy name-table parsing.
+            let name_data = env
+                .objc
+                .borrow::<CGFontHostObject>(font)
+                .font
+                .table_data(0x6E616D65 /* 'name' */);
+            if let Some(data) = name_data {
+                if let Some(ps_name) = extract_name_from_name_table(&data, 6) {
+                    return ns_string::from_rust_string(env, ps_name);
+                }
+            }
+        }
+        return nil;
+    }
+    // UIFont-backed path
+    let name: id = msg![env; font fontName];
+    if name == nil {
+        return nil;
+    }
+    msg![env; name copy]
+}
+
+/// `CFStringRef CGFontCopyFullName(CGFontRef font)`
+fn CGFontCopyFullName(env: &mut Environment, font: CGFontRef) -> CFStringRef {
+    if font.is_null() {
+        return nil;
+    }
+    if is_data_provider_font(env, font) {
+        if env.options.fix_text {
+            if let Some(name) = env.objc.borrow::<CGFontHostObject>(font).font.name(4) {
+                return ns_string::from_rust_string(env, name);
+            }
+        } else {
+            let name_data = env
+                .objc
+                .borrow::<CGFontHostObject>(font)
+                .font
+                .table_data(0x6E616D65 /* 'name' */);
+            if let Some(data) = name_data {
+                if let Some(full_name) = extract_name_from_name_table(&data, 4) {
+                    return ns_string::from_rust_string(env, full_name);
+                }
+            }
+        }
+        return nil;
+    }
+    CGFontCopyPostScriptName(env, font)
 }
 
 // =========================================================================

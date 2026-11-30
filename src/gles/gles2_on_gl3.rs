@@ -32,11 +32,8 @@
 //!   truth for both `EAGL` ES 2.0 and ES 3.0 paths and zero behavioural
 //!   drift between the two.
 //!
-//! GLSL ES 1.00 shader source is translated to desktop GLSL 1.20 by
-//! [`crate::gles::gles2_glsl::translate_glsl_es_to_120`] before being passed
-//! to the driver. The GL 3.3 Core context still accepts `#version 120`
-//! shaders because compatibility with older shader profiles is part of the
-//! core spec.
+//! ShaderSource translates the guest's GLSL ES to the GLSL 3.30 Core stage
+//! interfaces and built-ins required by the selected desktop context.
 
 use super::gles3_on_gl3::GLES3OnGL3Context;
 use super::gles_generic::GLES;
@@ -64,7 +61,7 @@ impl GLESContext for GLES2OnGL3Context {
     fn make_current<'gl_ctx, 'win: 'gl_ctx>(
         &'gl_ctx mut self,
         window: &'win mut Window,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         // Delegate verbatim to the GL 3.3 Core backend. The `advertise_es3`
         // flag stored inside `inner` is what gives the resulting trait object
         // its OpenGL ES 2.0 identity (see [`GLES::is_es3`]).
@@ -75,7 +72,7 @@ impl GLESContext for GLES2OnGL3Context {
         &'gl_ctx mut self,
         make_current_fn: &mut dyn FnMut(&crate::window::GLContext),
         loader_fn: &mut dyn FnMut(&'static str) -> *const std::ffi::c_void,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         self.inner
             .make_current_unchecked_for_window(make_current_fn, loader_fn)
     }

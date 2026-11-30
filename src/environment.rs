@@ -70,6 +70,8 @@ pub struct Thread {
     /// If this is not [ThreadBlock::NotBlocked], the thread is not executing
     /// until a certain condition is fufilled.
     pub blocked_by: ThreadBlock,
+    /// Result of the current timed mutex wait, set by the scheduler.
+    pub(crate) timed_mutex_acquired: bool,
     /// Container for thread local state of various child modules
     pub thread_local_framework_state: frameworks::ThreadLocalState,
     /// Whether the current API dispatch came directly from a guest SVC.
@@ -408,8 +410,10 @@ pub enum ThreadBlock {
     GuestSleeping(Instant),
     // Thread is waiting for a mutex to unlock.
     Mutex(MutexId),
+    // Mutex acquisition with a deadline in guest time.
+    TimedMutex(MutexId, Instant),
     // Thread is waiting on a semaphore.
-    Semaphore(MutPtr<sem_t>),
+    Semaphore(Rc<libc::semaphore::SemaphoreWaiter>),
     // Thread is waiting on a condition variable
     Condition(MutPtr<pthread_cond_t>, Option<Duration>),
     // Thread is waiting for another thread to finish (joining).
@@ -437,6 +441,7 @@ impl std::fmt::Display for ThreadBlock {
                 }
             }
             ThreadBlock::Mutex(ptr) => write!(f, "Blocked on mutex {ptr:?}"),
+            ThreadBlock::TimedMutex(ptr, _) => write!(f, "Blocked on timed mutex {ptr:?}"),
             ThreadBlock::Semaphore(ptr) => write!(f, "Blocked on semaphore {ptr:?}"),
             ThreadBlock::Condition(ptr, _) => write!(f, "Blocked on condition {ptr:?}"),
             // tid adds 1 to match gdb's thread numbers
@@ -801,7 +806,7 @@ impl Environment {
         let executable_path = bundle.executable_path();
         let executable_name = executable_path.file_name().unwrap().to_string();
         let executable_bytes = fs
-            .read(&executable_path)
+            .read_shared(&executable_path)
             .map_err(|_| "Could not load executable: Could not read executable file".to_string())?;
 
         let window = if options.headless {
@@ -895,7 +900,11 @@ impl Environment {
             && !is_critter_crunch
             && !is_geometry_dash
             && !is_wheres_my_water
-            && !is_gravity_guy;
+            && !is_gravity_guy
+            && !options.zero_memory_on_alloc;
+        if options.zero_memory_on_alloc {
+            log!("Heap compatibility: preserving freed bytes until reuse; zeroing memory on allocation.");
+        }
         if is_spore {
             log!("Applying game-specific hack for Spore Origins: zeroing memory on alloc instead of free.");
         }
@@ -1248,6 +1257,7 @@ impl Environment {
         let main_thread = Thread {
             state: ThreadState::Running,
             blocked_by: ThreadBlock::NotBlocked,
+            timed_mutex_acquired: false,
             return_value: None,
             guest_context: None,
             host_context: Some(main_thread_init_routine),
@@ -1311,6 +1321,11 @@ impl Environment {
             env.options.fps_limit,
             env.options.memory_limit_mb,
             !env.options.trainer_disabled,
+        );
+        // The "Bind buttons" overlay loads this app's saved gamepad bindings.
+        crate::button_bind::init(
+            env.options.bind_buttons,
+            Some(launched_bundle_id.as_str()),
         );
 
         if env.options.dumping_options.any() {
@@ -1465,6 +1480,7 @@ impl Environment {
         let main_thread = Thread {
             state: ThreadState::Running,
             blocked_by: ThreadBlock::NotBlocked,
+            timed_mutex_acquired: false,
             return_value: None,
             guest_context: None,
             host_context: None,
@@ -1532,9 +1548,11 @@ impl Environment {
 
         env.cpu.set_cpsr(cpu::Cpu::CPSR_USER_MODE);
 
-        // The quick menu belongs to games, not to the picker's own screen.
+        // The quick menu and the "Bind buttons" overlay belong to games, not
+        // to the picker's own screen.
         if !env.options.headless {
             crate::quick_menu::disable();
+            crate::button_bind::disable();
         }
 
         // GDB server setup would be done here, but there's no need for it.
@@ -1692,6 +1710,12 @@ impl Environment {
         // very first frame.
         let _ = FIRST_SEEN_MS.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
         let since_present = match crate::gles::present::ms_since_last_present() {
+            // A compositor can repeatedly swap an unchanged splash or gray
+            // layer while the game's startup callback is stuck. Capture all
+            // thread states independently of swaps when explicitly requested.
+            _ if crate::env_flag_cached!("TOUCHHLE_TRACE_GUEST_THREADS") => {
+                now.saturating_sub(FIRST_SEEN_MS.load(Ordering::Relaxed))
+            }
             // A frame has been presented: stall = >3s since the last one.
             Some(ms) if ms >= 3000 => ms,
             Some(_) => return,
@@ -1719,6 +1743,15 @@ impl Environment {
             regs[abi::FRAME_POINTER],
             regs[cpu::Cpu::SP],
         );
+        for (tid, thread) in self.threads.iter().enumerate() {
+            if thread.state != ThreadState::Dead {
+                echo_no_panic!(
+                    "STALL-DIAG thread #{} blocked_by={:?}",
+                    tid,
+                    thread.blocked_by
+                );
+            }
+        }
         self.stack_trace_all();
     }
 
@@ -1992,6 +2025,7 @@ impl Environment {
         self.threads.push(Thread {
             state: ThreadState::Running,
             blocked_by: ThreadBlock::NotBlocked,
+            timed_mutex_acquired: false,
             return_value: None,
             guest_context: Some(Box::new(cpu::CpuContext::new())),
             host_context: Some(thread_routine),
@@ -2019,6 +2053,7 @@ impl Environment {
     /// they return back to the main run loop ([Environment::run]) should set
     /// `tail_call`.
     pub fn sleep(&mut self, duration: Duration) {
+        let _profile = crate::runtime_profile::scope(self.current_thread, "host.sleep");
         log_dbg!(
             "Thread {} is going to sleep for {:?}.",
             self.current_thread,
@@ -2110,37 +2145,17 @@ impl Environment {
     /// execution of the current host thread (if the semaphore is
     /// currently at 0).
     pub fn sem_decrement(&mut self, sem: MutPtr<sem_t>, wait_on_lock: bool) -> bool {
-        let Some(host_sem_rc) = self.libc_state.semaphore.open_semaphores.get_mut(&sem) else {
-            // The guest called sem_wait/sem_trywait on an uninitialised or
-            // already-destroyed semaphore. POSIX/Apple document this as an
-            // `EINVAL` failure of the wait, so we report failure to the caller
-            // (which sets errno) instead of aborting the whole process.
-            log!(
-                "Warning: sem_decrement called on unknown semaphore {:?}; \
-                 failing without blocking (guest likely waited on an \
-                 uninitialised or destroyed semaphore).",
-                sem
-            );
+        if wait_on_lock {
+            return self.wait_semaphore(sem, None, None) == libc::semaphore::WaitResult::Acquired;
+        }
+        let Some(host_sem) = self.libc_state.semaphore.open_semaphores.get(&sem) else {
             return false;
         };
-        let mut host_sem = (*host_sem_rc).borrow_mut();
-
-        if host_sem.value > 0 {
-            host_sem.value -= 1;
-            return true;
-        }
-
-        if !wait_on_lock {
-            log_dbg!(
-                "sem_decrement: semaphore {:?} attempted decrement without waiting, failed",
-                sem,
-            );
+        let mut host_sem = host_sem.borrow_mut();
+        if host_sem.value <= 0 {
             return false;
         }
-        host_sem.waiting.insert(self.current_thread);
-        std::mem::drop(host_sem);
-        // The scheduler will decrement the semaphore value when it unblocks.
-        self.yield_thread(ThreadBlock::Semaphore(sem));
+        host_sem.value -= 1;
         true
     }
 
@@ -2162,14 +2177,9 @@ impl Environment {
             );
             return false;
         };
-        let mut host_sem = (*host_sem_rc).borrow_mut();
-
-        host_sem.value += 1;
-        log_dbg!(
-            "sem_increment: semaphore {:?} is now {}",
-            sem,
-            host_sem.value
-        );
+        host_sem_rc
+            .borrow_mut()
+            .signal(&self.guest_clock, libc::semaphore::Signal::One);
         true
     }
 
@@ -2387,13 +2397,16 @@ impl Environment {
                 // timers, audio callbacks) precise while retaining the
                 // overhead win in long busy stretches, fall back to the
                 // smaller batch whenever any thread has an imminent wake-up.
+                let scan_now = Instant::now();
+                let scan_deadline = scan_now + Duration::from_millis(10);
                 let imminent_wakeup = self.threads.iter().any(|thread| {
                     let deadline = match thread.blocked_by {
                         ThreadBlock::Sleeping(due) => Some(due),
-                        ThreadBlock::GuestSleeping(due) => Some(self.guest_clock.host_deadline(due)),
+                        ThreadBlock::GuestSleeping(due) | ThreadBlock::TimedMutex(_, due) => Some(self.guest_clock.host_deadline_at(due, scan_now)),
+                        ThreadBlock::Semaphore(ref waiter) => waiter.deadline.map(|due| self.guest_clock.host_deadline_at(due, scan_now)),
                         _ => None,
                     };
-                    deadline.is_some_and(|due| due < Instant::now() + Duration::from_millis(10))
+                    deadline.is_some_and(|due| due < scan_deadline)
                 });
                 self.remaining_ticks = Some(if imminent_wakeup {
                     100_000
@@ -2804,6 +2817,7 @@ impl Environment {
         self.threads[self.current_thread].host_context = old_context.take();
         *old_context = Some(new_host_ctx);
         self.current_thread = new_thread;
+        crate::runtime_profile::switch_thread(new_thread);
         self.set_tpidruro_for_current_thread();
     }
 
@@ -4207,7 +4221,10 @@ impl Environment {
                                 );
                             }
                             let previous_origin = self.replace_direct_guest_call(true);
-                            f.call_from_guest(self);
+                            {
+                                let _profile = crate::runtime_profile::scope(self.current_thread, self.dyld.svc_symbol(svc));
+                                f.call_from_guest(self);
+                            }
                             self.replace_direct_guest_call(previous_origin);
 
                             let guest_control_flow_redirected =
@@ -4338,9 +4355,11 @@ impl Environment {
                 }
                 GUEST_CPU_RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
                 let run_guard = CpuRunGuard;
-                let state = self
-                    .cpu
-                    .run_or_step(&mut self.mem, self.remaining_ticks.as_mut());
+                let state = {
+                    let _profile = crate::runtime_profile::scope(self.current_thread, "guest.cpu");
+                    self.cpu
+                        .run_or_step(&mut self.mem, self.remaining_ticks.as_mut())
+                };
                 drop(run_guard);
                 let diag_pc = self.cpu.regs()[crate::cpu::Cpu::PC];
                 std::sync::atomic::AtomicU32::store(
@@ -4590,9 +4609,20 @@ impl Environment {
         const DEADLOCK_RETRIES: u32 = 3;
         let mut deadlock_retries = 0;
         loop {
+            libc::dispatch::ensure_worker_capacity(self);
+
+            // One host timestamp per scheduler pass: the wake-up comparisons
+            // below used to make 1-3 `clock_gettime` calls per blocked thread
+            // (per pass), which on old Android devices adds up to a measurable
+            // slice of every scheduler iteration. All deadline comparisons in
+            // this pass are millisecond-scale, so a single shared timestamp is
+            // just as correct.
             // Try to find a new thread to execute, starting with the thread
             // following the one currently executing.
-            let mut next_awakening: Option<Instant> = None;
+            let now = Instant::now();
+            let guest_now = self.guest_clock.now_at(now);
+            let wall_now = self.guest_clock.system_time_at(now);
+            let mut next_awakening = libc::dispatch::next_deadline_at(self, now);
             for i in 0..self.threads.len() {
                 let thread_id = (self.current_thread + 1 + i) % self.threads.len();
                 let candidate = &mut self.threads[thread_id];
@@ -4602,7 +4632,7 @@ impl Environment {
                 }
                 match candidate.blocked_by {
                     ThreadBlock::Sleeping(sleeping_until) => {
-                        if sleeping_until <= Instant::now() {
+                        if sleeping_until <= now {
                             log_dbg!("Thread {} finished sleeping.", thread_id);
                             candidate.blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
@@ -4614,11 +4644,11 @@ impl Environment {
                         }
                     }
                     ThreadBlock::GuestSleeping(due) => {
-                        if due <= self.guest_clock.now() {
+                        if due <= guest_now {
                             candidate.blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
                         }
-                        let host_due = self.guest_clock.host_deadline(due);
+                        let host_due = self.guest_clock.host_deadline_at(due, now);
                         next_awakening = Some(next_awakening.map_or(host_due, |d| d.min(host_due)));
                     }
                     ThreadBlock::Mutex(mutex_id) => {
@@ -4629,38 +4659,30 @@ impl Environment {
                             return thread_id;
                         }
                     }
-                    ThreadBlock::Semaphore(sem) => {
-                        // The semaphore a thread is waiting on may have been
-                        // destroyed (e.g. sem_destroy / sem_close) while the
-                        // thread was still blocked. Rather than panicking, treat
-                        // a now-unknown semaphore as "the wait can no longer be
-                        // satisfied here" and wake the thread so it can return
-                        // from sem_wait (which fails with EINVAL) instead of
-                        // deadlocking or aborting the process.
-                        let Some(host_sem_rc) =
-                            self.libc_state.semaphore.open_semaphores.get_mut(&sem)
-                        else {
-                            log!(
-                                "Warning: thread {} was blocked on semaphore {:?} \
-                                 that no longer exists; waking it.",
-                                thread_id,
-                                sem
-                            );
+                    ThreadBlock::TimedMutex(mutex_id, due) => {
+                        if due <= guest_now {
+                            self.mutex_state.cancel_mutex_wait(mutex_id);
                             self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
                             return thread_id;
-                        };
-                        let mut host_sem = (*host_sem_rc).borrow_mut();
-                        if host_sem.value > 0 {
-                            log_dbg!(
-                                "Thread {} has awaken on semaphore {:?} with value {}",
-                                thread_id,
-                                sem,
-                                host_sem.value
-                            );
-                            host_sem.value -= 1;
-                            host_sem.waiting.remove(&thread_id);
+                        }
+                        if self.mutex_state.mutex_can_be_locked_by(mutex_id, thread_id) {
                             self.threads[thread_id].blocked_by = ThreadBlock::NotBlocked;
+                            self.relock_unblocked_mutex_for_thread(thread_id, mutex_id);
+                            self.threads[thread_id].timed_mutex_acquired = true;
                             return thread_id;
+                        }
+                        let host_due = self.guest_clock.host_deadline_at(due, now);
+                        next_awakening = Some(next_awakening.map_or(host_due, |d| d.min(host_due)));
+                    }
+                    ThreadBlock::Semaphore(ref waiter) => {
+                        if waiter.result_at(now).is_some() {
+                            candidate.blocked_by = ThreadBlock::NotBlocked;
+                            return thread_id;
+                        }
+                        if let Some(due) = waiter.deadline {
+                            let host_due = self.guest_clock.host_deadline_at(due, now);
+                            next_awakening =
+                                Some(next_awakening.map_or(host_due, |d| d.min(host_due)));
                         }
                     }
                     ThreadBlock::Condition(cond, deadline) => {
@@ -4684,9 +4706,7 @@ impl Environment {
                             self.relock_unblocked_mutex_for_thread(thread_id, mutex);
                             return thread_id;
                         } else if let Some(deadline) = deadline {
-                            let time = SystemTime::now()
-                                .duration_since(SystemTime::UNIX_EPOCH)
-                                .unwrap();
+                            let time = wall_now.duration_since(SystemTime::UNIX_EPOCH).unwrap();
                             if deadline <= time {
                                 log_dbg!(
                                     "Thread {} is timed out on cond var {:?}.",
@@ -4731,7 +4751,7 @@ impl Environment {
                                 // Теперь эмулятор не упадет, а честно уснет до
                                 // этого момента.
                                 let remaining = deadline - time;
-                                let awakening = Instant::now() + remaining;
+                                let awakening = now + remaining;
                                 next_awakening = match next_awakening {
                                     None => Some(awakening),
                                     Some(other) => Some(other.min(awakening)),
@@ -4924,6 +4944,7 @@ pub(crate) fn touch_test_environment() -> Environment {
         stack: None,
         dispatch_depth: 0,
         host_stack_base: 0,
+        timed_mutex_acquired: false,
         thread_local_framework_state: Default::default(),
         direct_guest_call: false,
     });
@@ -5701,6 +5722,7 @@ mod guest_symbol_lookup_tests {
         mach_o::MachO {
             name: name.to_owned(),
             loaded_path: format!("/{name}"),
+            linked_before_ios_4: false,
             dynamic_libraries: Vec::new(),
             run_paths: Vec::new(),
             slide: 0,

@@ -130,9 +130,9 @@ impl GLESContext for GLES1NativeContext {
     fn make_current<'gl_ctx, 'win: 'gl_ctx>(
         &'gl_ctx mut self,
         window: &'win mut Window,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         if self.gl_ctx.is_current() && self.is_loaded {
-            return Box::new(GLES1Native {
+            return crate::gles::CurrentGLES::NativeES1(GLES1Native {
                 _gl_lifetime: PhantomData,
                 pending_synthetic_error: std::cell::Cell::new(gles11::NO_ERROR),
                 pvrtc_native: self.pvrtc_native,
@@ -190,7 +190,7 @@ impl GLESContext for GLES1NativeContext {
                 },
             );
         }
-        Box::new(GLES1Native {
+        crate::gles::CurrentGLES::NativeES1(GLES1Native {
             _gl_lifetime: PhantomData,
             pending_synthetic_error: std::cell::Cell::new(gles11::NO_ERROR),
             pvrtc_native: self.pvrtc_native,
@@ -203,9 +203,9 @@ impl GLESContext for GLES1NativeContext {
         &'gl_ctx mut self,
         make_current_fn: &mut dyn FnMut(&GLContext),
         loader_fn: &mut dyn FnMut(&'static str) -> *const std::ffi::c_void,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         if self.gl_ctx.is_current() && self.is_loaded {
-            return Box::new(GLES1Native {
+            return crate::gles::CurrentGLES::NativeES1(GLES1Native {
                 _gl_lifetime: PhantomData,
                 pending_synthetic_error: std::cell::Cell::new(gles11::NO_ERROR),
                 pvrtc_native: self.pvrtc_native,
@@ -230,7 +230,7 @@ impl GLESContext for GLES1NativeContext {
             self.palette_ext = has_extension("GL_OES_matrix_palette");
             self.pvrtc_native_checked = true;
         }
-        Box::new(GLES1Native {
+        crate::gles::CurrentGLES::NativeES1(GLES1Native {
             _gl_lifetime: PhantomData,
             pending_synthetic_error: std::cell::Cell::new(gles11::NO_ERROR),
             pvrtc_native: self.pvrtc_native,
@@ -316,6 +316,10 @@ pub struct GLES1Native<'gl_ctx> {
 impl GLES for GLES1Native<'_> {
     fn is_native_es1(&self) -> bool {
         true
+    }
+
+    fn pvrtc_native(&self) -> bool {
+        self.pvrtc_native
     }
 
     fn discard_ext_supported(&self) -> bool {
@@ -686,26 +690,10 @@ impl GLES for GLES1Native<'_> {
         stride: GLsizei,
         pointer: *const GLvoid,
     ) {
-        if pointer.is_null() {
-            let mut bound_buffer: GLint = 0;
-            gles11::GetIntegerv(gles11::ARRAY_BUFFER_BINDING, &mut bound_buffer);
-            if bound_buffer == 0 {
-                gles11::DisableClientState(gles11::COLOR_ARRAY);
-                return;
-            }
-        }
         gles11::ColorPointer(size, type_, stride, pointer)
     }
 
     unsafe fn NormalPointer(&mut self, type_: GLenum, stride: GLsizei, pointer: *const GLvoid) {
-        if pointer.is_null() {
-            let mut bound_buffer: GLint = 0;
-            gles11::GetIntegerv(gles11::ARRAY_BUFFER_BINDING, &mut bound_buffer);
-            if bound_buffer == 0 {
-                gles11::DisableClientState(gles11::NORMAL_ARRAY);
-                return;
-            }
-        }
         gles11::NormalPointer(type_, stride, pointer)
     }
 
@@ -716,14 +704,6 @@ impl GLES for GLES1Native<'_> {
         stride: GLsizei,
         pointer: *const GLvoid,
     ) {
-        if pointer.is_null() {
-            let mut bound_buffer: GLint = 0;
-            gles11::GetIntegerv(gles11::ARRAY_BUFFER_BINDING, &mut bound_buffer);
-            if bound_buffer == 0 {
-                gles11::DisableClientState(gles11::TEXTURE_COORD_ARRAY);
-                return;
-            }
-        }
         gles11::TexCoordPointer(size, type_, stride, pointer)
     }
 
@@ -734,14 +714,6 @@ impl GLES for GLES1Native<'_> {
         stride: GLsizei,
         pointer: *const GLvoid,
     ) {
-        if pointer.is_null() {
-            let mut bound_buffer: GLint = 0;
-            gles11::GetIntegerv(gles11::ARRAY_BUFFER_BINDING, &mut bound_buffer);
-            if bound_buffer == 0 {
-                gles11::DisableClientState(gles11::VERTEX_ARRAY);
-                return;
-            }
-        }
         gles11::VertexPointer(size, type_, stride, pointer)
     }
 
@@ -1976,22 +1948,8 @@ impl GLES1Native<'_> {
         // actually use.
         self.force_clamp_to_edge_for_npot(target, level, width, height);
 
-        // POSIX-style guard: a NULL data pointer with image_size==0 is
-        // technically allowed by the spec for some texture-storage queries,
-        // but in practice no iPhone OS app does this — it'd just be a guest
-        // bug. Drop the call on the floor instead of dereferencing the
-        // pointer.
-        if data.is_null() && image_size > 0 {
-            log!(
-                "Warning: GLES1Native::CompressedTexImage2D: NULL data with \
-                 non-zero image_size {image_size} (target={target:#x}, \
-                 level={level}, format={internalformat:#x}, {width}x{height}); \
-                 dropping upload."
-            );
-            return;
-        }
-
-        if width <= 0 || height <= 0 {
+        // A null pointer specifies storage with undefined contents.
+        if data.is_null() || width <= 0 || height <= 0 {
             gles11::CompressedTexImage2D(
                 target,
                 level,

@@ -30,6 +30,112 @@ pub enum Button {
     X,
     Y,
     LeftShoulder,
+    RightShoulder,
+    /// Left trigger, the analog `LeftTrigger` axis past its trigger point.
+    LeftTrigger,
+    /// Right trigger, the analog `RightTrigger` axis past its trigger point.
+    RightTrigger,
+    // The four directions of each analog stick are separate buttons, so they
+    // can be bound to spots on the touch screen like any other button.
+    LeftStickLeft,
+    LeftStickRight,
+    LeftStickUp,
+    LeftStickDown,
+    RightStickLeft,
+    RightStickRight,
+    RightStickUp,
+    RightStickDown,
+}
+
+impl Button {
+    /// The name used by `--button-to-touch=`, the bindings file and the
+    /// marker labels of the "Bind buttons" overlay.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Button::DPadLeft => "DPadLeft",
+            Button::DPadUp => "DPadUp",
+            Button::DPadRight => "DPadRight",
+            Button::DPadDown => "DPadDown",
+            Button::Start => "Start",
+            Button::A => "A",
+            Button::B => "B",
+            Button::X => "X",
+            Button::Y => "Y",
+            Button::LeftShoulder => "LeftShoulder",
+            Button::RightShoulder => "RightShoulder",
+            Button::LeftTrigger => "LeftTrigger",
+            Button::RightTrigger => "RightTrigger",
+            Button::LeftStickLeft => "LeftStickLeft",
+            Button::LeftStickRight => "LeftStickRight",
+            Button::LeftStickUp => "LeftStickUp",
+            Button::LeftStickDown => "LeftStickDown",
+            Button::RightStickLeft => "RightStickLeft",
+            Button::RightStickRight => "RightStickRight",
+            Button::RightStickUp => "RightStickUp",
+            Button::RightStickDown => "RightStickDown",
+        }
+    }
+
+    /// The inverse of [Button::short_name].
+    pub fn from_short_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "DPadLeft" => Button::DPadLeft,
+            "DPadUp" => Button::DPadUp,
+            "DPadRight" => Button::DPadRight,
+            "DPadDown" => Button::DPadDown,
+            "Start" => Button::Start,
+            "A" => Button::A,
+            "B" => Button::B,
+            "X" => Button::X,
+            "Y" => Button::Y,
+            "LeftShoulder" => Button::LeftShoulder,
+            "RightShoulder" => Button::RightShoulder,
+            "LeftTrigger" => Button::LeftTrigger,
+            "RightTrigger" => Button::RightTrigger,
+            "LeftStickLeft" => Button::LeftStickLeft,
+            "LeftStickRight" => Button::LeftStickRight,
+            "LeftStickUp" => Button::LeftStickUp,
+            "LeftStickDown" => Button::LeftStickDown,
+            "RightStickLeft" => Button::RightStickLeft,
+            "RightStickRight" => Button::RightStickRight,
+            "RightStickUp" => Button::RightStickUp,
+            "RightStickDown" => Button::RightStickDown,
+            _ => return None,
+        })
+    }
+
+    /// The short label an on-screen marker shows for this button.
+    pub fn marker_label(self) -> &'static str {
+        match self {
+            Button::DPadLeft => "<",
+            Button::DPadUp => "^",
+            Button::DPadRight => ">",
+            Button::DPadDown => "v",
+            Button::Start => "ST",
+            Button::A => "A",
+            Button::B => "B",
+            Button::X => "X",
+            Button::Y => "Y",
+            Button::LeftShoulder => "LB",
+            Button::RightShoulder => "RB",
+            Button::LeftTrigger => "LT",
+            Button::RightTrigger => "RT",
+            Button::LeftStickLeft => "<LS",
+            Button::LeftStickRight => ">LS",
+            Button::LeftStickUp => "^LS",
+            Button::LeftStickDown => "vLS",
+            Button::RightStickLeft => "<RS",
+            Button::RightStickRight => ">RS",
+            Button::RightStickUp => "^RS",
+            Button::RightStickDown => "vRS",
+        }
+    }
+
+    /// The name the overlay shows once the button is bound. The bindings
+    /// file always keeps the [Button::short_name] spelling instead.
+    pub fn display_name(self) -> &'static str {
+        self.marker_label()
+    }
 }
 
 /// Highest iOS version currently exposed by the emulator compatibility layer.
@@ -228,6 +334,11 @@ pub struct Options {
     /// RAM limiter, Cheat Engine) and an "Exit emulator" button that goes
     /// back to the app picker.
     pub quick_menu: bool,
+    /// `--bind-buttons`: show the BlueStacks-style "Bind buttons" overlay. A
+    /// button at the top centre of the screen opens a menu where on-screen
+    /// controls can be placed and bound to gamepad buttons, so a pad button
+    /// presses a spot on the touch screen.
+    pub bind_buttons: bool,
     pub initial_orientation: DeviceOrientation,
     /// iOS version reported to guest applications. `None` uses the latest compatibility version.
     pub ios_version: Option<(i32, i32, i32)>,
@@ -265,8 +376,7 @@ pub struct Options {
     /// Bind through lazy-symbol data pointers without changing instructions.
     /// Needed by engines that hash their executable code during startup.
     pub preserve_dyld_stubs: bool,
-    /// `--dladdr`: enable the real `dladdr()` implementation. Off by default;
-    /// the failure stub is safer for legacy games that hang during startup.
+    /// Resolve mapped image addresses for dladdr().
     pub dladdr: bool,
     /// CPU affinity policy for the emulator thread on Android
     /// (`--affinity=`): `None` = default (big cores), or one of
@@ -300,6 +410,10 @@ pub struct Options {
     /// `crate::environment::default_guest_heap_cap`). See
     /// `crate::mem::Mem::set_memory_limit`.
     pub memory_limit_mb: Option<u32>,
+    /// Preserve freed heap bytes until reuse, zeroing on allocation instead.
+    /// Opt in for legacy apps that read freed objects during their cleanup.
+    /// This does not retain objects or prevent their storage from being reused.
+    pub zero_memory_on_alloc: bool,
     pub force_composition: bool,
     /// See [PresentMode]. Can also be set with the `TOUCHHLE_PRESENT_MODE`
     /// environment variable (the option takes precedence).
@@ -380,6 +494,21 @@ pub struct Options {
     /// (per-app via the options file) or `TOUCHHLE_FORCE_GLES1_CONTEXT=1`.
     /// Apps that are ES 2.0-only will fail to create a context with this set.
     pub force_gles1_context: bool,
+    /// Pretend the GPU has no OpenGL ES 3.0 support, so apps that feature-test
+    /// for it fall back to their older GLES renderer.
+    ///
+    /// Apple only exposes ES 3.0 on A7-class GPUs and later (iPhone 5s,
+    /// iPad Air); on every earlier device
+    /// `-[EAGLContext initWithAPI:kEAGLRenderingAPIOpenGLES3]` returns `nil`
+    /// and `glGetString(GL_VERSION)` reports `"OpenGL ES 2.0 …"`.
+    /// With this option EAGL reproduces exactly that: an ES 3.0 context
+    /// request fails, and the ES 2.0 context reports a 2.0 version string.
+    /// Engines that ship both a 3.0 and an older renderer then take the older
+    /// path instead of the 3.0 one.
+    ///
+    /// Enable with `--no-gles3` (the "No GLES 3" switch in the app picker's
+    /// Settings > Graphics screen) or per-app via the options files.
+    pub no_gles3: bool,
     pub network_access: bool,
     /// Report a local Game Center player as signed in, without providing
     /// online Game Center services. Some games require this at startup.
@@ -388,6 +517,13 @@ pub struct Options {
     pub dumping_options: DumpingOptions,
     pub dumping_file: PathBuf,
     pub ignore_gl_errors: bool,
+    /// Ignore `CFRunLoopStop` for the application's main run loop. Some
+    /// launcher-era apps bundle ad/analytics SDKs whose startup path stops the
+    /// main run loop when their (now dead) server can't be reached; on iOS that
+    /// ends `UIApplicationMain` and the app quits immediately, which looks like
+    /// a crash in the emulator. Opt-in so emulator behaviour stays faithful by
+    /// default.
+    pub ignore_main_runloop_stop: bool,
     /// Wrap every guest GL entry point with a `glGetError()` check after the
     /// call and log the source location (in `gles_guest.rs`) of any non-zero
     /// error. Useful when an app silently misrenders (e.g. a black screen
@@ -438,6 +574,15 @@ pub struct Options {
     /// enable it for GTA III. Off globally because some other games rely on
     /// the legacy eager-load and automatic fullscreen presentation behaviour.
     pub fix_movie_player: bool,
+    /// Use the newer Core Text/Core Graphics text stack with `--fix-text`:
+    /// process-registered fonts are looked up by name, descriptors are matched,
+    /// and glyph metrics are measured in em units like Core Text does. This is
+    /// what made the text in some Unity titles (e.g. Brawl Stars) render
+    /// correctly, but the same changes broke text in many other Unity games,
+    /// so they stay opt-in and the legacy font fallbacks and metrics are kept
+    /// unless this flag is given. Also available as the "Fix text" switch in
+    /// Settings > Graphics.
+    pub fix_text: bool,
     /// When an OpenGL ES 2.0 app binds no attribute locations itself, give a
     /// linked program's active attributes the locations 0 to N-1 in the
     /// reverse of the order the host driver chose. Turn it on with
@@ -459,6 +604,7 @@ impl Default for Options {
             preserve_aspect_ratio: false,
             trainer_disabled: true,
             quick_menu: false,
+            bind_buttons: false,
             device_family: None,
             auto_device_family: false,
             host_screen_size: None,
@@ -481,8 +627,8 @@ impl Default for Options {
             gles2_compat: false,
             corruption: CorruptionOptions::default(),
             direct_memory_access: true,
-            preserve_dyld_stubs: false,
-            dladdr: false,
+            preserve_dyld_stubs: true,
+            dladdr: true,
             affinity: None,
             gdb_listen_addrs: None,
             preferred_languages: None,
@@ -500,6 +646,7 @@ impl Default for Options {
             performance_overlay_corner: PerformanceOverlayCorner::TopRight,
             fps_limit: Some(60.0),
             memory_limit_mb: None,
+            zero_memory_on_alloc: false,
             force_composition: false,
             present_mode: std::env::var("TOUCHHLE_PRESENT_MODE")
                 .ok()
@@ -528,12 +675,14 @@ impl Default for Options {
                     value != "0" && !value.is_empty()
                 })
                 .unwrap_or(false),
+            no_gles3: false,
             network_access: false,
             game_center_authenticated: false,
             popup_errors: true,
             dumping_options: Default::default(),
             dumping_file: crate::paths::user_data_base_path().join("DUMP.txt"),
             ignore_gl_errors: false,
+            ignore_main_runloop_stop: false,
             trace_gl_errors: false,
             trace_gl_draws: false,
             verbose_gles: false,
@@ -562,6 +711,7 @@ impl Default for Options {
                 .map(|value| value != "0")
                 .unwrap_or(false),
             fix_movie_player: false,
+            fix_text: false,
             reverse_attrib_locations: false,
         }
     }
@@ -602,6 +752,10 @@ impl Options {
             self.fix_movie_player = true;
         } else if arg == "--no-fix-movie-player" {
             self.fix_movie_player = false;
+        } else if arg == "--fix-text" {
+            self.fix_text = true;
+        } else if arg == "--no-fix-text" {
+            self.fix_text = false;
         } else if arg == "--reverse-attrib-locations" {
             self.reverse_attrib_locations = true;
         } else if arg == "--no-reverse-attrib-locations" {
@@ -696,19 +850,8 @@ impl Options {
             let (x, y) = coords
                 .split_once(',')
                 .ok_or_else(|| "--button-to-touch= requires three values".to_string())?;
-            let button = match button {
-                "DPadLeft" => Ok(Button::DPadLeft),
-                "DPadUp" => Ok(Button::DPadUp),
-                "DPadRight" => Ok(Button::DPadRight),
-                "DPadDown" => Ok(Button::DPadDown),
-                "Start" => Ok(Button::Start),
-                "A" => Ok(Button::A),
-                "B" => Ok(Button::B),
-                "X" => Ok(Button::X),
-                "Y" => Ok(Button::Y),
-                "LeftShoulder" => Ok(Button::LeftShoulder),
-                _ => Err("Invalid button for --button-to-touch=".to_string()),
-            }?;
+            let button = Button::from_short_name(button)
+                .ok_or_else(|| "Invalid button for --button-to-touch=".to_string())?;
             let x: f32 = x
                 .parse()
                 .map_err(|_| "Invalid X co-ordinate for --button-to-touch=".to_string())?;
@@ -856,6 +999,10 @@ impl Options {
                     .ok_or_else(|| "Invalid value for --fps-limit=".to_string())?;
                 self.fps_limit = Some(limit);
             }
+        } else if arg == "--zero-memory-on-alloc" {
+            self.zero_memory_on_alloc = true;
+        } else if arg == "--zero-memory-on-free" {
+            self.zero_memory_on_alloc = false;
         } else if let Some(value) = arg.strip_prefix("--memory-limit=") {
             self.memory_limit_mb = parse_memory_limit_mb(value)?;
         } else if arg == "--force-composition" {
@@ -925,6 +1072,10 @@ impl Options {
             // GLES-native backend selection and EAGL both read this env var
             // (the GLES backend layer has no `Options` access).
             std::env::set_var("TOUCHHLE_FORCE_GLES1_CONTEXT", "1");
+        } else if arg == "--no-gles3" {
+            self.no_gles3 = true;
+        } else if arg == "--gles3" {
+            self.no_gles3 = false;
         } else if arg == "--allow-network-access" {
             self.network_access = true;
         } else if arg == "--no-network-access" {
@@ -945,6 +1096,10 @@ impl Options {
             self.ignore_gl_errors = true;
         } else if arg == "--no-ignore-gl-errors" {
             self.ignore_gl_errors = false;
+        } else if arg == "--ignore-main-runloop-stop" {
+            self.ignore_main_runloop_stop = true;
+        } else if arg == "--no-ignore-main-runloop-stop" {
+            self.ignore_main_runloop_stop = false;
         } else if arg == "--trace-gl-errors" {
             self.trace_gl_errors = true;
         } else if arg == "--no-trace-gl-errors" {
@@ -987,6 +1142,10 @@ impl Options {
             self.quick_menu = true;
         } else if arg == "--no-quick-menu" {
             self.quick_menu = false;
+        } else if arg == "--bind-buttons" {
+            self.bind_buttons = true;
+        } else if arg == "--no-bind-buttons" {
+            self.bind_buttons = false;
         } else {
             return Ok(false);
         };
@@ -1197,6 +1356,16 @@ mod option_parsing_tests {
     }
 
     #[test]
+    fn preserving_freed_memory_is_opt_in_and_can_be_disabled() {
+        let mut options = Options::default();
+        assert!(!options.zero_memory_on_alloc);
+        assert!(options.parse_argument("--zero-memory-on-alloc").unwrap());
+        assert!(options.zero_memory_on_alloc);
+        assert!(options.parse_argument("--zero-memory-on-free").unwrap());
+        assert!(!options.zero_memory_on_alloc);
+    }
+
+    #[test]
     fn force_composition_can_be_enabled_and_disabled() {
         let mut options = Options::default();
         assert!(!options.force_composition);
@@ -1342,6 +1511,50 @@ mod option_parsing_tests {
     }
 
     #[test]
+    fn bind_buttons_is_opt_in_and_can_be_disabled() {
+        let mut options = Options::default();
+        assert!(!options.bind_buttons);
+
+        assert!(options.parse_argument("--bind-buttons").unwrap());
+        assert!(options.bind_buttons);
+
+        assert!(options.parse_argument("--no-bind-buttons").unwrap());
+        assert!(!options.bind_buttons);
+    }
+
+    #[test]
+    fn button_names_round_trip_and_feed_marker_labels() {
+        for button in [
+            Button::DPadLeft,
+            Button::DPadUp,
+            Button::DPadRight,
+            Button::DPadDown,
+            Button::Start,
+            Button::A,
+            Button::B,
+            Button::X,
+            Button::Y,
+            Button::LeftShoulder,
+            Button::RightShoulder,
+            Button::LeftTrigger,
+            Button::RightTrigger,
+            Button::LeftStickLeft,
+            Button::LeftStickRight,
+            Button::LeftStickUp,
+            Button::LeftStickDown,
+            Button::RightStickLeft,
+            Button::RightStickRight,
+            Button::RightStickUp,
+            Button::RightStickDown,
+        ] {
+            assert_eq!(Button::from_short_name(button.short_name()), Some(button));
+            assert!(!button.marker_label().is_empty());
+            assert!(!button.display_name().is_empty());
+        }
+        assert_eq!(Button::from_short_name("NoSuchButton"), None);
+    }
+
+    #[test]
     fn fix_movie_player_is_opt_in_and_can_be_disabled() {
         let mut options = Options::default();
         assert!(!options.fix_movie_player);
@@ -1351,6 +1564,18 @@ mod option_parsing_tests {
 
         assert!(options.parse_argument("--no-fix-movie-player").unwrap());
         assert!(!options.fix_movie_player);
+    }
+
+    #[test]
+    fn fix_text_is_opt_in_and_can_be_disabled() {
+        let mut options = Options::default();
+        assert!(!options.fix_text);
+
+        assert!(options.parse_argument("--fix-text").unwrap());
+        assert!(options.fix_text);
+
+        assert!(options.parse_argument("--no-fix-text").unwrap());
+        assert!(!options.fix_text);
     }
 
     #[test]
@@ -1379,6 +1604,18 @@ mod option_parsing_tests {
 
         assert!(options.parse_argument("--no-rotation-fix").unwrap());
         assert!(!options.rotation_fix);
+    }
+
+    #[test]
+    fn no_gles3_is_opt_in_and_can_be_disabled() {
+        let mut options = Options::default();
+        assert!(!options.no_gles3);
+
+        assert!(options.parse_argument("--no-gles3").unwrap());
+        assert!(options.no_gles3);
+
+        assert!(options.parse_argument("--gles3").unwrap());
+        assert!(!options.no_gles3);
     }
 
     #[test]
@@ -1463,6 +1700,24 @@ mod option_parsing_tests {
         assert!(options.parse_argument("--memory-limit=64").unwrap());
         assert!(options.parse_argument("--memory-limit=-1").is_err());
         assert_eq!(options.memory_limit_mb, Some(64));
+    }
+
+    /// The documented `--button-to-touch=` names all still parse, and the
+    /// names are shared with the bindings file of the "Bind buttons"
+    /// overlay, so a saved binding never silently stops loading.
+    #[test]
+    fn button_to_touch_accepts_every_documented_button_name() {
+        let mut options = Options::default();
+        assert!(options
+            .parse_argument("--button-to-touch=RightShoulder,10,10")
+            .unwrap());
+        assert_eq!(
+            options.button_to_touch.get(&Button::RightShoulder),
+            Some(&(10.0, 10.0))
+        );
+        assert!(options
+            .parse_argument("--button-to-touch=NoSuchButton,10,10")
+            .is_err());
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! Threads.
 
 use crate::abi::GuestFunction;
-use crate::dyld::{export_c_func, FunctionExports};
+use crate::dyld::{export_c_func, export_c_func_aliased, FunctionExports};
 use crate::libc::errno::{set_errno, EDEADLK, EINVAL, ESRCH};
 use crate::mem::{
     self, ConstPtr, ConstVoidPtr, GuestUSize, MutPtr, MutVoidPtr, Ptr, SafeRead, PAGE_SIZE,
@@ -665,12 +665,15 @@ fn pthread_mach_thread_np(env: &mut Environment, thread: pthread_t) -> mach_port
     }
 }
 
-fn thread_id_from_mach_thread_port(port: mach_port_t, thread_count: usize) -> Option<ThreadId> {
+pub(crate) fn thread_id_from_mach_thread_port(
+    port: mach_port_t,
+    thread_count: usize,
+) -> Option<ThreadId> {
     let thread_id = port.checked_sub(1)? as ThreadId;
     (thread_id < thread_count).then_some(thread_id)
 }
 
-fn pthread_from_mach_thread_np(env: &mut Environment, port: mach_port_t) -> pthread_t {
+fn _pthread_from_mach_thread_np(env: &mut Environment, port: mach_port_t) -> pthread_t {
     let Some(thread_id) = thread_id_from_mach_thread_port(port, env.threads.len()) else {
         return Ptr::null();
     };
@@ -964,7 +967,11 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(pthread_kill(_, _)),
     // Darwin extensions
     export_c_func!(pthread_mach_thread_np(_)),
-    export_c_func!(pthread_from_mach_thread_np(_)),
+    export_c_func!(_pthread_from_mach_thread_np(_)),
+    export_c_func_aliased!(
+        "pthread_from_mach_thread_np",
+        _pthread_from_mach_thread_np(_)
+    ),
     export_c_func!(pthread_get_stackaddr_np(_)),
     export_c_func!(pthread_get_stacksize_np(_)),
     export_c_func!(pthread_getschedparam(_, _, _)),

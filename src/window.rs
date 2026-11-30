@@ -18,7 +18,7 @@ mod native_aspect_ratio;
 use crate::gles::present::present_frame;
 use crate::gles::{
     create_gles1_ctx_no_parent_stack, create_gles2_ctx_no_parent_stack, GLESContext,
-    LoggingGLESContext, GLES,
+    LoggingGLESContext, GLESImplementation, GLES,
 };
 use crate::image::Image;
 use crate::matrix::Matrix;
@@ -282,17 +282,38 @@ mod swap_interval_tests {
     }
 }
 
+/// Why ANGLE must not be used on this host, or `None` if it may be used.
+/// The decision is based on the `GL_VERSION / GL_VENDOR / GL_RENDERER`
+/// string captured at context creation; callers treat `Some(_)` exactly like
+/// a failed ANGLE startup and fall back to the native OpenGL ES driver.
 #[cfg(any(target_os = "android", test))]
-fn angle_backend_unsafe_on_power_vr_bxm_8_256(description: &str) -> bool {
+fn angle_backend_unsafe(description: &str) -> Option<&'static str> {
     let description = description.to_ascii_lowercase();
-    description.contains("angle")
-        && description.contains("vulkan")
-        && description.contains("bxm-8-256")
+    if !description.contains("angle") {
+        return None;
+    }
+    if description.contains("vulkan") && description.contains("bxm-8-256") {
+        // Startup crash on this part, observed with ANGLE's Vulkan backend.
+        return Some(
+            "ANGLE's Vulkan backend is disabled for PowerVR BXM-8-256 after its startup crash",
+        );
+    }
+    // Adreno 610 (e.g. "OpenGL ES 1.1 (ANGLE 2.1.1 git hash: 4a5ccd7b61e6) /
+    // Google Inc. (Qualcomm) / ANGLE (Qualcomm, Vulkan 1.1.87 (Adreno (TM)
+    // 610 (0x06010000)), Qualcomm-512.378.0)"): ANGLE is not to be used on
+    // this GPU; the native OpenGL ES driver is preferred instead. The
+    // "adreno" requirement keeps Mali-G610+ANGLE configurations unaffected.
+    if description.contains("adreno") && description.contains("610") {
+        return Some(
+            "ANGLE is disabled for Adreno 610 in favor of the native OpenGL ES driver",
+        );
+    }
+    None
 }
 
 #[cfg(test)]
 mod android_angle_fallback_tests {
-    use super::{angle_backend_unsafe_on_power_vr_bxm_8_256, should_attempt_android_angle};
+    use super::{angle_backend_unsafe, should_attempt_android_angle};
     use crate::options::RendererMode;
 
     #[test]
@@ -301,28 +322,67 @@ mod android_angle_fallback_tests {
             "OpenGL ES 1.1 (ANGLE) / Google Inc. (Imagination Technologies) / ",
             "ANGLE (Vulkan 1.1.170 (PowerVR BXM-8-256 (0x35010101)))",
         );
-        assert!(angle_backend_unsafe_on_power_vr_bxm_8_256(renderer));
+        assert!(angle_backend_unsafe(renderer).is_some());
+    }
+
+    #[test]
+    fn rejects_adreno_610_angle() {
+        // Verbatim GL strings reported by a device whose Adreno 610 ANGLE
+        // backend (Vulkan 1.1.87, Qualcomm-512.378.0) is disabled.
+        let renderer = concat!(
+            "OpenGL ES 1.1 (ANGLE 2.1.1 git hash: 4a5ccd7b61e6) / Google Inc. (Qualcomm) / ",
+            "ANGLE (Qualcomm, Vulkan 1.1.87 (Adreno (TM) 610 (0x06010000)), Qualcomm-512.378.0)",
+        );
+        assert!(angle_backend_unsafe(renderer).is_some());
+    }
+
+    #[test]
+    fn accepts_angle_on_other_adreno() {
+        assert!(angle_backend_unsafe(
+            "OpenGL ES 3.2 (ANGLE) / Google Inc. (Qualcomm) / ANGLE (Vulkan 1.3 (Adreno (TM) 740))"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn accepts_mali_g610_angle() {
+        // "610" shows up here too, but this is not an Adreno part.
+        assert!(angle_backend_unsafe(
+            "OpenGL ES 3.2 (ANGLE) / Google Inc. (ARM) / ANGLE (Vulkan 1.1 (Mali-G610 MC4))"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn accepts_native_adreno_610_renderer() {
+        assert!(angle_backend_unsafe(
+            "OpenGL ES 3.2 / Qualcomm / Adreno (TM) 610"
+        )
+        .is_none());
     }
 
     #[test]
     fn accepts_other_angle_renderers() {
-        assert!(!angle_backend_unsafe_on_power_vr_bxm_8_256(
+        assert!(angle_backend_unsafe(
             "OpenGL ES 3.2 (ANGLE) / Google Inc. (Qualcomm) / ANGLE (Vulkan 1.3 (Adreno))"
-        ));
+        )
+        .is_none());
     }
 
     #[test]
     fn accepts_other_power_vr_vulkan_renderers() {
-        assert!(!angle_backend_unsafe_on_power_vr_bxm_8_256(
+        assert!(angle_backend_unsafe(
             "OpenGL ES 3.2 (ANGLE) / Google Inc. (Imagination Technologies) / ANGLE (Vulkan 1.1 (PowerVR Rogue GE8320))"
-        ));
+        )
+        .is_none());
     }
 
     #[test]
     fn accepts_native_power_vr_bxm_8_256_renderer() {
-        assert!(!angle_backend_unsafe_on_power_vr_bxm_8_256(
+        assert!(angle_backend_unsafe(
             "OpenGL ES 3.2 / Imagination Technologies / PowerVR BXM-8-256"
-        ));
+        )
+        .is_none());
     }
 
     #[test]
@@ -855,6 +915,17 @@ pub enum FingerId {
     ButtonToTouch(crate::options::Button),
     StickToTouch,
     DpadToTouch,
+    /// The synthetic finger of an on-screen marker of the "Bind buttons"
+    /// overlay. The id is the marker's own id, which stays stable while the
+    /// marker exists.
+    BoundButton(u8),
+    /// A movement pad's swipe: [crate::button_bind::PAD_FINGER_BASE] plus the
+    /// pad and direction, so each of a pad's four directions is its own finger
+    /// and two of them can be down at once.
+    PadArm(u8),
+    /// The camera drag of the "Bind buttons" camera mode, which the right
+    /// stick drives across the screen.
+    LookCamera,
 }
 pub type Coords = (f32, f32);
 
@@ -1162,6 +1233,9 @@ pub struct Window {
     event_pump: sdl2::EventPump,
     event_queue: VecDeque<Event>,
     last_polled: Instant,
+    /// The time of the poll before it, which is the step the "Bind buttons"
+    /// camera integrates over.
+    last_poll_dt: f32,
     /// TEST HOOK: injected tap coordinates for the GD music-bypass autoplay
     /// test ( TOUCHHLE_GD_AUTOPLAY ), scheduled in popped-frame counts.
     auto_taps: Vec<(u64, f32, f32)>,
@@ -1182,6 +1256,9 @@ pub struct Window {
     host_screen_size: Option<(u32, u32)>,
     internal_gl_ins: Option<Box<dyn GLESContext>>,
     perf_context_token: usize,
+    /// Host window damage and input can change emulator overlays even when
+    /// UIKit's layer tree and the guest's last EAGL frame stay unchanged.
+    presentation_revision: u64,
     /// Cached `GL_VERSION / GL_VENDOR / GL_RENDERER` string of the internal
     /// OpenGL ES context, captured at window creation. Used to detect the host
     /// GLES driver (e.g. whether we are running through ANGLE or on a vendor's
@@ -1194,8 +1271,12 @@ pub struct Window {
     device_orientation: DeviceOrientation,
     controller_ctx: sdl2::GameControllerSubsystem,
     controllers: Vec<sdl2::controller::GameController>,
+    #[cfg(target_os = "windows")]
+    active_controller_touches: HashMap<i64, Coords>,
     dpad_state: DpadState,
     stick_active: bool,
+    /// Turns the sticks and triggers into button presses for "Bind buttons".
+    bind_axis_tracker: crate::button_bind::AxisTracker,
     _sensor_ctx: sdl2::SensorSubsystem,
     accelerometer: Option<sdl2::sensor::Sensor>,
     gyroscope: Option<sdl2::sensor::Sensor>,
@@ -1377,15 +1458,24 @@ impl Window {
         // drivers because they cause duplicated controllers on macOS
         // (https://github.com/libsdl-org/SDL/issues/7479). Once that's fixed,
         // remove this (https://github.com/touchHLE/touchHLE/issues/85).
-        sdl2::hint::set("SDL_JOYSTICK_HIDAPI", "0");
+        if env::consts::OS == "macos" {
+            sdl2::hint::set("SDL_JOYSTICK_HIDAPI", "0");
+        } else if env::consts::OS == "windows" {
+            sdl2::hint::set("SDL_JOYSTICK_HIDAPI", "1");
+        }
 
-        if env::consts::OS == "android" {
+        if env::consts::OS == "android"
+            || matches!(options.gles1_implementation, Some(GLESImplementation::GLES1Native))
+        {
             // It's important to set context version BEFORE window creation
             // ref. https://wiki.libsdl.org/SDL2/SDL_GLattr
             let attr = video_ctx.gl_attr();
             attr.set_context_version(1, 1);
             attr.set_context_profile(sdl2::video::GLProfile::GLES);
 
+        }
+
+        if env::consts::OS == "android" {
             // Disable blocking of event loop when app is paused.
             sdl2::hint::set("SDL_ANDROID_BLOCK_ON_PAUSE", "0");
         }
@@ -1590,6 +1680,7 @@ impl Window {
                 taps
             },
             last_polled: Instant::now() - Duration::from_secs(1),
+            last_poll_dt: 0.0,
             high_priority_event: None,
             enable_event_polling: true,
             #[cfg(target_os = "macos")]
@@ -1603,6 +1694,7 @@ impl Window {
             host_screen_size,
             internal_gl_ins: None,
             perf_context_token: crate::gles::perf_overlay::allocate_context_token(),
+            presentation_revision: 0,
             gl_driver_description: String::new(),
             host_framebuffer: 0,
             splash_image,
@@ -1610,6 +1702,8 @@ impl Window {
             device_orientation,
             controller_ctx,
             controllers: Vec::new(),
+            #[cfg(target_os = "windows")]
+            active_controller_touches: HashMap::new(),
             dpad_state: DpadState {
                 left: false,
                 right: false,
@@ -1618,6 +1712,7 @@ impl Window {
                 active: false,
             },
             stick_active: false,
+            bind_axis_tracker: crate::button_bind::AxisTracker::default(),
             _sensor_ctx: sensor_ctx,
             accelerometer,
             gyroscope,
@@ -1688,10 +1783,10 @@ impl Window {
         window.internal_gl_ins = Some(gl_ins);
 
         #[cfg(target_os = "android")]
-        if angle_backend_unsafe_on_power_vr_bxm_8_256(&window.gl_driver_description) {
+        if let Some(reason) = angle_backend_unsafe(&window.gl_driver_description) {
             return Err(format!(
-                "ANGLE's Vulkan backend is disabled for PowerVR BXM-8-256 after its startup crash: {}",
-                window.gl_driver_description
+                "{}: {}",
+                reason, window.gl_driver_description
             ));
         }
 
@@ -1763,8 +1858,9 @@ impl Window {
             } else {
                 log!(
                     "GPU backend: Qualcomm Adreno native OpenGL ES driver. \
-                     Bundled ANGLE could not be loaded; the native ES 1.1 path \
-                     can render some early iPhone OS games as a black screen. \
+                     Bundled ANGLE is not in use here (unavailable, or disabled \
+                     for this GPU); the native ES 1.1 path can render some \
+                     early iPhone OS games as a black screen. \
                      Adreno rendering workarounds (--fix-texture-min-filter) \
                      are auto-enabled to mitigate this."
                 );
@@ -1802,6 +1898,7 @@ impl Window {
         if now.duration_since(self.last_polled) < Duration::from_secs_f64(1.0 / 120.0) {
             return;
         }
+        self.last_poll_dt = now.duration_since(self.last_polled).as_secs_f32();
         self.last_polled = now;
 
         let landscape_bounds_enabled = options.landscape_uiscreen_bounds_enabled();
@@ -1897,6 +1994,39 @@ impl Window {
             // Round to match touch precision of official devices.
             (out_x.round(), out_y.round())
         }
+        /// Turns a marker's normalized position into the window coordinates
+        /// `transform_input_coords` expects, using the same rounded viewport
+        /// that touch hit-testing uses. Deriving them from the viewport (not
+        /// from the marker's own rect) keeps the synthetic finger exactly on
+        /// the control the marker covers at any scale or letterboxing.
+        fn bind_marker_window_coords(window: &Window, (x, y): (f32, f32)) -> (f32, f32) {
+            let (vx, vy, vw, vh) = window.viewport();
+            (
+                vx as f32 + (x.clamp(0.0, 1.0) * vw as f32).round(),
+                vy as f32 + (y.clamp(0.0, 1.0) * vh as f32).round(),
+            )
+        }
+        /// The synthetic finger for one marker change, in guest coordinates.
+        fn bound_button_touch(
+            window: &Window,
+            change: crate::button_bind::MarkerTouch,
+            landscape_bounds_enabled: bool,
+        ) -> (FingerId, Coords) {
+            let coords = transform_input_coords(
+                window,
+                bind_marker_window_coords(window, change.position),
+                false,
+                landscape_bounds_enabled,
+            );
+            let finger = if change.marker >= crate::button_bind::LOOK_FINGER {
+                FingerId::LookCamera
+            } else if change.marker >= crate::button_bind::PAD_FINGER_BASE {
+                FingerId::PadArm(change.marker)
+            } else {
+                FingerId::BoundButton(change.marker)
+            };
+            (finger, coords)
+        }
         fn transform_virt_accel_coords(window: &Window, (in_x, in_y): (i32, i32)) -> (f32, f32) {
             let coords = window.mouse_drawable_coords((in_x, in_y));
             let (x, y) = geometry::normalize_viewport_coords(coords, window.viewport());
@@ -1916,6 +2046,9 @@ impl Window {
                 sdl2::controller::Button::LeftShoulder => {
                     Some(crate::options::Button::LeftShoulder)
                 }
+                sdl2::controller::Button::RightShoulder => {
+                    Some(crate::options::Button::RightShoulder)
+                }
                 _ => None,
             }
         }
@@ -1924,6 +2057,14 @@ impl Window {
             (screen_width as f32 * x, screen_height as f32 * y)
         }
 
+        // The stick/trigger state is polled, not event-driven, so it is
+        // sampled on every poll and played through the overlay at the end.
+        let axis_inputs = self.bind_axis_inputs(options);
+        let mut bind_edges =
+            crate::button_bind::axis_edges(&mut self.bind_axis_tracker, axis_inputs);
+        // The pads are analogue: they take the sticks themselves, not edges.
+        let pad_changes =
+            crate::button_bind::pads_move(axis_inputs.sticks, self.last_poll_dt);
         let mut controller_updated = false;
         // event_pump doesn't have a method to peek on events
         // so, we keep track of an unconsumed one from a previous loop iteration
@@ -1946,6 +2087,20 @@ impl Window {
             } else {
                 break;
             };
+
+            // SDL may discard the front buffer on expose/restore, and host
+            // menus react to input before UIKit sees it. Invalidate cached
+            // composition without tying redraws to sensor event frequency.
+            // https://wiki.libsdl.org/SDL2/SDL_WindowEventID
+            if matches!(&event,
+                E::Window { .. } | E::AppDidEnterForeground { .. }
+                | E::MouseButtonDown { .. } | E::MouseButtonUp { .. }
+                | E::MouseMotion { .. } | E::FingerDown { .. }
+                | E::FingerUp { .. } | E::FingerMotion { .. }
+                | E::KeyDown { .. } | E::KeyUp { .. }
+                | E::ControllerButtonDown { .. } | E::ControllerButtonUp { .. }) {
+                self.presentation_revision = self.presentation_revision.wrapping_add(1);
+            }
 
             // Virtual accelerometer
             match event {
@@ -1994,6 +2149,9 @@ impl Window {
                     if crate::quick_menu::touch_down(abs_coords, self.viewport()) {
                         continue;
                     }
+                    if crate::button_bind::touch_down(abs_coords, self.viewport()) {
+                        continue;
+                    }
                     if crate::trainer_ui::touch_down(abs_coords, self.viewport()) {
                         continue;
                     }
@@ -2016,6 +2174,9 @@ impl Window {
                     if crate::quick_menu::touch_motion(abs_coords, self.viewport()) {
                         continue;
                     }
+                    if crate::button_bind::touch_motion(abs_coords, self.viewport()) {
+                        continue;
+                    }
                     if crate::trainer_ui::touch_motion(abs_coords, self.viewport()) {
                         continue;
                     }
@@ -2036,6 +2197,9 @@ impl Window {
                 } => {
                     let abs_coords = self.mouse_drawable_coords((x, y));
                     if crate::quick_menu::touch_up(abs_coords, self.viewport()) {
+                        continue;
+                    }
+                    if crate::button_bind::touch_up(abs_coords, self.viewport()) {
                         continue;
                     }
                     if crate::trainer_ui::touch_up(abs_coords, self.viewport()) {
@@ -2065,6 +2229,25 @@ impl Window {
                     let Some(button) = translate_button(button) else {
                         continue;
                     };
+                    // The "Bind buttons" overlay gets first dibs: while a
+                    // marker waits for a button, a press binds it instead of
+                    // reaching the normal controller mapping. A button bound
+                    // to a marker holds a synthetic finger down on it.
+                    let pressed = matches!(event, E::ControllerButtonDown { .. });
+                    if let Some(changes) = crate::button_bind::gamepad_button(button, pressed) {
+                        for change in changes {
+                            let touch = bound_button_touch(self, change, landscape_bounds_enabled);
+                            self.event_queue.push_back(
+                                match change.action {
+                                    crate::button_bind::MarkerAction::Down => {
+                                        Event::TouchesDown(HashMap::from([touch]))
+                                    }
+                                    _ => Event::TouchesUp(HashMap::from([touch])),
+                                },
+                            );
+                        }
+                        continue;
+                    }
                     // Called whenever a DPad direction is pressed or released
                     if (button == crate::options::Button::DPadLeft
                         || button == crate::options::Button::DPadUp
@@ -2296,7 +2479,18 @@ impl Window {
                         E::FingerUp { .. } => crate::quick_menu::touch_up(abs_coords, self.viewport()),
                         _ => crate::quick_menu::touch_motion(abs_coords, self.viewport()),
                     };
+                    let bind_consumed = !quick_menu_consumed
+                        && match event {
+                            E::FingerDown { .. } => {
+                                crate::button_bind::touch_down(abs_coords, self.viewport())
+                            }
+                            E::FingerUp { .. } => {
+                                crate::button_bind::touch_up(abs_coords, self.viewport())
+                            }
+                            _ => crate::button_bind::touch_motion(abs_coords, self.viewport()),
+                        };
                     let trainer_consumed = !quick_menu_consumed
+                        && !bind_consumed
                         && match event {
                             E::FingerDown { .. } => {
                                 crate::trainer_ui::touch_down(abs_coords, self.viewport())
@@ -2313,7 +2507,7 @@ impl Window {
                         landscape_bounds_enabled,
                     );
                     log_dbg!("Finger event x {}, y {}, coords {:?}", x, y, coords);
-                    let mut map = if quick_menu_consumed || trainer_consumed {
+                    let mut map = if quick_menu_consumed || bind_consumed || trainer_consumed {
                         HashMap::new()
                     } else {
                         HashMap::from([(FingerId::Touch(finger_id), coords)])
@@ -2353,7 +2547,18 @@ impl Window {
                                     E::FingerUp { .. } => crate::quick_menu::touch_up(abs_coords, self.viewport()),
                                     _ => crate::quick_menu::touch_motion(abs_coords, self.viewport()),
                                 };
+                                let bind_consumed = !quick_menu_consumed
+                                    && match next {
+                                        E::FingerDown { .. } => {
+                                            crate::button_bind::touch_down(abs_coords, self.viewport())
+                                        }
+                                        E::FingerUp { .. } => {
+                                            crate::button_bind::touch_up(abs_coords, self.viewport())
+                                        }
+                                        _ => crate::button_bind::touch_motion(abs_coords, self.viewport()),
+                                    };
                                 let trainer_consumed = !quick_menu_consumed
+                                    && !bind_consumed
                                     && match next {
                                         E::FingerDown { .. } => {
                                             crate::trainer_ui::touch_down(abs_coords, self.viewport())
@@ -2369,7 +2574,7 @@ impl Window {
                                     false,
                                     landscape_bounds_enabled,
                                 );
-                                if !quick_menu_consumed && !trainer_consumed {
+                                if !quick_menu_consumed && !bind_consumed && !trainer_consumed {
                                     map.insert(FingerId::Touch(finger_id), coords);
                                 }
                             }
@@ -2488,7 +2693,147 @@ impl Window {
                 _ => continue,
             })
         }
+        #[cfg(target_os = "windows")]
+        {
+            use sdl2::sys as sdl;
 
+            let mut current_touches: HashMap<i64, Coords> = HashMap::new();
+            for controller in &self.controllers {
+                let instance_id = controller.instance_id();
+                let raw_controller = unsafe {
+                    sdl::SDL_GameControllerFromInstanceID(instance_id as i32)
+                };
+                if raw_controller.is_null() {
+                    continue;
+                }
+
+                let touchpad_count = unsafe {
+                    sdl::SDL_GameControllerGetNumTouchpads(raw_controller)
+                };
+                if touchpad_count <= 0 {
+                    continue;
+                }
+
+                // The DualSense exposes one large touchpad. Iterate every
+                // reported touchpad/finger so this remains compatible with
+                // other controllers that SDL maps in the same way.
+                for touchpad in 0..touchpad_count {
+                    let finger_count = unsafe {
+                        sdl::SDL_GameControllerGetNumTouchpadFingers(raw_controller, touchpad)
+                    };
+                    for finger in 0..finger_count {
+                        let mut state = 0u8;
+                        let mut x = 0.0f32;
+                        let mut y = 0.0f32;
+                        let mut pressure = 0.0f32;
+                        let result = unsafe {
+                            sdl::SDL_GameControllerGetTouchpadFinger(
+                                raw_controller,
+                                touchpad,
+                                finger,
+                                &mut state,
+                                &mut x,
+                                &mut y,
+                                &mut pressure,
+                            )
+                        };
+                        if result != 0 || state == 0 {
+                            continue;
+                        }
+                        // Negative IDs cannot collide with the positive IDs
+                        // supplied by SDL's ordinary touchscreen events.
+                        let finger_id = i64::MIN
+                            + ((instance_id as i64) << 16)
+                            + ((touchpad as i64) << 8)
+                            + finger as i64;
+                        let abs_coords = finger_absolute_coords(
+                            self,
+                            (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)),
+                        );
+                        let coords = transform_input_coords(self, abs_coords, false);
+                        current_touches.insert(finger_id, coords);
+                    }
+                }
+            }
+
+            let mut down = HashMap::new();
+            let mut moved = HashMap::new();
+            let mut up = HashMap::new();
+            for (&finger_id, &coords) in &current_touches {
+                match self.active_controller_touches.get(&finger_id) {
+                    None => {
+                        down.insert(FingerId::Touch(finger_id), coords);
+                    }
+                    Some(previous) if *previous != coords => {
+                        moved.insert(FingerId::Touch(finger_id), coords);
+                    }
+                    Some(_) => {}
+                }
+            }
+            for (&finger_id, &coords) in &self.active_controller_touches {
+                if !current_touches.contains_key(&finger_id) {
+                    up.insert(FingerId::Touch(finger_id), coords);
+                }
+            }
+            self.active_controller_touches = current_touches;
+
+            if !down.is_empty() {
+                self.event_queue.push_back(Event::TouchesDown(down));
+            }
+            if !moved.is_empty() {
+                self.event_queue.push_back(Event::TouchesMove(moved));
+            }
+            if !up.is_empty() {
+                self.event_queue.push_back(Event::TouchesUp(up));
+            }
+        }
+        // Stick and trigger directions are ordinary buttons to the overlay.
+        for (button, pressed) in bind_edges.drain(..) {
+            if let Some(changes) = crate::button_bind::gamepad_button(button, pressed) {
+                for change in changes {
+                    let touch = bound_button_touch(self, change, landscape_bounds_enabled);
+                    self.event_queue.push_back(match change.action {
+                        crate::button_bind::MarkerAction::Down => {
+                            Event::TouchesDown(HashMap::from([touch]))
+                        }
+                        crate::button_bind::MarkerAction::Move => {
+                            Event::TouchesMove(HashMap::from([touch]))
+                        }
+                        crate::button_bind::MarkerAction::Up => {
+                            Event::TouchesUp(HashMap::from([touch]))
+                        }
+                    });
+                }
+            }
+        }
+        // The movement pads' swipes.
+        for change in pad_changes {
+            let touch = bound_button_touch(self, change, landscape_bounds_enabled);
+            self.event_queue.push_back(match change.action {
+                crate::button_bind::MarkerAction::Down => {
+                    Event::TouchesDown(HashMap::from([touch]))
+                }
+                crate::button_bind::MarkerAction::Move => {
+                    Event::TouchesMove(HashMap::from([touch]))
+                }
+                crate::button_bind::MarkerAction::Up => Event::TouchesUp(HashMap::from([touch])),
+            });
+        }
+        // Marker touches the overlay still owes the guest: the Up of a
+        // marker that went away while its button was held, and the Move of a
+        // marker dragged while held.
+        while let Some(change) = crate::button_bind::take_pending_change() {
+            let touch = bound_button_touch(self, change, landscape_bounds_enabled);
+            self.event_queue.push_back(match change.action {
+                crate::button_bind::MarkerAction::Down => {
+                    Event::TouchesDown(HashMap::from([touch]))
+                }
+                crate::button_bind::MarkerAction::Move => {
+                    Event::TouchesMove(HashMap::from([touch]))
+                }
+                crate::button_bind::MarkerAction::Up => Event::TouchesUp(HashMap::from([touch])),
+            });
+        }
         if controller_updated {
             let (new_x, new_y, pressed, pressed_changed, moved) =
                 self.update_virtual_cursor(options);
@@ -2839,6 +3184,31 @@ impl Window {
         )
     }
 
+    /// The combined analog state of every controller, for the "Bind
+    /// buttons" overlay's stick and trigger directions.
+    fn bind_axis_inputs(&self, options: &Options) -> crate::button_bind::AxisInputs {
+        fn convert_axis(axis: i16, deadzone: f32) -> f32 {
+            let axis = ((axis as f32) / (i16::MAX as f32)).clamp(-1.0, 1.0);
+            let abs_axis = (axis.abs().max(deadzone) - deadzone) / (1.0 - deadzone);
+            abs_axis.copysign(axis)
+        }
+
+        let mut inputs = crate::button_bind::AxisInputs::default();
+        for controller in &self.controllers {
+            use sdl2::controller::Axis;
+            inputs.sticks[0] += convert_axis(controller.axis(Axis::LeftX), options.deadzone);
+            inputs.sticks[1] += convert_axis(controller.axis(Axis::LeftY), options.deadzone);
+            inputs.sticks[2] += convert_axis(controller.axis(Axis::RightX), options.deadzone);
+            inputs.sticks[3] += convert_axis(controller.axis(Axis::RightY), options.deadzone);
+            inputs.left_trigger |= controller.axis(Axis::TriggerLeft) > inputs.trigger_point;
+            inputs.right_trigger |= controller.axis(Axis::TriggerRight) > inputs.trigger_point;
+        }
+        for value in &mut inputs.sticks {
+            *value = value.clamp(-1.0, 1.0);
+        }
+        inputs
+    }
+
     /// Get the summed X and Y positions and button state of the left or right
     /// analog stick of the game controllers. Each axis value is in the range
     /// [-1, 1].
@@ -2990,7 +3360,7 @@ impl Window {
     /// Make the internal OpenGL ES context (for splash screen and UI rendering)
     /// current.
     #[must_use]
-    pub fn make_internal_gl_ctx_current<'win>(&'win mut self) -> Box<dyn GLES + 'win> {
+    pub fn make_internal_gl_ctx_current<'win>(&'win mut self) -> crate::gles::CurrentGLES<'win> {
         // The invariant is held up here - since the instance we return is
         // bound to the lifetime of window, it can't outlive the internal GL
         // context and can't outlive the window.
@@ -3120,6 +3490,7 @@ impl Window {
             }
         }
         self.window.gl_swap_window();
+        crate::gles::present::note_window_swap();
         self.perf_hints.frame_presented();
         crate::gles::perf_overlay::record_host_present();
 
@@ -3369,6 +3740,10 @@ impl Window {
 
     pub fn host_framebuffer(&self) -> u32 {
         self.host_framebuffer
+    }
+
+    pub(crate) fn presentation_revision(&self) -> u64 {
+        self.presentation_revision
     }
 
     pub(crate) fn perf_context_token(&self) -> usize {

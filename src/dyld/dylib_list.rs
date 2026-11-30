@@ -54,7 +54,7 @@ pub const CORE_MEDIA: super::HostDylib = super::HostDylib {
     aliases: &[],
     class_exports: &[],
     constant_exports: &[frameworks::core_media::CONSTANTS],
-    function_exports: &[frameworks::core_media::FUNCTIONS],
+    function_exports: &[frameworks::core_media::FUNCTIONS, frameworks::core_media::TIME_FUNCTIONS],
 };
 
 // MapKit (stub — no real map rendering yet, just satisfies the dependency)
@@ -239,6 +239,7 @@ pub const DYLIB_LIST: &[&super::HostDylib] = &[
     &frameworks::libxml2::DYLIB,
     &frameworks::libbz2::DYLIB,
     &frameworks::common_crypto::DYLIB,
+    &frameworks::core_surface::DYLIB,
     &frameworks::core_video::DYLIB,
     &frameworks::address_book::DYLIB,
     &frameworks::accounts::DYLIB,

@@ -96,8 +96,63 @@ pub use gles_generic::GLESContext;
 pub use gles_generic::GLES;
 pub(crate) use gles_generic::GuestGlesCallGuard;
 
+/// A context-bound GL interface. Renderers use inline wrappers instead of
+/// allocating and freeing a box on every guest GL entry. Their
+/// lifetime and transient staging buffers still end at the call boundary.
+pub enum CurrentGLES<'a> {
+    NativeES1(gles1_native::GLES1Native<'a>),
+    NativeES2(gles2_native::GLES2Native<'a>),
+    NativeES3(gles3_native::GLES3Native<'a>),
+    ES1OnGL2(gles1_on_gl2::GLES1OnGL2<'a>),
+    ES1OnGLES2(gles1_on_gles2::GLES1OnGLES2<'a>),
+    ES3OnGL3(gles3_on_gl3::GLES3OnGL3<'a>),
+    Other(Box<dyn GLES + 'a>),
+}
+
+impl<'a> std::ops::Deref for CurrentGLES<'a> {
+    type Target = dyn GLES + 'a;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::NativeES1(gles) => gles,
+            Self::NativeES2(gles) => gles,
+            Self::NativeES3(gles) => gles,
+            Self::ES1OnGL2(gles) => gles,
+            Self::ES1OnGLES2(gles) => gles,
+            Self::ES3OnGL3(gles) => gles,
+            Self::Other(gles) => gles.as_ref(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for CurrentGLES<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::NativeES1(gles) => gles,
+            Self::NativeES2(gles) => gles,
+            Self::NativeES3(gles) => gles,
+            Self::ES1OnGL2(gles) => gles,
+            Self::ES1OnGLES2(gles) => gles,
+            Self::ES3OnGL3(gles) => gles,
+            Self::Other(gles) => gles.as_mut(),
+        }
+    }
+}
+
+impl<'a> CurrentGLES<'a> {
+    pub fn as_mut(&mut self) -> &mut (dyn GLES + 'a) {
+        &mut **self
+    }
+}
+
+impl<'a, T: GLES + 'a> From<Box<T>> for CurrentGLES<'a> {
+    fn from(gles: Box<T>) -> Self {
+        Self::Other(gles)
+    }
+}
+
 pub struct LoggingGLES<'a> {
-    pub inner: Box<dyn GLES + 'a>,
+    pub inner: CurrentGLES<'a>,
     pub verbose: bool,
 }
 
@@ -120,28 +175,31 @@ impl GLESContext for LoggingGLESContext {
     fn make_current<'gl_ctx, 'win: 'gl_ctx>(
         &'gl_ctx mut self,
         window: &'win mut crate::window::Window,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         let gles = self.inner.make_current(window);
         Box::new(LoggingGLES {
             inner: gles,
             verbose: self.verbose,
-        })
+        }).into()
     }
 
     unsafe fn make_current_unchecked_for_window<'gl_ctx>(
         &'gl_ctx mut self,
         make_current_fn: &mut dyn FnMut(&GLContext),
         loader_fn: &mut dyn FnMut(&'static str) -> *const std::ffi::c_void,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         let gles = self.inner.make_current_unchecked_for_window(make_current_fn, loader_fn);
         Box::new(LoggingGLES {
             inner: gles,
             verbose: self.verbose,
-        })
+        }).into()
     }
 }
 
 impl<'a> GLES for LoggingGLES<'a> {
+    fn supports_map_buffer_range(&self) -> bool {
+        self.inner.supports_map_buffer_range()
+    }
     fn is_native_es1(&self) -> bool {
         self.inner.is_native_es1()
     }
@@ -170,6 +228,9 @@ impl<'a> GLES for LoggingGLES<'a> {
     }
     fn discard_ext_supported(&self) -> bool {
         self.inner.discard_ext_supported()
+    }
+    fn supports_framebuffer_invalidation(&self) -> bool {
+        self.inner.supports_framebuffer_invalidation()
     }
     unsafe fn DiscardFramebufferEXT(
         &mut self,
@@ -303,6 +364,9 @@ impl<'a> GLES for LoggingGLES<'a> {
     }
 
     unsafe fn BindBuffer(&mut self, target: GLenum, buffer: GLuint) {
+        if self.verbose {
+            log_file_only!("glBindBuffer(target={:#x}, buffer={})", target, buffer);
+        }
         self.inner.BindBuffer(target, buffer);
     }
 
@@ -627,11 +691,41 @@ impl<'a> GLES for LoggingGLES<'a> {
     unsafe fn DeleteBuffers(&mut self, _n: GLsizei, _buffers: *const GLuint) {
         self.inner.DeleteBuffers(_n, _buffers);
     }
-    unsafe fn BufferData( &mut self, _target: GLenum, _size: GLsizeiptr, _data: *const GLvoid, _usage: GLenum, ) {
-        self.inner.BufferData(_target, _size, _data, _usage);
+    unsafe fn BufferData(
+        &mut self,
+        target: GLenum,
+        size: GLsizeiptr,
+        data: *const GLvoid,
+        usage: GLenum,
+    ) {
+        if self.verbose {
+            log_file_only!(
+                "glBufferData(target={:#x}, size={}, data={:?}, usage={:#x})",
+                target,
+                size,
+                data,
+                usage
+            );
+        }
+        self.inner.BufferData(target, size, data, usage);
     }
-    unsafe fn BufferSubData( &mut self, _target: GLenum, _offset: GLintptr, _size: GLsizeiptr, _data: *const GLvoid, ) {
-        self.inner.BufferSubData(_target, _offset, _size, _data);
+    unsafe fn BufferSubData(
+        &mut self,
+        target: GLenum,
+        offset: GLintptr,
+        size: GLsizeiptr,
+        data: *const GLvoid,
+    ) {
+        if self.verbose {
+            log_file_only!(
+                "glBufferSubData(target={:#x}, offset={}, size={}, data={:?})",
+                target,
+                offset,
+                size,
+                data
+            );
+        }
+        self.inner.BufferSubData(target, offset, size, data);
     }
     unsafe fn Color4x(&mut self, _red: GLfixed, _green: GLfixed, _blue: GLfixed, _alpha: GLfixed) {
         self.inner.Color4x(_red, _green, _blue, _alpha);
@@ -975,8 +1069,20 @@ impl<'a> GLES for LoggingGLES<'a> {
     unsafe fn DisableVertexAttribArray(&mut self, _index: GLuint) {
         self.inner.DisableVertexAttribArray(_index);
     }
-    unsafe fn VertexAttribPointer( &mut self, _index: GLuint, _size: GLint, _type_: GLenum, _normalized: GLboolean, _stride: GLsizei, _pointer: *const GLvoid, ) {
-        self.inner.VertexAttribPointer(_index, _size, _type_, _normalized, _stride, _pointer);
+    unsafe fn VertexAttribPointer(
+        &mut self,
+        index: GLuint,
+        size: GLint,
+        type_: GLenum,
+        normalized: GLboolean,
+        stride: GLsizei,
+        pointer: *const GLvoid,
+    ) {
+        if self.verbose {
+            log_file_only!("glVertexAttribPointer(index={}, size={}, type={:#x}, normalized={}, stride={}, pointer={:?})", index, size, type_, normalized, stride, pointer);
+        }
+        self.inner
+            .VertexAttribPointer(index, size, type_, normalized, stride, pointer);
     }
     unsafe fn VertexAttrib1f(&mut self, _index: GLuint, _x: GLfloat) {
         self.inner.VertexAttrib1f(_index, _x);
@@ -1134,11 +1240,38 @@ impl<'a> GLES for LoggingGLES<'a> {
     unsafe fn IsVertexArrayOES(&mut self, _array: GLuint) -> GLboolean {
         self.inner.IsVertexArrayOES(_array)
     }
-    unsafe fn MapBufferRange( &mut self, _target: GLenum, _offset: GLintptr, _length: GLsizeiptr, _access: GLbitfield, ) -> *mut GLvoid {
-        self.inner.MapBufferRange(_target, _offset, _length, _access)
+    unsafe fn MapBufferRange(
+        &mut self,
+        target: GLenum,
+        offset: GLintptr,
+        length: GLsizeiptr,
+        access: GLbitfield,
+    ) -> *mut GLvoid {
+        if self.verbose {
+            log_file_only!(
+                "glMapBufferRange(target={:#x}, offset={}, length={}, access={:#x})",
+                target,
+                offset,
+                length,
+                access
+            );
+        }
+        let pointer = self.inner.MapBufferRange(target, offset, length, access);
+        if self.verbose {
+            log_file_only!("glMapBufferRange returned {:?}", pointer);
+        }
+        pointer
     }
-    unsafe fn FlushMappedBufferRange( &mut self, _target: GLenum, _offset: GLintptr, _length: GLsizeiptr, ) {
-        self.inner.FlushMappedBufferRange(_target, _offset, _length);
+    unsafe fn FlushMappedBufferRange(&mut self, target: GLenum, offset: GLintptr, length: GLsizeiptr) {
+        if self.verbose {
+            log_file_only!(
+                "glFlushMappedBufferRange(target={:#x}, offset={}, length={})",
+                target,
+                offset,
+                length
+            );
+        }
+        self.inner.FlushMappedBufferRange(target, offset, length);
     }
     unsafe fn GetBufferPointerv( &mut self, _target: GLenum, _pname: GLenum, _params: *mut *mut GLvoid, ) {
         self.inner.GetBufferPointerv(_target, _pname, _params);
@@ -1155,8 +1288,12 @@ impl<'a> GLES for LoggingGLES<'a> {
     unsafe fn BindBufferRange( &mut self, _target: GLenum, _index: GLuint, _buffer: GLuint, _offset: GLintptr, _size: GLsizeiptr, ) {
         self.inner.BindBufferRange(_target, _index, _buffer, _offset, _size);
     }
-    unsafe fn UnmapBuffer(&mut self, _target: GLenum) -> GLboolean {
-        self.inner.UnmapBuffer(_target)
+    unsafe fn UnmapBuffer(&mut self, target: GLenum) -> GLboolean {
+        let result = self.inner.UnmapBuffer(target);
+        if self.verbose {
+            log_file_only!("glUnmapBuffer(target={:#x}) returned {}", target, result);
+        }
+        result
     }
     unsafe fn TexImage3D( &mut self, _target: GLenum, _level: GLint, _internalformat: GLint, _width: GLsizei, _height: GLsizei, _depth: GLsizei, _border: GLint, _format: GLenum, _type_: GLenum, _pixels: *const GLvoid, ) {
         self.inner.TexImage3D(_target, _level, _internalformat, _width, _height, _depth, _border, _format, _type_, _pixels);

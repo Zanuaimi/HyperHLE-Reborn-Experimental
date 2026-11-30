@@ -10,9 +10,13 @@
 //! topic.
 
 mod draw_stats;
+mod buffer_mapping;
 mod eagl;
 mod gles_guest;
 mod software_vao;
+
+pub(crate) use gles_guest::{glBindFramebuffer, glViewport, with_ctx_and_mem};
+pub(crate) use eagl::forget_renderbuffer_drawables;
 
 use touchHLE_gl_bindings::gles11::types::{GLenum, GLint, GLsizei, GLuint};
 
@@ -30,7 +34,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
 pub struct State {
     /// Current EAGLContext for each thread
     current_ctxs: std::collections::HashMap<crate::ThreadId, Option<crate::objc::id>>,
-    /// `glGetString()` results cache, keyed by `(is_es2, matrix_palette,
+    /// `glGetString()` results cache, keyed by `(api, matrix_palette,
     /// name)` so that an ES 2.0 context does not return the ES 1.1
     /// `OpenGL ES-CM 1.1` version string (Bad Piggies / Unity 3.5 checks the
     /// version string to decide which renderer code path to use — mismatching
@@ -41,7 +45,8 @@ pub struct State {
     /// string advertises `GL_OES_matrix_palette` only when the active backend
     /// can honour it (see `GLES::supports_matrix_palette`), and the backend can
     /// change between sessions if the renderer is recreated.
-    strings_cache: std::collections::HashMap<(bool, bool, GLenum), ConstPtr<u8>>,
+    strings_cache: std::collections::HashMap<(u32, bool, GLenum), ConstPtr<u8>>,
+    indexed_strings_cache: std::collections::HashMap<(u32, GLuint), ConstPtr<u8>>,
     /// Guest `GLsync` handles (`glFenceSync` / `glFenceSyncAPPLE`). Host
     /// `GLsync` values are pointers and don't fit in a 32-bit guest value,
     /// so the guest gets an opaque handle into this table instead.
@@ -220,8 +225,9 @@ fn sync_context<'objc, 'win: 'objc>(
     objc: &'objc mut crate::objc::ObjC,
     window: &'win mut crate::window::Window,
     current_thread: crate::ThreadId,
-) -> Option<Box<dyn crate::gles::GLES + 'objc>> {
+) -> Option<crate::gles::CurrentGLES<'objc>> {
     let gles_ctx = get_thread_context(state, objc, current_thread)?;
+    let _profile = crate::runtime_profile::scope(current_thread, "gles.context-current");
     Some(gles_ctx.make_current(window))
 }
 

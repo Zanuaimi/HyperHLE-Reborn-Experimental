@@ -554,6 +554,8 @@ struct AppPickerDelegateHostObject {
     overlay_corner: Option<PerformanceOverlayCorner>,
     cheat_engine: Option<bool>,
     quick_menu: Option<bool>,
+    /// "Bind buttons" (Settings > Display): the BlueStacks-style overlay.
+    bind_buttons: Option<bool>,
     dladdr: Option<bool>,
     /// `Some(..)` only when the user just flipped the switch: `None` means no
     /// change is pending. The saved state is tri-state (see `PickerSettings`).
@@ -567,6 +569,8 @@ struct AppPickerDelegateHostObject {
     corruption_mode_changed: bool,
     corruption_startup_delay: Option<StartupDelayPreset>,
     corruption_cooldown: Option<CooldownPreset>,
+    /// `Some(..)` only when the user just flipped the "Fix text" switch.
+    fix_text: Option<bool>,
     memory_limit_tag: Option<i32>,
     memory_limit_toggle: bool,
     memory_limit_scroll_to: Option<CGFloat>,
@@ -579,6 +583,8 @@ struct AppPickerDelegateHostObject {
     show_lock_screen: Option<bool>,
     force_composition: Option<bool>,
     renderer_mode_tag: Option<i32>,
+    /// `Some(..)` only when the user just flipped the switch.
+    no_gles3: Option<bool>,
     fullscreen: Option<bool>,
     device_model_tag: Option<i32>,
     device_model_toggle: bool,
@@ -756,6 +762,8 @@ struct PickerSettings {
     corruption_max_offset: Option<u32>,
     corruption_seed: u64,
     gles2_mode: Gles2Mode,
+    fix_text: Option<bool>,
+    no_gles3: Option<bool>,
     /// `None` is "Default" (the Device model decides, unless an options file
     /// sets the cap).
     /// `Some(..)` is an explicit "RAM Limiter" choice, in MiB.
@@ -763,6 +771,8 @@ struct PickerSettings {
     cheat_engine: bool,
     /// Show the in-game quick menu (the pause button in the top-left corner).
     quick_menu: bool,
+    /// Show the "Bind buttons" overlay (the gamepad-to-touch markers).
+    bind_buttons: bool,
     network: bool,
     game_center_authenticated: bool,
     analog_stick_tilt_controls: bool,
@@ -1104,6 +1114,8 @@ impl PickerSettings {
                 "manual_ui_rotation" => set_bool_override(value, &mut settings.manual_ui_rotation),
                 "preserve_dyld_stubs" => set_bool_override(value, &mut settings.preserve_dyld_stubs),
                 "dladdr" => set_bool_override(value, &mut settings.dladdr),
+                "fix_text" => set_bool_override(value, &mut settings.fix_text),
+                "no_gles3" => set_bool_override(value, &mut settings.no_gles3),
                 "corruption_mode" => {
                     if let Some(mode) = CorruptionMode::from_short_name(value) {
                         settings.corruption_mode = mode;
@@ -1135,6 +1147,7 @@ impl PickerSettings {
                 }
                 "cheat_engine" => set_bool(value, &mut settings.cheat_engine),
                 "quick_menu" => set_bool(value, &mut settings.quick_menu),
+                "bind_buttons" => set_bool(value, &mut settings.bind_buttons),
                 "network" => set_bool(value, &mut settings.network),
                 "game_center_authenticated" => {
                     set_bool(value, &mut settings.game_center_authenticated)
@@ -1170,6 +1183,7 @@ impl PickerSettings {
         let (renderer_mode, _) =
             quick_options_renderer_mode_state(options.renderer_mode, angle_backend_available);
         Self {
+            bind_buttons: options.bind_buttons,
             scale_hack: None,
             orientation: None,
             fullscreen: options.fullscreen,
@@ -1208,6 +1222,8 @@ impl PickerSettings {
             manual_ui_rotation: options.manual_ui_rotation.then_some(true),
             preserve_dyld_stubs: options.preserve_dyld_stubs.then_some(true),
             dladdr: options.dladdr.then_some(true),
+            fix_text: options.fix_text.then_some(true),
+            no_gles3: options.no_gles3.then_some(true),
             corruption_mode: CorruptionMode::Off,
             corruption_startup_delay: StartupDelayPreset::default(),
             corruption_cooldown: CooldownPreset::default(),
@@ -1272,6 +1288,8 @@ impl PickerSettings {
              manual_ui_rotation={}\n\
              preserve_dyld_stubs={}\n\
              dladdr={}\n\
+             fix_text={}\n\
+             no_gles3={}\n\
              corruption_mode={}\n\
              corruption_startup_delay={}\n\
              corruption_cooldown={}\n\
@@ -1283,6 +1301,7 @@ impl PickerSettings {
              memory_limit_mb={}\n\
              cheat_engine={}\n\
              quick_menu={}\n\
+             bind_buttons={}\n\
              network={}\n\
              game_center_authenticated={}\n\
              analog_stick_tilt_controls={}\n\
@@ -1328,6 +1347,8 @@ impl PickerSettings {
             optional_bool(self.manual_ui_rotation),
             optional_bool(self.preserve_dyld_stubs),
             optional_bool(self.dladdr),
+            optional_bool(self.fix_text),
+            optional_bool(self.no_gles3),
             self.corruption_mode.short_name(),
             self.corruption_startup_delay.short_name(),
             self.corruption_cooldown.short_name(),
@@ -1342,6 +1363,7 @@ impl PickerSettings {
                 .map_or_else(|| "default".to_string(), |mb| mb.to_string()),
             self.cheat_engine,
             self.quick_menu,
+            self.bind_buttons,
             self.network,
             self.game_center_authenticated,
             self.analog_stick_tilt_controls,
@@ -1479,34 +1501,11 @@ fn controller_to_touch_selected_index(value: Option<bool>) -> usize {
 }
 
 fn parse_button(value: &str) -> Option<Button> {
-    match value.trim() {
-        "DPadLeft" => Some(Button::DPadLeft),
-        "DPadUp" => Some(Button::DPadUp),
-        "DPadRight" => Some(Button::DPadRight),
-        "DPadDown" => Some(Button::DPadDown),
-        "Start" => Some(Button::Start),
-        "A" => Some(Button::A),
-        "B" => Some(Button::B),
-        "X" => Some(Button::X),
-        "Y" => Some(Button::Y),
-        "LeftShoulder" => Some(Button::LeftShoulder),
-        _ => None,
-    }
+    Button::from_short_name(value.trim())
 }
 
 fn button_name(button: Button) -> &'static str {
-    match button {
-        Button::DPadLeft => "DPadLeft",
-        Button::DPadUp => "DPadUp",
-        Button::DPadRight => "DPadRight",
-        Button::DPadDown => "DPadDown",
-        Button::Start => "Start",
-        Button::A => "A",
-        Button::B => "B",
-        Button::X => "X",
-        Button::Y => "Y",
-        Button::LeftShoulder => "LeftShoulder",
-    }
+    button.short_name()
 }
 
 const CONTROLLER_BUTTONS: [Button; 10] = [
@@ -2191,6 +2190,10 @@ const CLASSES: ClassExports = objc_classes! {
     let switch_state: bool = msg![env; switch isOn];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).fix_movie_player = Some(switch_state);
 }
+- (())fixText:(id)switch { // UISwitch*
+    let switch_state: bool = msg![env; switch isOn];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).fix_text = Some(switch_state);
+}
 - (())preserveAspectRatio:(id)switch { // UISwitch*
     let switch_state: bool = msg![env; switch isOn];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).preserve_aspect_ratio = Some(switch_state);
@@ -2214,6 +2217,10 @@ const CLASSES: ClassExports = objc_classes! {
     if let Some(position) = dropdown_scroll_position(env, sender, event) {
         env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).renderer_mode_scroll_to = Some(position);
     }
+}
+- (())noGles3:(id)switch { // UISwitch*
+    let switch_state: bool = msg![env; switch isOn];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).no_gles3 = Some(switch_state);
 }
 - (())overlayModeFull {
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).overlay_mode = Some(PerformanceOverlayMode::Full);
@@ -2605,6 +2612,7 @@ fn app_picker_inner(
     let mut quick_options_overlay_corner = picker_settings.overlay_corner;
     let mut quick_options_rotation_fix = picker_settings.rotation_fix;
     let mut quick_options_fix_movie_player = picker_settings.fix_movie_player;
+    let mut quick_options_fix_text = picker_settings.fix_text;
     let mut quick_options_fps_limit = picker_settings.fps_limit;
     let mut quick_options_memory_limit_mb = picker_settings.memory_limit_mb;
     let mut quick_options_preserve_aspect_ratio = picker_settings.preserve_aspect_ratio;
@@ -3562,6 +3570,8 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             picker_settings.rotation_fix = Some(rotation_fix);
         } else if let Some(fix_movie_player) = std::mem::take(&mut host_obj.fix_movie_player) {
             picker_settings.fix_movie_player = Some(fix_movie_player);
+        } else if let Some(fix_text) = std::mem::take(&mut host_obj.fix_text) {
+            picker_settings.fix_text = Some(fix_text);
         } else if let Some(manual_ui_rotation) = std::mem::take(&mut host_obj.manual_ui_rotation) {
             picker_settings.manual_ui_rotation = Some(manual_ui_rotation);
         } else if let Some(preserve_dyld_stubs) = std::mem::take(&mut host_obj.preserve_dyld_stubs) {
@@ -3616,6 +3626,8 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             picker_settings.show_lock_screen = enabled;
         } else if let Some(force_composition) = std::mem::take(&mut host_obj.force_composition) {
             picker_settings.force_composition = force_composition;
+        } else if let Some(no_gles3) = std::mem::take(&mut host_obj.no_gles3) {
+            picker_settings.no_gles3 = Some(no_gles3);
         } else if let Some(fullscreen) = std::mem::take(&mut host_obj.fullscreen) {
             picker_settings.fullscreen = fullscreen;
         }
@@ -3777,6 +3789,14 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
         .to_string(),
     );
     option_args.push(
+        if picker_settings.bind_buttons {
+            "--bind-buttons"
+        } else {
+            "--no-bind-buttons"
+        }
+        .to_string(),
+    );
+    option_args.push(
         if picker_settings.game_center_authenticated {
             "--game-center-authenticated"
         } else {
@@ -3820,7 +3840,11 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
     option_args.extend(quick_options_fix_arguments(
         picker_settings.rotation_fix,
         picker_settings.fix_movie_player,
+        picker_settings.fix_text,
     ));
+    if let Some(enabled) = picker_settings.no_gles3 {
+        option_args.push(quick_options_no_gles3_argument(enabled).to_string());
+    }
     if let Some(enabled) = picker_settings.manual_ui_rotation {
         option_args.push(quick_options_manual_ui_rotation_argument(enabled).to_string());
     }
@@ -6343,6 +6367,13 @@ fn setup_settings(
             &[("Auto", "vsyncAuto"), ("On", "vsyncOn"), ("Off", "vsyncOff")],
         ),
     ];
+    display_rows.push(SettingsRow::Toggle(
+        "Bind buttons",
+        "Place on-screen markers for each controller button and drag them over the game's touch controls.",
+        "bindButtons:",
+        picker_settings.bind_buttons,
+        true,
+    ));
     if show_fullscreen_row {
         display_rows.push(SettingsRow::Toggle(
             "Fullscreen (override)",
@@ -6414,6 +6445,13 @@ fn setup_settings(
         SettingsRow::RendererDropdown(
             "Renderer Mode",
             "Android only. ANGLE translates the game’s graphics calls; Native GLES uses your device’s graphics driver. If one has problems, try the other.",
+        ),
+        SettingsRow::Toggle(
+            "No GLES 3",
+            "Pretends the device has no OpenGL ES 3.0 driver, so games that also ship an older renderer use it instead.",
+            "noGles3:",
+            picker_settings.no_gles3.unwrap_or(false),
+            true,
         ),
         SettingsRow::Segmented(
             "GLES2 compatibility",
@@ -6518,6 +6556,13 @@ fn setup_settings(
                 ("Bottom\nRight", "overlayCornerBottomRight"),
                 ("Bottom\nLeft", "overlayCornerBottomLeft"),
             ],
+        ),
+        SettingsRow::Toggle(
+            "Fix text",
+            "Uses newer Core Text font handling. Fixes text in some Unity games but breaks it in others.",
+            "fixText:",
+            picker_settings.fix_text.unwrap_or(false),
+            true,
         ),
     ];
     graphics_rows.push(SettingsRow::Toggle(
@@ -8552,6 +8597,16 @@ fn quick_options_rotation_fix_argument(enabled: bool) -> &'static str {
     }
 }
 
+/// `--no-gles3` pretends the GPU has no OpenGL ES 3.0 support; `--gles3`
+/// (the explicit "off" of the switch) restores the default.
+fn quick_options_no_gles3_argument(enabled: bool) -> &'static str {
+    if enabled {
+        "--no-gles3"
+    } else {
+        "--gles3"
+    }
+}
+
 fn quick_options_fix_movie_player_argument(enabled: bool) -> &'static str {
     if enabled {
         "--fix-movie-player"
@@ -8581,7 +8636,15 @@ fn quick_options_dladdr_argument(enabled: bool) -> &'static str {
         "--no-dladdr"
     }
 }
-/// Launch arguments for the two compatibility fix switches. An untouched
+fn quick_options_fix_text_argument(enabled: bool) -> &'static str {
+    if enabled {
+        "--fix-text"
+    } else {
+        "--no-fix-text"
+    }
+}
+/// Launch arguments for the compatibility fix switches (rotation, movie
+/// player, text). An untouched
 /// switch (`None`) emits nothing; a flipped switch emits an explicit
 /// `--rotation-fix` / `--no-rotation-fix` or `--fix-movie-player` /
 /// `--no-fix-movie-player`. The app's bundled defaults in
@@ -8589,6 +8652,7 @@ fn quick_options_dladdr_argument(enabled: bool) -> &'static str {
 fn quick_options_fix_arguments(
     rotation_fix: Option<bool>,
     fix_movie_player: Option<bool>,
+    fix_text: Option<bool>,
 ) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(enabled) = rotation_fix {
@@ -8596,6 +8660,9 @@ fn quick_options_fix_arguments(
     }
     if let Some(enabled) = fix_movie_player {
         args.push(quick_options_fix_movie_player_argument(enabled).to_string());
+    }
+    if let Some(enabled) = fix_text {
+        args.push(quick_options_fix_text_argument(enabled).to_string());
     }
     args
 }
@@ -8923,6 +8990,32 @@ mod quick_options_force_composition_tests {
 }
 
 #[cfg(test)]
+mod quick_options_no_gles3_tests {
+    use super::*;
+
+    #[test]
+    fn switch_emits_explicit_arguments_both_ways() {
+        assert_eq!(quick_options_no_gles3_argument(true), "--no-gles3");
+        assert_eq!(quick_options_no_gles3_argument(false), "--gles3");
+    }
+
+    #[test]
+    fn an_untouched_switch_keeps_options_file_defaults() {
+        // "default" (what a never-flipped switch is saved as) must not emit
+        // anything, so an app-specific --no-gles3 in the options files still
+        // applies; flipping the switch either way is an explicit override.
+        let mut setting = None;
+        set_bool_override(optional_bool(setting), &mut setting);
+        assert_eq!(setting, None);
+
+        set_bool_override("true", &mut setting);
+        assert_eq!(setting, Some(true));
+        set_bool_override("false", &mut setting);
+        assert_eq!(setting, Some(false));
+    }
+}
+
+#[cfg(test)]
 mod quick_options_fix_tests {
     use super::*;
 
@@ -8941,6 +9034,8 @@ mod quick_options_fix_tests {
             quick_options_fix_movie_player_argument(false),
             "--no-fix-movie-player"
         );
+        assert_eq!(quick_options_fix_text_argument(true), "--fix-text");
+        assert_eq!(quick_options_fix_text_argument(false), "--no-fix-text");
 
         assert_eq!(
             quick_options_manual_ui_rotation_argument(true),
@@ -8960,18 +9055,22 @@ mod quick_options_fix_tests {
         );
         assert_eq!(quick_options_dladdr_argument(true), "--dladdr");
         assert_eq!(quick_options_dladdr_argument(false), "--no-dladdr");
-        assert!(quick_options_fix_arguments(None, None).is_empty());
+        assert!(quick_options_fix_arguments(None, None, None).is_empty());
         assert_eq!(
-            quick_options_fix_arguments(Some(true), None),
+            quick_options_fix_arguments(Some(true), None, None),
             vec!["--rotation-fix"]
         );
         assert_eq!(
-            quick_options_fix_arguments(None, Some(false)),
+            quick_options_fix_arguments(None, Some(false), None),
             vec!["--no-fix-movie-player"]
         );
         assert_eq!(
-            quick_options_fix_arguments(Some(false), Some(true)),
-            vec!["--no-rotation-fix", "--fix-movie-player"]
+            quick_options_fix_arguments(Some(false), Some(true), Some(true)),
+            vec!["--no-rotation-fix", "--fix-movie-player", "--fix-text"]
+        );
+        assert_eq!(
+            quick_options_fix_arguments(None, None, Some(false)),
+            vec!["--no-fix-text"]
         );
     }
 

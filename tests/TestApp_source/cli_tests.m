@@ -26,6 +26,7 @@
 #include <limits.h>
 #include <locale.h>
 #include <mach/kern_return.h>
+#include <mach/mach_time.h>
 #include <mach/thread_info.h>
 #include <math.h>
 #include <pthread.h>
@@ -50,6 +51,7 @@
 int test_UITableViewCell_nib_controls(void);
 int test_ObjC_exception_catch_rethrow_cleanup(void);
 int test_ObjC_exception_nested_message_dispatch(void);
+int test_GLKViewController_render_loop(void);
 
 @interface NSObject (PerformSelectorOnMainThreadTest)
 - (void)performSelectorOnMainThread:(SEL)selector
@@ -139,6 +141,7 @@ int test_UINib_top_level_objects_exclude_proxies(void) {
 }
 
 @interface UIViewController : NSObject
+- (BOOL)shouldAutorotateToInterfaceOrientation:(int)orientation;
 - (instancetype)initWithNibName:(id)name bundle:(id)bundle;
 - (id)nibName;
 - (UIView *)view;
@@ -417,6 +420,109 @@ int test_dlopen_handle_lifetime_and_constants(void) {
   return dlclose(mainOnly);
 }
 
+// A UIView subclass opts in to EAGL by overriding the backing-layer class.
+@interface HyperHLETestEAGLView : UIView
+@end
+@implementation HyperHLETestEAGLView
++ (Class)layerClass { return objc_getClass("CAEAGLLayer"); }
+@end
+
+int test_view_backing_layer(void) {
+  UIViewController *controller = [[UIViewController alloc] init];
+  BOOL portrait = [controller shouldAutorotateToInterfaceOrientation:1];
+  [controller release];
+  if (!portrait || [HyperHLETestEAGLView layerClass] != objc_getClass("CAEAGLLayer"))
+    return -1;
+  UIView *view = [[HyperHLETestEAGLView alloc] initWithFrame:(CGRect){{0, 0}, {3, 5}}];
+  if ([view contentScaleFactor] != 1 || [[view layer] contentsScale] != 1)
+    return -2;
+  [view setContentScaleFactor:2];
+  if ([[view layer] contentsScale] != 2)
+    return -3;
+  [view release];
+  return 0;
+}
+
+// Legacy CoreSurface is opened dynamically on devices that provide it.
+// Exercise data-symbol indirection, guest writes and the lifetime of global IDs.
+// https://github.com/rileytestut/SNES4iOS/blob/master/CoreSurface/CoreSurface.h
+int test_core_surface_buffer(void) {
+  void *h = dlopen("/System/Library/PrivateFrameworks/CoreSurface.framework/"
+                   "CoreSurface", RTLD_LAZY);
+  if (!h)
+    return -1;
+  NSString **w = dlsym(h, "kCoreSurfaceBufferWidth");
+  NSString **y = dlsym(h, "kCoreSurfaceBufferHeight");
+  NSString **pitch = dlsym(h, "kCoreSurfaceBufferPitch");
+  NSString **format = dlsym(h, "kCoreSurfaceBufferPixelFormat");
+  NSString **global = dlsym(h, "kCoreSurfaceBufferGlobal");
+  id (*create)(id) = dlsym(h, "CoreSurfaceBufferCreate");
+  id (*lookup)(unsigned) = dlsym(h, "CoreSurfaceBufferLookup");
+  unsigned (*get_id)(id) = dlsym(h, "CoreSurfaceBufferGetID");
+  unsigned (*size)(id) = dlsym(h, "CoreSurfaceBufferGetAllocSize");
+  unsigned (*stride)(id) = dlsym(h, "CoreSurfaceBufferGetBytesPerRow");
+  unsigned (*get_width)(id) = dlsym(h, "CoreSurfaceBufferGetWidth");
+  unsigned (*get_height)(id) = dlsym(h, "CoreSurfaceBufferGetHeight");
+  unsigned (*get_format)(id) = dlsym(h, "CoreSurfaceBufferGetPixelFormatType");
+  unsigned (*planes)(id) = dlsym(h, "CoreSurfaceBufferGetPlaneCount");
+  unsigned char *(*base)(id) = dlsym(h, "CoreSurfaceBufferGetBaseAddress");
+  int (*lock)(id, unsigned) = dlsym(h, "CoreSurfaceBufferLock");
+  int (*unlock)(id) = dlsym(h, "CoreSurfaceBufferUnlock");
+  if (!w || !y || !pitch || !format || !global || !create || !lookup ||
+      !get_id || !size || !stride || !get_width || !get_height || !get_format ||
+      !planes || !base || !lock || !unlock)
+    return -2;
+  // A row can have trailing padding.
+  id s = create(@{*w : @2, *y : @3, *pitch : @12, *format : @0x42475241,
+                  *global : @1});
+  if (!s || !base(s) || size(s) < 36 || stride(s) != 12 || get_width(s) != 2 ||
+      get_height(s) != 3 || get_format(s) != 0x42475241 || planes(s) != 0)
+    return -3;
+  NSString **client = dlsym(h, "kCoreSurfaceBufferClientAddress");
+  int (*wrap)(id) = dlsym(h, "CoreSurfaceBufferWrapClientMemory");
+  if (!client || !wrap || !wrap(nil))
+    return -8;
+  unsigned char source[36];
+  memset(source, 0xa5, sizeof(source));
+  for (int i = 0; i < 3; ++i)
+    memcpy(source + 12 * i, "\0\0\xff\xff\xff\0\0\xff", 8);
+  id borrowed = create(@{*w : @2, *y : @3, *pitch : @12, *format : @0x42475241,
+                         *client : [NSNumber numberWithUnsignedInt:(unsigned)source]});
+  if (!borrowed || wrap(borrowed) || base(borrowed) != source)
+    return -9;
+  unsigned char rendered[24] = {0};
+  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+  CGContextRef ctx = CGBitmapContextCreate(rendered, 2, 3, 8, 8, cs,
+                                           kCGImageAlphaPremultipliedLast);
+  CALayer *layer = [[CALayer alloc] init];
+  [layer setFrame:(CGRect){{0, 0}, {2, 3}}];
+  [layer setContents:borrowed];
+  CFRelease(borrowed);
+  [layer renderInContext:ctx];
+  [layer release];
+  CGContextRelease(ctx);
+  CGColorSpaceRelease(cs);
+  for (int i = 0; i < 3; ++i) {
+    if (memcmp(rendered + 8 * i, "\xff\0\0\xff\0\0\xff\xff", 8))
+      return -10;
+  }
+  unsigned number = get_id(s);
+  id shared = lookup(number);
+  if (!number || shared != s || lock(s, 3))
+    return -4;
+  base(s)[24] = 0x5a;
+  if (unlock(s))
+    return -5;
+  CFRelease(s);
+  if (base(shared)[24] != 0x5a)
+    return -6;
+  CFRelease(shared);
+  if (lookup(number) || create(@{*w : @2, *y : @3, *pitch : @4,
+                                  *format : @0x42475241}))
+    return -7;
+  return dlclose(h);
+}
+
 static id dynamic_runtime_echo(id self, SEL cmd, id value) {
   (void)self;
   (void)cmd;
@@ -692,10 +798,24 @@ int test_AutoreleasePool(void);    // AutoReleasePoolTest.m
 int test_CGAffineTransform(void);  // CGAffineTransform.c
 int test_RespondsToSelector(void); // RespondsToSelector.m
 int test_Initialize(void);         // Initialize.m
+int test_runtime_import_helpers(void);
+int test_binary_heap_callbacks(void);
+int test_value_transformer_registry(void);
+int test_dispatch_objc_ownership(void);
+int test_run_loop_block_modes(void);
 int test_dispatch_main_queue_async(void);     // DispatchMainQueue.m
 int test_dispatch_main_queue_serial(void);    // DispatchMainQueue.m
 int test_dispatch_main_queue_sync(void);      // DispatchMainQueue.m
 int test_dispatch_queue_thread_identity(void); // DispatchMainQueue.m
+int test_dispatch_background_async(void);     // DispatchMainQueue.m
+int test_dispatch_background_serial(void);    // DispatchMainQueue.m
+int test_dispatch_background_deadline(void);  // DispatchMainQueue.m
+int test_dispatch_background_group(void);     // DispatchMainQueue.m
+int test_dispatch_background_barrier(void);   // DispatchMainQueue.m
+int test_dispatch_sync_after_barrier(void);   // DispatchMainQueue.m
+int test_dispatch_deferred_queue_lifetime(void); // DispatchMainQueue.m
+int test_CADisplayLink_refresh_clock(void);    // DispatchMainQueue.m
+int test_NSLock_deadlines(void);              // LockDeadlines.m
 
 #ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
 int test_cpp_virtual_inheritance(void); // CppVirtualInheritance.cpp
@@ -2201,6 +2321,54 @@ int test_mach_semaphore_destroy() {
   return 0;
 }
 
+// XNU registers the wait and signals its peer before sleeping. A timeout
+// must not leave a waiter that can consume a later signal.
+// https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/sync_sema.c
+struct semaphore_timeout { unsigned int sec, nsec; };
+extern kern_return_t semaphore_timedwait(mach_port_t, struct semaphore_timeout);
+extern kern_return_t semaphore_timedwait_signal(mach_port_t, mach_port_t,
+                                                struct semaphore_timeout);
+extern kern_return_t semaphore_signal_thread(mach_port_t, mach_port_t);
+
+static void *semaphore_peer(void *arg) {
+  mach_port_t *ports = arg;
+  kern_return_t result =
+      semaphore_timedwait(ports[1], (struct semaphore_timeout){2, 0});
+  if (result == KERN_SUCCESS)
+    result = semaphore_signal(ports[0]);
+  return (void *)(intptr_t)result;
+}
+
+int test_mach_semaphore_handoff() {
+  mach_port_t ports[2];
+  for (int i = 0; i < 2; i++)
+    if (semaphore_create(mach_task_self_, &ports[i], 0, 0) != KERN_SUCCESS)
+      return 1;
+  struct semaphore_timeout poll = {0, 0};
+  if (semaphore_signal_thread(ports[0], 0) != KERN_NOT_WAITING ||
+      semaphore_timedwait(ports[0], poll) != KERN_OPERATION_TIMED_OUT)
+    return 2;
+  // Even a zero-time wait signals its peer.
+  if (semaphore_timedwait_signal(ports[0], ports[1], poll) != KERN_OPERATION_TIMED_OUT ||
+      semaphore_timedwait(ports[1], poll) != KERN_SUCCESS)
+    return 3;
+  pthread_t peer;
+  if (pthread_create(&peer, NULL, semaphore_peer, ports))
+    return 4;
+  kern_return_t result = semaphore_timedwait_signal(
+      ports[0], ports[1], (struct semaphore_timeout){2, 0});
+  void *peer_result;
+  if (pthread_join(peer, &peer_result) || result != KERN_SUCCESS || peer_result)
+    return 5;
+  if (semaphore_timedwait(ports[0], (struct semaphore_timeout){0, 1000000}) != KERN_OPERATION_TIMED_OUT ||
+      semaphore_signal(ports[0]) != KERN_SUCCESS ||
+      semaphore_timedwait(ports[0], poll) != KERN_SUCCESS ||
+      semaphore_timedwait(ports[0], poll) != KERN_OPERATION_TIMED_OUT)
+    return 6;
+  return semaphore_destroy(mach_task_self_, ports[0]) != KERN_SUCCESS ||
+         semaphore_destroy(mach_task_self_, ports[1]) != KERN_SUCCESS;
+}
+
 sem_t *mt_semaphore;
 
 void mtsem_thread() {
@@ -2713,6 +2881,27 @@ int normal_unlock_res = -1;
 void *normal_unlocker(void *arg) {
   normal_unlock_res = pthread_mutex_unlock(&normal_mutex);
   return NULL;
+}
+
+// Apple's original pthread implementation checks the signature before lazily
+// registering a static mutex and preserves a busy mutex on failed destruction.
+int test_pthread_mutex_errors(void) {
+  pthread_mutex_t m = {0};
+  if (pthread_mutex_unlock(&m) != EINVAL || pthread_mutex_trylock(&m) != EINVAL)
+    return -1;
+  pthread_mutexattr_t attr;
+  if (pthread_mutexattr_init(&attr) || pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK) ||
+      pthread_mutex_init(&m, &attr) || pthread_mutexattr_destroy(&attr))
+    return -2;
+  if (pthread_mutex_unlock(&m) != EPERM || pthread_mutex_lock(&m) ||
+      pthread_mutex_lock(&m) != EDEADLK || pthread_mutex_destroy(&m) != EBUSY)
+    return -3;
+  if (pthread_mutex_unlock(&m) || pthread_mutex_destroy(&m))
+    return -4;
+  pthread_mutex_t normal = PTHREAD_MUTEX_INITIALIZER;
+  if (pthread_mutex_unlock(&normal) || pthread_mutex_destroy(&normal))
+    return -5;
+  return 0;
 }
 
 int test_pthread_mutex_normal() {
@@ -5244,6 +5433,39 @@ int test_frexp() {
   return 0;
 }
 
+// https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/mach_time.h
+int test_mach_wait_until_result() {
+  mach_timebase_info_data_t timebase;
+  if (mach_timebase_info(&timebase) != KERN_SUCCESS)
+    return -1;
+  uint64_t start = mach_absolute_time();
+  // Past deadlines also return success, regardless of their low bits.
+  if (mach_wait_until(start ? start - 1 : 0) != KERN_SUCCESS)
+    return -2;
+  uint64_t ticks = 1000000ULL * timebase.denom / timebase.numer + 1;
+  uint64_t deadline = mach_absolute_time() + ticks;
+  if (mach_wait_until(deadline) != KERN_SUCCESS)
+    return -3;
+  return mach_absolute_time() >= deadline ? 0 : -4;
+}
+
+// Invalid intervals must report EINVAL; a zero sleep succeeds without
+// overwriting errno. Signal interruption is tested separately when supported.
+// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/nanosleep.2.html
+int test_nanosleep_intervals() {
+  struct timespec invalid[] = {{-1, 0}, {0, -1}, {0, 1000000000}};
+  for (unsigned int i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+    errno = 0;
+    if (nanosleep(&invalid[i], NULL) != -1 || errno != EINVAL)
+      return -1;
+  }
+  struct timespec zero = {0, 0};
+  errno = EDOM;
+  if (nanosleep(&zero, NULL) != 0 || errno != EDOM)
+    return -2;
+  return 0;
+}
+
 void jmpfunction(jmp_buf env_buf) { longjmp(env_buf, 432); }
 
 int test_setjmp() {
@@ -5260,6 +5482,62 @@ int test_setjmp() {
   jmpfunction(env_buffer);
 
   return -1;
+}
+
+// longjmp(0) must return 1, rather than re-entering initialization forever.
+// https://github.com/apple-oss-distributions/Libc/blob/Libc-594.1.4/arm/sys/_longjmp.s
+int test_longjmp_zero_and_negative() {
+  jmp_buf buffer;
+  volatile int attempts = 0;
+  int status = setjmp(buffer);
+  if (status == 0) {
+    if (++attempts > 1)
+      return -1;
+    longjmp(buffer, 0);
+  }
+  if (status != 1)
+    return -2;
+  status = _setjmp(buffer);
+  if (status == 0)
+    _longjmp(buffer, -123);
+  return status == -123 ? 0 : -3;
+}
+
+// Inspect the actual ARM save area as well as restoring d8-d15. Games and
+// bundled runtimes can mix their own save/restore code with libc calls.
+// https://github.com/apple-oss-distributions/Libc/blob/Libc-594.1.4/arm/sys/_setjmp.s
+int test_setjmp_vfp_preserved() {
+  jmp_buf buffer;
+  unsigned int original[16], actual[16];
+  const unsigned int expected[16] = {
+      0x00000000, 0x3ff00000, 0x00000000, 0x40000000,
+      0x00000000, 0x40080000, 0x00000000, 0x40100000,
+      0x00000000, 0x40140000, 0x00000000, 0x40180000,
+      0x00000000, 0x401c0000, 0x00000000, 0x40200000};
+  const unsigned int cleared[16] = {0};
+  int result = 0;
+  __asm__ volatile("vstmia %0, {d8-d15}" : : "r"(original) : "memory");
+  __asm__ volatile("vldmia %0, {d8-d15}"
+                   : : "r"(expected)
+                   : "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15");
+  if (setjmp(buffer) == 0) {
+    if (memcmp((char *)buffer + 0x24, expected, sizeof(expected)) != 0) {
+      result = -1;
+    } else {
+      __asm__ volatile("vldmia %0, {d8-d15}"
+                       : : "r"(cleared)
+                       : "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15");
+      longjmp(buffer, 1);
+    }
+  } else {
+    __asm__ volatile("vstmia %0, {d8-d15}" : : "r"(actual) : "memory");
+    if (memcmp(actual, expected, sizeof(expected)) != 0)
+      result = -2;
+  }
+  __asm__ volatile("vldmia %0, {d8-d15}"
+                   : : "r"(original)
+                   : "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15");
+  return result;
 }
 
 int test_inet_addr() {
@@ -7183,6 +7461,9 @@ int test_access_mode_bits_and_TMPDIR(void);
 int test_NSPredicate_predicateWithBlock(void);
 int test_NSString_longLongValue(void);
 int test_munmap_partial_mapping(void);
+int test_mmap_short_length(void);
+int test_munmap_rounded_tail(void);
+int test_munmap_split_mapping(void);
 int test_sys_icache_invalidate(void);
 int test_vm_remap_fixed_code_page(void);
 int test_NSUserDefaults_persistentDomain(void);
@@ -7211,6 +7492,87 @@ int test_munmap_partial_mapping(void) {
     munmap(middle, page);
   if (munmap(mapping, 3 * page) && result == 0)
     result = 4;
+  return result;
+}
+
+// Darwin maps whole pages even when len is smaller than a page, and rejects
+// zero-length mappings.
+// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/mmap.2.html
+int test_mmap_short_length(void) {
+  size_t page = (size_t)getpagesize();
+  void *empty = mmap(NULL, 0, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON,
+                     -1, 0);
+  if (empty != MAP_FAILED) {
+    munmap(empty, 0);
+    return 1;
+  }
+  unsigned char *mapping = mmap(NULL, 1, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (mapping == MAP_FAILED)
+    return 2;
+  int result = (size_t)mapping % page == 0 ? 0 : 3;
+  if (result == 0)
+    mapping[page - 1] = 42;
+  if (munmap(mapping, 1) && result == 0)
+    result = 4;
+  return result;
+}
+
+// A non-page-multiple mapping still owns its complete last page. Unmapping
+// and remapping that page must not disturb the preceding page.
+int test_munmap_rounded_tail(void) {
+  size_t page = (size_t)getpagesize();
+  unsigned char *mapping = mmap(NULL, page + 1, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (mapping == MAP_FAILED)
+    return 1;
+  mapping[0] = 42;
+  mapping[page] = 73;
+  if (munmap(mapping + page, 1)) {
+    munmap(mapping, page + 1);
+    return 2;
+  }
+  unsigned char *tail = mmap(mapping + page, page, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANON, -1, 0);
+  int result = 0;
+  if (tail != mapping + page)
+    result = 3;
+  else if (tail[0] != 0 || mapping[0] != 42)
+    result = 4;
+  if (tail != MAP_FAILED && tail != mapping + page)
+    munmap(tail, page);
+  if (munmap(mapping, page + 1) && result == 0)
+    result = 5;
+  return result;
+}
+
+// Releasing the pages separately should leave the whole range reusable without
+// freeing the second page while it is still in use.
+int test_munmap_split_mapping(void) {
+  size_t page = (size_t)getpagesize();
+  unsigned char *mapping = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (mapping == MAP_FAILED)
+    return 1;
+  mapping[page] = 73;
+  if (munmap(mapping, 1)) {
+    munmap(mapping, 2 * page);
+    return 2;
+  }
+  if (mapping[page] != 73) {
+    munmap(mapping + page, page);
+    return 3;
+  }
+  if (munmap(mapping + page, 1))
+    return 4;
+  unsigned char *remapped = mmap(mapping, 2 * page, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANON, -1, 0);
+  int result = remapped == mapping ? 0 : 5;
+  if (remapped != MAP_FAILED) {
+    if (result == 0 && (remapped[0] != 0 || remapped[page] != 0))
+      result = 6;
+    munmap(remapped, 2 * page);
+  }
   return result;
 }
 
@@ -7243,10 +7605,74 @@ int test_NSUserDefaults_persistentDomain(void) {
   return result;
 }
 
+@interface NSScanner : NSObject
++ (id)scannerWithString:(NSString *)string;
+- (BOOL)caseSensitive;
+- (void)setCaseSensitive:(BOOL)sensitive;
+- (NSUInteger)scanLocation;
+- (void)setScanLocation:(NSUInteger)location;
+- (BOOL)scanString:(NSString *)string intoString:(NSString **)result;
+- (BOOL)scanUpToString:(NSString *)string intoString:(NSString **)result;
+- (BOOL)scanInt:(int *)result;
+@end
+
+// https://developer.apple.com/documentation/foundation/scanner/casesensitive
+// https://github.com/swiftlang/swift-corelibs-foundation/blob/main/Sources/Foundation/Scanner.swift
+int test_NSScanner_case_sensitivity(void) {
+  NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+  NSScanner *scanner = [NSScanner scannerWithString:@"AbC 42 END Tail"];
+  NSString *out = @"unchanged";
+  int number = 0;
+  int result = 0;
+  if ([scanner caseSensitive] || ![scanner scanString:@"abc" intoString:&out] ||
+      ![out isEqualToString:@"AbC"] || [scanner scanLocation] != 3)
+    result = -1;
+  [scanner setScanLocation:0];
+  [scanner setCaseSensitive:YES];
+  out = @"unchanged";
+  if (![scanner caseSensitive] || [scanner scanString:@"abc" intoString:&out] ||
+      [scanner scanLocation] != 0 || ![out isEqualToString:@"unchanged"])
+    result = -2;
+  if (![scanner scanString:@"AbC" intoString:NULL] ||
+      ![scanner scanInt:&number] || number != 42 || ![scanner caseSensitive])
+    result = -3;
+  if (![scanner scanUpToString:@"end" intoString:&out] ||
+      ![out isEqualToString:@"END Tail"] || ![scanner caseSensitive])
+    result = -4;
+  [scanner setScanLocation:3];
+  [scanner setCaseSensitive:NO];
+  if (![scanner scanUpToString:@"end" intoString:&out] ||
+      ![out isEqualToString:@"42 "] || [scanner scanLocation] != 7 ||
+      [scanner caseSensitive])
+    result = -5;
+  if (![scanner scanString:@"end" intoString:&out] ||
+      ![out isEqualToString:@"END"] || [scanner scanLocation] != 10)
+    result = -6;
+  // A string scan matches at the current location, never farther ahead.
+  [scanner setScanLocation:0];
+  if ([scanner scanString:@"42" intoString:NULL] || [scanner scanLocation] != 0)
+    result = -7;
+  NSScanner *unicode = [NSScanner scannerWithString:@"\u00c9lan!"];
+  if (![unicode scanString:@"\u00e9LAN" intoString:&out] ||
+      ![out isEqualToString:@"\u00c9lan"] || [unicode scanLocation] != 4)
+    result = -8;
+  NSScanner *empty = [NSScanner scannerWithString:@""];
+  if ([empty scanString:@"" intoString:NULL] || [empty scanUpToString:@"x"
+                                                           intoString:NULL])
+    result = -9;
+  [pool drain];
+  return result;
+}
+
 int test_objc_struct_return_imp(void);
 int test_objc_struct_return_super(void);
 int test_NSProcessInfo_allocated_instance(void);
 int test_objc_struct_return_imp_initialization(void);
+int test_CTFont_registration_names_descriptors(void);
+int test_CTFont_draw_glyphs_bitmap(void);
+int test_CTFont_cff_symbol_bitmap(void);
+int test_CTFont_descriptor_attribute_merging(void);
+int test_CTTypesetter_ranges_utf16_metrics(void);
 
 // clang-format off
 // Tests marked XFUNC_DEF assert behaviour that PR #259 ("fix testapp
@@ -7263,6 +7689,12 @@ struct {
   const char *name;
   int known_fail;
 } test_func_array[] = {
+    FUNC_DEF(test_CTFont_registration_names_descriptors),
+    FUNC_DEF(test_CTFont_draw_glyphs_bitmap),
+    FUNC_DEF(test_CTFont_cff_symbol_bitmap),
+    FUNC_DEF(test_CTFont_descriptor_attribute_merging),
+    FUNC_DEF(test_CTTypesetter_ranges_utf16_metrics),
+    FUNC_DEF(test_NSScanner_case_sensitivity),
     FUNC_DEF(test_NSProcessInfo_allocated_instance),
     FUNC_DEF(test_objc_struct_return_imp),
     FUNC_DEF(test_objc_struct_return_imp_initialization),
@@ -7287,6 +7719,7 @@ struct {
     FUNC_DEF(test_strtof),
     FUNC_DEF(test_sem),
     FUNC_DEF(test_mach_semaphore_destroy),
+    FUNC_DEF(test_mach_semaphore_handoff),
     FUNC_DEF(test_mtsem),
     FUNC_DEF(test_thread_suspend_resume),
     FUNC_DEF(test_CGAffineTransform),
@@ -7331,6 +7764,7 @@ struct {
     FUNC_DEF(test_cond_timedwait_broadcast),
     FUNC_DEF(test_cond_timedwait_flag_not_sticky),
     FUNC_DEF(test_cond_timedwait_sibling_not_dropped),
+    FUNC_DEF(test_pthread_mutex_errors),
     FUNC_DEF(test_pthread_mutex_normal),
     FUNC_DEF(test_pthread_mutex_recursive_trylock),
     XFUNC_DEF(test_CFMutableDictionary_NullCallbacks),
@@ -7342,7 +7776,11 @@ struct {
     FUNC_DEF(test_maskrune),
     FUNC_DEF(test_frexpf),
     FUNC_DEF(test_frexp),
+    FUNC_DEF(test_mach_wait_until_result),
+    FUNC_DEF(test_nanosleep_intervals),
     FUNC_DEF(test_setjmp),
+    FUNC_DEF(test_longjmp_zero_and_negative),
+    FUNC_DEF(test_setjmp_vfp_preserved),
     FUNC_DEF(test_inet_addr),
     FUNC_DEF(test_inet_ntop),
     FUNC_DEF(test_inet_pton),
@@ -7385,14 +7823,31 @@ struct {
     FUNC_DEF(test_NSNotificationCenter_addObserver_nilName_removeObserver),
     FUNC_DEF(test_performSelectorOnMainThread_mainThreadDeferred),
     FUNC_DEF(test_dispatch_main_queue_async),
+    FUNC_DEF(test_dispatch_objc_ownership),
+    FUNC_DEF(test_run_loop_block_modes),
+    FUNC_DEF(test_value_transformer_registry),
+    FUNC_DEF(test_runtime_import_helpers),
+    FUNC_DEF(test_binary_heap_callbacks),
     FUNC_DEF(test_dispatch_main_queue_serial),
     FUNC_DEF(test_dispatch_main_queue_sync),
     FUNC_DEF(test_dispatch_queue_thread_identity),
+    FUNC_DEF(test_dispatch_background_async),
+    FUNC_DEF(test_dispatch_background_serial),
+    FUNC_DEF(test_dispatch_background_deadline),
+    FUNC_DEF(test_dispatch_background_group),
+    FUNC_DEF(test_dispatch_background_barrier),
+    FUNC_DEF(test_dispatch_sync_after_barrier),
+    FUNC_DEF(test_dispatch_deferred_queue_lifetime),
+    FUNC_DEF(test_CADisplayLink_refresh_clock),
+    FUNC_DEF(test_GLKViewController_render_loop),
+    FUNC_DEF(test_NSLock_deadlines),
     FUNC_DEF(test_UIApplication_canOpenURL_own_registered_scheme),
     FUNC_DEF(test_NSBundle_subbundleCacheRetainsAutoreleasedBundle),
     FUNC_DEF(test_dlsym_executable_exports),
     FUNC_DEF(test_dladdr_image_and_symbols),
     FUNC_DEF(test_dlopen_handle_lifetime_and_constants),
+    FUNC_DEF(test_core_surface_buffer),
+    FUNC_DEF(test_view_backing_layer),
     FUNC_DEF(test_objc_dynamic_class_pair),
     FUNC_DEF(test_UIViewController_nib_name_selection),
     FUNC_DEF(test_UINavigationController_modal_layout),
@@ -7408,6 +7863,9 @@ struct {
     FUNC_DEF(test_NSString_longLongValue),
     FUNC_DEF(test_NSData_base64EncodedStringWithOptions),
     FUNC_DEF(test_munmap_partial_mapping),
+    FUNC_DEF(test_mmap_short_length),
+    FUNC_DEF(test_munmap_rounded_tail),
+    FUNC_DEF(test_munmap_split_mapping),
     FUNC_DEF(test_sys_icache_invalidate),
     FUNC_DEF(test_vm_remap_fixed_code_page),
     FUNC_DEF(test_NSUserDefaults_persistentDomain),

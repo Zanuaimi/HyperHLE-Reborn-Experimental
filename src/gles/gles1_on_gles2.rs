@@ -269,6 +269,20 @@ impl TranslatorState {
         }
     }
 
+    // These limits describe the fixed-function shader we supply. The ES2
+    // driver has no corresponding state and rejects these ES1 query names.
+    fn fixed_function_limit(&self, pname: GLenum) -> Option<GLint> {
+        let count = match pname {
+            es1::MAX_TEXTURE_UNITS => self.texture.len(),
+            es1::MAX_LIGHTS => self.lights.len(),
+            es1::MAX_CLIP_PLANES => self.clip_planes.len(),
+            es1::MAX_PALETTE_MATRICES_OES => self.palette_matrices.len(),
+            es1::MAX_VERTEX_UNITS_OES => 4, // a_weight has four components.
+            _ => return None,
+        };
+        Some(count as GLint)
+    }
+
     fn matrix_mut(&mut self) -> &mut MatrixState {
         match self.matrix_mode {
             es1::PROJECTION => &mut self.projection,
@@ -317,14 +331,14 @@ impl GLESContext for GLES1OnGLES2Context {
     fn make_current<'gl_ctx, 'win: 'gl_ctx>(
         &'gl_ctx mut self,
         window: &'win mut Window,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         if !self.gl_ctx.is_current() || !self.is_loaded {
             unsafe { window.make_gl_context_current(&self.gl_ctx) };
             gl::load_with(|s| window.gl_get_proc_address(s));
             es1::load_with(|s| window.gl_get_proc_address(s));
             self.is_loaded = true;
         }
-        Box::new(GLES1OnGLES2 {
+        crate::gles::CurrentGLES::ES1OnGLES2(GLES1OnGLES2 {
             state: &mut self.state,
             _gl_lifetime: PhantomData,
         })
@@ -334,14 +348,14 @@ impl GLESContext for GLES1OnGLES2Context {
         &'gl_ctx mut self,
         make_current_fn: &mut dyn FnMut(&GLContext),
         loader_fn: &mut dyn FnMut(&'static str) -> *const std::ffi::c_void,
-    ) -> Box<dyn GLES + 'gl_ctx> {
+    ) -> crate::gles::CurrentGLES<'gl_ctx> {
         if !self.gl_ctx.is_current() || !self.is_loaded {
             make_current_fn(&self.gl_ctx);
             gl::load_with(&mut *loader_fn);
             es1::load_with(&mut *loader_fn);
             self.is_loaded = true;
         }
-        Box::new(GLES1OnGLES2 {
+        crate::gles::CurrentGLES::ES1OnGLES2(GLES1OnGLES2 {
             state: &mut self.state,
             _gl_lifetime: PhantomData,
         })
@@ -1306,6 +1320,10 @@ impl GLES for GLES1OnGLES2<'_> {
         gl::GetString(name)
     }
     unsafe fn GetBooleanv(&mut self, pname: GLenum, params: *mut GLboolean) {
+        if let Some(limit) = self.state.fixed_function_limit(pname) {
+            *params = (limit != 0) as GLboolean;
+            return;
+        }
         match pname {
             es1::TEXTURE_2D => {
                 *params = if self.state.texture_enabled[self.state.active_texture] {
@@ -1369,6 +1387,10 @@ impl GLES for GLES1OnGLES2<'_> {
         }
     }
     unsafe fn GetFloatv(&mut self, pname: GLenum, params: *mut GLfloat) {
+        if let Some(limit) = self.state.fixed_function_limit(pname) {
+            *params = limit as GLfloat;
+            return;
+        }
         match pname {
             es1::MODELVIEW_MATRIX => params.copy_from(self.state.modelview.current.as_ptr(), 16),
             es1::PROJECTION_MATRIX => params.copy_from(self.state.projection.current.as_ptr(), 16),
@@ -1691,6 +1713,10 @@ impl GLES for GLES1OnGLES2<'_> {
     }
     unsafe fn GetFixedv(&mut self, pname: GLenum, params: *mut GLfixed) {
         if params.is_null() {
+            return;
+        }
+        if let Some(limit) = self.state.fixed_function_limit(pname) {
+            *params = float_to_fixed(limit as GLfloat);
             return;
         }
         let count = if matches!(
@@ -2965,6 +2991,10 @@ impl GLES for GLES1OnGLES2<'_> {
         if params.is_null() {
             return;
         }
+        if let Some(limit) = self.state.fixed_function_limit(pname) {
+            *params = limit;
+            return;
+        }
         match pname {
             es1::VIEWPORT => params.copy_from(self.state.viewport.as_ptr(), 4),
             es1::TEXTURE_CROP_RECT_OES => {
@@ -2988,7 +3018,6 @@ impl GLES for GLES1OnGLES2<'_> {
                     gl::FALSE as GLint
                 }
             }
-            es1::MAX_PALETTE_MATRICES_OES => *params = MAX_PALETTE_MATRICES as GLint,
             _ => gl::GetIntegerv(pname, params),
         }
     }
@@ -3468,7 +3497,7 @@ impl GLES for GLES1OnGLES2<'_> {
         gl::Uniform1iv(
             gl::GetUniformLocation(program, b"u_clip_enabled\0".as_ptr() as *const _),
             6,
-            self.state.clip_plane_enabled.as_ptr().cast(),
+            self.state.clip_plane_enabled.map(GLint::from).as_ptr(),
         );
         gl::Uniform3fv(
             gl::GetUniformLocation(
@@ -3850,7 +3879,7 @@ impl GLES for GLES1OnGLES2<'_> {
         gl::Uniform1iv(
             gl::GetUniformLocation(program, b"u_clip_enabled\0".as_ptr() as *const _),
             6,
-            self.state.clip_plane_enabled.as_ptr().cast(),
+            self.state.clip_plane_enabled.map(GLint::from).as_ptr(),
         );
         gl::Uniform3fv(
             gl::GetUniformLocation(
@@ -4426,6 +4455,44 @@ impl GLES1OnGLES2<'_> {
         }
         if index == ATTR_POSITION {
             log_once!("GLES1-on-GLES2: uploaded client-side vertex arrays to a host VBO for GLES2 compatibility");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_function_limits_use_the_translator_without_a_host_gl_context() {
+        let mut state = TranslatorState::new();
+        let mut gl = GLES1OnGLES2 {
+            state: &mut state,
+            _gl_lifetime: PhantomData,
+        };
+        // Each query returns one scalar, including when requested as GLfixed.
+        // https://registry.khronos.org/OpenGL-Refpages/es1.1/xhtml/glGet.xml
+        for (pname, expected) in [
+            (es1::MAX_TEXTURE_UNITS, 4),
+            (es1::MAX_LIGHTS, 8),
+            (es1::MAX_CLIP_PLANES, 6),
+            (es1::MAX_PALETTE_MATRICES_OES, 9),
+            (es1::MAX_VERTEX_UNITS_OES, 4),
+        ] {
+            let mut integer = [-1; 4];
+            let mut float = [-1.0; 4];
+            let mut fixed = [-1; 4];
+            let mut boolean = [0; 4];
+            unsafe {
+                gl.GetIntegerv(pname, integer.as_mut_ptr());
+                gl.GetFloatv(pname, float.as_mut_ptr());
+                gl.GetFixedv(pname, fixed.as_mut_ptr());
+                gl.GetBooleanv(pname, boolean.as_mut_ptr());
+            }
+            assert_eq!(integer, [expected, -1, -1, -1]);
+            assert_eq!(float, [expected as GLfloat, -1.0, -1.0, -1.0]);
+            assert_eq!(fixed, [expected << 16, -1, -1, -1]);
+            assert_eq!(boolean, [es1::TRUE, 0, 0, 0]);
         }
     }
 }

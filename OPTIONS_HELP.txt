@@ -175,9 +175,15 @@ Game controller options:
         screen of the device. Pressing the button will behave like touching that
         part of the screen.
 
-        This is three parts separated by commas: the name of a button (DPadLeft,
-        DPadUp, DPadRight, DPadDown, Start, LeftShoulder or Xbox-like
-        A, B, X or Y), the X co-ordinate and the Y co-ordinate.
+        This is three parts separated by commas: the name of a button, the X
+        co-ordinate and the Y co-ordinate. The button names are DPadLeft,
+        DPadUp, DPadRight, DPadDown, Start, A, B, X, Y, LeftShoulder,
+        RightShoulder, LeftTrigger, RightTrigger, and the four directions of
+        each stick: LeftStickLeft, LeftStickRight, LeftStickUp, LeftStickDown
+        and the same four with RightStick. A trigger counts as pressed once it
+        is pulled past half-travel, and a stick direction counts while the
+        stick is past its deadzone on that side (so down-left is both
+        LeftStickLeft and LeftStickDown).
         The co-ordinates are floating-point (decimal) numbers. 0,0 is the
         top-left corner. The bottom-right corner is 320,480 if the app is in
         portrait, and 480,320 if the app is in landscape.
@@ -279,16 +285,30 @@ Graphics driver options:
         the first one that works.
 
 Debugging options:
+    --zero-memory-on-alloc / --zero-memory-on-free
+        Zero heap bytes when allocating instead of when freeing them, for
+        legacy apps that read freed objects during cleanup. Freed allocations
+        are still reclaimed immediately and weak references are still cleared.
+        BackStab enables this through its bundled defaults. The second option
+        restores the usual zero-on-free policy for apps without older overrides.
+
+    --ignore-main-runloop-stop / --no-ignore-main-runloop-stop
+        Ignore CFRunLoopStop calls that would end the application's main run
+        loop. Launcher-era games bundle ad and analytics SDKs whose startup
+        path stops the main run loop when their (usually long-dead) server
+        cannot be reached; on iOS that returns from UIApplicationMain and the
+        app quits during launch, which is indistinguishable from a crash.
+        With this option the request simply times out and the game keeps
+        running. Enabled by default for Zombie Catchers.
+
     --preserve-dyld-stubs / --no-preserve-dyld-stubs
         Resolve lazy imports through their data pointers at startup, preserving
         the executable's original linker instructions. This supports engines
-        that checksum their own code. Disabled unless an app default enables it.
+        that read their own code. Enabled by default for stubs with pointer slots.
 
     --dladdr / --no-dladdr
-        Enable the real dladdr() implementation instead of the default
-        failure stub. Some legacy games hang during startup when dladdr()
-        resolves their images and symbols; enable this only for apps that
-        need it (for example Earn to Die).
+        Resolve addresses to their loaded image and nearest symbol (default).
+        Use --no-dladdr to select the legacy failure stub.
 
     --disable-direct-memory-access
         Force dynarmic to always access guest memory via the memory access
@@ -476,6 +496,93 @@ Other options:
     --no-quick-menu
         Hide the quick menu button (the default).
 
+    --bind-buttons
+        Show a BlueStacks-style "Bind buttons" overlay ("Bind buttons" in the
+        graphical settings screen's Display section): a button at the top
+        centre of the screen opens a menu where on-screen buttons can be
+        added. Drag an added button to move it, then tap it and press a
+        gamepad button to bind the two: pressing that gamepad button while
+        the game runs holds a finger down on that spot of the simulated
+        screen. A button that is waiting for a gamepad button shows the pad
+        button's name once bound; tapping it again removes it. "Clear all"
+        removes every button of the app.
+
+        The bindings are saved per app in HyperHLE_button_bindings.txt, so
+        they survive a restart.
+
+        Every face button, D-pad direction, shoulder and trigger can be
+        bound, and so can each of the eight stick directions: pushing the
+        left stick left lights up a marker bound to LeftStickLeft, and
+        pushing it down-left presses both LeftStickLeft and LeftStickDown.
+        A trigger counts as pressed once it is pulled past half-travel.
+
+        Two pads can be added from the same menu, and are off until they are.
+        "Circle: on/off" is a ring at the bottom left, driven by the left
+        stick. "Cross: on/off" is a cross at the bottom right, driven by the
+        console's D-pad buttons. Removing a pad releases any finger it was
+        holding.
+
+        The circle sends one finger, like a real analogue stick, not one finger
+        per direction. The finger goes down in the middle of the pad and is
+        dragged in whatever direction the stick points, as far as it is pushed:
+        a light push is a short drag, a full push reaches the rim. Because it is
+        one finger, the direction can change freely while it is held, so walking
+        forward and then turning to walk right, or reversing to walk back, is a
+        single uninterrupted drag that the game reads as a stick being moved --
+        no releasing and re-touching, which is what made walking feel like it
+        needed the stick let go before a direction was noticed.
+
+        The cross sends a swipe per direction: the finger goes down in the
+        middle of the pad and slides out along that direction, over about a
+        tenth of a second. That is what a weapon wheel and most other on-screen
+        four-way controls actually read -- the direction a finger travels from
+        the middle of the wheel -- so a press selects the weapon on that side,
+        up plus right together picks the diagonal, and rolling from one button
+        to the next keeps a single finger down, moving. A tap that goes down and
+        up within a single frame still plays out as a full swipe and is held
+        for a moment, so the game reads it as a tap rather than missing it.
+
+        The right stick drives neither pad. It belongs to camera mode, so
+        turning the camera cannot move a finger that is choosing a weapon, and
+        the wheel and the camera can be used at the same time.
+
+        A short moment at rest keeps a finger down, so sweeping through the
+        middle to reverse direction is not mistaken for letting go. When the
+        stick or button really is released, the finger lifts where it got to.
+        A pad steps aside while any marker is bound to one of its own controls,
+        so a stick or D-pad direction either walks or taps, never both.
+
+        Drag a pad to move it. Drag the small grip on its rim to change its
+        size. Pads and markers are saved together for the app in
+        HyperHLE_button_bindings.txt.
+
+        The "Reach" row under each pad shortens how far a full push drags the
+        finger (100%, 85%, 70%, 55%, 40%). Use it when a full push on the
+        gamepad makes the character stop: the finger ends up further from the
+        middle of the game's own stick than that stick's zone allows, so it
+        leaves the dead zone the game expects. Lowering the reach keeps the
+        finger inside, and the drag stays proportional, so a light push is
+        still slower than a hard one.
+
+        "Hide buttons" fades the markers and pads almost completely, so they
+        stop covering the game while still working. The overlay's own button
+        stays fully visible, so the setting can be undone.
+
+        The "Camera" row turns on camera mode: the right stick then drags a
+        finger for the game's look-around control. Neither pad is affected,
+        because neither reads the right stick, so a weapon wheel stays usable
+        while the camera turns. Pushing the stick further drags faster. The drag
+        stays inside a small box on the right-hand third of the screen, well
+        clear of the left-hand area where phone shooters put their own movement
+        joystick, so turning the camera cannot move the character. When the
+        finger reaches the edge of that box it is lifted and re-grabbed in the
+        middle, so holding the stick keeps the camera turning. The setting is
+        saved with the app, and walking with the left stick works at the same
+        time.
+
+    --no-bind-buttons
+        Hide the "Bind buttons" overlay (the default).
+
     --force-composition
         Forces presentation of renderbuffer as if no fullscreen EAGL layer is
         present, i.e. renderbuffer will go through the compositor.
@@ -638,6 +745,30 @@ Other options:
         Remove the allocation-size limit for corruption. Does not enable
         --corrupt-game.
 
+    --no-gles3 / --gles3
+        Pretend the GPU has no OpenGL ES 3.0 support, so apps that
+        feature-test for it fall back to their older GLES renderer. ON means
+        "no ES 3.0"; --gles3 restores the default (real driver support).
+        Also available as the "No GLES 3" switch in Settings > Graphics.
+
+        Apple only exposes ES 3.0 on A7-class GPUs and later (iPhone 5s,
+        iPad Air), so on every earlier device the call
+        [EAGLContext initWithAPI:kEAGLRenderingAPIOpenGLES3] returns nil and
+        glGetString(GL_VERSION) reports "OpenGL ES 2.0 …". With this option
+        HyperHLE answers the same way: an ES 3.0 context request fails, and
+        an ES 2.0 context keeps reporting a 2.0 version string. Engines that
+        ship both a 3.0 and an older renderer (Unity 4.x, many cocos2d-x and
+        Gameloft titles) then take the older path instead of the 3.0 one,
+        which is often what fixes black, garbled or missing frames.
+
+        The confirmed case is Unity: on its ES 3.0 path many titles render
+        their textures broken here (scrambled, stretched, or showing another
+        image entirely), and with this option they switch to ES 2.0 and draw
+        correctly. If a game looks fine on 3.0, leave the switch alone.
+
+        Apps that are ES 3.0-only keep failing to create a context, exactly
+        as they would on the real hardware this option emulates.
+
     --allow-network-access
     --no-network-access
         Allow apps running in HyperHLE to access the Internet and the local
@@ -682,6 +813,12 @@ Other options:
         Diagnostic only; logs can be large and the vertex-buffer mirror is
         capped at 16 MiB. Also available as "Trace GL draws" in the app
         picker's Settings screen.
+
+        ANGLE is never used on some known-bad configurations regardless of
+        this option: PowerVR BXM-8-256 (ANGLE startup crash) and Qualcomm
+        Adreno 610 (e.g. the Snapdragon 665-class parts). On those devices
+        the native OpenGL ES driver is used instead, and the "GLES Native"
+        switch is disabled in the picker.
 
     --fix-texture-min-filter
         Workaround for apps that ask for a mipmap GL_TEXTURE_MIN_FILTER
@@ -737,6 +874,23 @@ Other options:
         Use the legacy MPMoviePlayerController behavior, even if the fix was
         enabled by an app-specific options file. Turning the "Movie player
         fix" Settings switch off passes this flag.
+
+    --fix-text
+        Use the newer Core Text/Core Graphics text handling: application fonts
+        registered with CTFontManagerRegisterGraphicsFont are found by name,
+        descriptors report the registered family/PostScript names, and glyph
+        metrics are measured in em units the way Core Text does. This is the
+        change that fixed the text in some Unity titles (Brawl Stars), but it
+        also made text disappear in many other Unity games, so it is off by
+        default. Also available as "Fix text" in Settings > Graphics. Leaving
+        the switch alone keeps the legacy behavior; turning it on is an
+        explicit per-app override.
+
+    --no-fix-text
+        Use the legacy text handling (bundled-font fallbacks and the original
+        1.125x font size metric), even if --fix-text was enabled by an
+        app-specific options file. Turning the "Fix text" Settings switch off
+        passes this flag.
 
     --reverse-attrib-locations
         When an OpenGL ES 2.0 app binds no attribute locations itself, give

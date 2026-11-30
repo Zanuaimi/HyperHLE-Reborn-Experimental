@@ -1,0 +1,2 @@
+# Gamepad button bindings saved by "Bind buttons".
+com.test.hide:  | circle,0.200,0.700,0.150,on,1.00;cross,0.800,0.700,0.150,on,1.00;hidden

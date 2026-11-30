@@ -36,6 +36,7 @@ use std::fs;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
 /// The actual location of a file outside the virtual filesystem, e.g. a host
@@ -495,6 +496,48 @@ fn handle_open_err<T, E: std::fmt::Display, P: std::fmt::Debug>(
     match open_result {
         Ok(ok) => ok,
         Err(e) => panic!("Unexpected I/O failure when trying to access real path {host_path:?}: {e}. This might indicate that files needed by touchHLE are missing, or were moved while it was running."),
+    }
+}
+
+/// Open a host file backing a guest file. Guest apps routinely open files that
+/// their sandbox manifest lists but the host has not materialized yet (SQLite
+/// journal files, lazily created caches). When the host file is missing but the
+/// guest asked for write access, create the missing parent directories and the
+/// file instead of treating it as an emulator bug.
+fn open_backing_file(
+    host_path: &std::path::Path,
+    read: bool,
+    write: bool,
+    append: bool,
+    truncate: bool,
+) -> std::fs::File {
+    let open = |create: bool, truncate: bool| {
+        std::fs::OpenOptions::new()
+            .read(read || create)
+            .write(write || create)
+            .append(append)
+            .create(create)
+            .truncate(truncate)
+            .open(host_path)
+    };
+    match open(false, truncate) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && (write || append) => {
+            if let Some(parent) = host_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match open(true, truncate) {
+                Ok(file) => {
+                    log!(
+                        "Guest opened a write-mode file that did not exist on the host; created {:?}",
+                        host_path
+                    );
+                    file
+                }
+                Err(e) => handle_open_err(Err::<std::fs::File, _>(e), host_path),
+            }
+        }
+        Err(e) => handle_open_err(Err::<std::fs::File, _>(e), host_path),
     }
 }
 
@@ -1640,10 +1683,19 @@ impl Fs {
 
     /// Like [std::fs::read] but for the guest filesystem.
     pub fn read<P: AsRef<GuestPath>>(&self, path: P) -> Result<Vec<u8>, ()> {
+        self.read_shared(path).map(Rc::unwrap_or_clone)
+    }
+
+    /// Borrow the IPA cache's verified bytes for whole-file consumers such as
+    /// the Mach-O loader. Other files get a snapshot for this read.
+    pub fn read_shared<P: AsRef<GuestPath>>(&self, path: P) -> Result<Rc<Vec<u8>>, ()> {
         let mut file = self.open(path.as_ref())?;
+        if let GuestFile::IpaBundleFile(file) = file {
+            return Ok(file.into_bytes());
+        }
         let mut result = Vec::new();
         file.read_to_end(&mut result).map_err(|_| ())?;
-        Ok(result)
+        Ok(Rc::new(result))
     }
 
     /// Like [std::fs::write] but for the guest filesystem.
@@ -1903,16 +1955,7 @@ impl Fs {
 
         match action {
             OpenAction::OpenPath(host_path) => {
-                let file = handle_open_err(
-                    File::options()
-                        .read(read)
-                        .write(write)
-                        .append(append)
-                        .create(false)
-                        .truncate(truncate)
-                        .open(&host_path),
-                    &host_path,
-                );
+                let file = open_backing_file(&host_path, read, write, append, truncate);
                 return Ok(GuestFile::File(file));
             }
             OpenAction::OpenIpa => {
@@ -1976,16 +2019,7 @@ impl Fs {
                         );
                     }
                 }
-                let file = handle_open_err(
-                    File::options()
-                        .read(read)
-                        .write(write)
-                        .append(append)
-                        .create(false)
-                        .truncate(truncate)
-                        .open(&host_path),
-                    &host_path,
-                );
+                let file = open_backing_file(&host_path, read, write, append, truncate);
                 return Ok(GuestFile::File(file));
             }
         }

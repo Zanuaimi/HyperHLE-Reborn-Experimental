@@ -37,7 +37,7 @@ use crate::objc::{
 use crate::Environment;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct CALayerHostObject {
     // CAMetalLayer storage (Metal presentation path). Kept on the layer host
     // object so CALayer subclasses keep working with the CoreAnimation
@@ -279,6 +279,19 @@ pub(super) fn release_transition_tree(env: &mut Environment, tree: TransitionTre
 }
 
 impl CALayerHostObject {
+    /// Snapshot render state without copying an entire EAGL readback frame.
+    /// Pixel uploads invalidate gles_texture_is_up_to_date; forced EAGL
+    /// presentations always draw, even when the geometry stays the same.
+    pub(super) fn composition_snapshot(&mut self) -> Self {
+        let pixels = self.presented_pixels.take();
+        let mut snapshot = self.clone();
+        if let Some((_, width, height)) = &pixels {
+            snapshot.presented_pixels = Some((Vec::new(), *width, *height));
+        }
+        self.presented_pixels = pixels;
+        snapshot
+    }
+
     pub(super) fn delegate_for_debug(&self) -> id {
         self.delegate
     }
@@ -1507,14 +1520,14 @@ fn render_layer_in_context(env: &mut Environment, layer: id, ctx: CGContextRef) 
         CGContextFillRect(env, ctx, bounds);
     }
 
-    // Image contents (e.g. UIImage-backed UIImageView). Only handle the
-    // CGImage case; layer.contents may also be a UIImage which exposes
-    // its CGImage via `-CGImage` — match how the GPU compositor handles
-    // it: try CGImage first, otherwise log and skip.
-    if contents != nil {
-        // Probe whether `contents` is a CGImage-equivalent. A CGImage is a
-        // CF type, not an Obj-C class, so we duck-type using the
-        // existing pure-CG getter `CGImageGetWidth` returning non-zero.
+    if let Some(surface) = crate::frameworks::core_surface::surface(&env.objc, contents) {
+        let opaque = env.objc.borrow::<CALayerHostObject>(layer).opaque;
+        if let Some(image) = surface.image(&env.mem, opaque) {
+            let image = crate::frameworks::core_graphics::cg_image::from_image(env, image);
+            CGContextDrawImage(env, ctx, bounds, image);
+            crate::frameworks::core_graphics::cg_image::CGImageRelease(env, image);
+        }
+    } else if contents != nil {
         let width = crate::frameworks::core_graphics::cg_image::CGImageGetWidth(env, contents);
         if width != 0 {
             CGContextDrawImage(env, ctx, bounds, contents);
