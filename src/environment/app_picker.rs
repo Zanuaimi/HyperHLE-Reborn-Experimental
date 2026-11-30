@@ -2302,6 +2302,10 @@ const CLASSES: ClassExports = objc_classes! {
     let switch_state: bool = msg![env; switch isOn];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).quick_menu = Some(switch_state);
 }
+- (())bindButtons:(id)switch { // UISwitch*
+    let switch_state: bool = msg![env; switch isOn];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).bind_buttons = Some(switch_state);
+}
 - (())fullscreen:(id)switch { // UISwitch*
     let switch_state: bool = msg![env; switch isOn];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).fullscreen = Some(switch_state);
@@ -3542,6 +3546,8 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
         } else if let Some(enabled) = std::mem::take(&mut host_obj.quick_menu) {
             picker_settings.quick_menu = enabled;
             quick_options_quick_menu = enabled;
+        } else if let Some(enabled) = std::mem::take(&mut host_obj.bind_buttons) {
+            picker_settings.bind_buttons = enabled;
         } else if let Some(enabled) = std::mem::take(&mut host_obj.cheat_engine) {
             picker_settings.cheat_engine = enabled;
         } else if let Some(enabled) = std::mem::take(&mut host_obj.show_fps) {
@@ -8097,6 +8103,7 @@ fn toggle_value_for_selector(settings: &PickerSettings, selector: &str) -> Optio
     Some(match selector {
         "cheatEngine:" => settings.cheat_engine,
         "quickMenu:" => settings.quick_menu,
+        "bindButtons:" => settings.bind_buttons,
         "network:" => settings.network,
         "gameCenterAuthenticated:" => settings.game_center_authenticated,
         "analogStickTiltControls:" => settings.analog_stick_tilt_controls,
