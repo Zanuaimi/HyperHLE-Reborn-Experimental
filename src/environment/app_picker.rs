@@ -6627,17 +6627,6 @@ fn setup_settings(
             false,
         ),
     ];
-    for button in CONTROLLER_BUTTONS {
-        input_rows.push(manual_value_row(
-            picker_settings,
-            manual_button_tag(button),
-            format!("{} touch point", button_name(button)),
-            manual_screen_width,
-            manual_screen_height,
-            manual_value_enabled(manual_button_tag(button), picker_settings),
-            false,
-        ));
-    }
     input_rows.push(manual_value_row(
         picker_settings,
         MANUAL_DPAD_TOUCH,
