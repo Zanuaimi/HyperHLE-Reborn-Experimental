@@ -61,8 +61,8 @@ jobs:
           BUILD_MACOS_X86_64: ${{ inputs.build_macos_x86_64 || 'false' }}
         run: |
           set -eu
-          arm='{"target":"aarch64-apple-darwin","runner":"macos-latest","artifact":"HyperHLE_macOS_AArch64"}'
-          intel='{"target":"x86_64-apple-darwin","runner":"macos-15-intel","artifact":"HyperHLE_macOS_x86_64"}'
+          arm='{"target":"aarch64-apple-darwin","arch":"arm64","runner":"macos-latest","artifact":"HyperHLE_macOS_AArch64"}'
+          intel='{"target":"x86_64-apple-darwin","arch":"x86_64","runner":"macos-15-intel","artifact":"HyperHLE_macOS_x86_64"}'
           if [ "${BUILD_MACOS_X86_64:-false}" = "true" ]; then
             echo "build_x86_64=true" >> "$GITHUB_OUTPUT"
             echo "matrix={\"include\":[$intel,$arm]}" >> "$GITHUB_OUTPUT"
