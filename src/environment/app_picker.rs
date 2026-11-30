@@ -2636,7 +2636,6 @@ fn app_picker_inner(
         show_fullscreen_row,
     );
     let mut quick_options_show_fps = initial_quick_options_show_fps;
-    let mut quick_options_quick_menu = picker_settings.quick_menu;
     let mut device_state = DropdownState {
         selected: picker_settings.device_model_tag,
         ..Default::default()
@@ -3545,7 +3544,6 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             picker_settings.game_center_authenticated = enabled;
         } else if let Some(enabled) = std::mem::take(&mut host_obj.quick_menu) {
             picker_settings.quick_menu = enabled;
-            quick_options_quick_menu = enabled;
         } else if let Some(enabled) = std::mem::take(&mut host_obj.bind_buttons) {
             picker_settings.bind_buttons = enabled;
         } else if let Some(enabled) = std::mem::take(&mut host_obj.cheat_engine) {
