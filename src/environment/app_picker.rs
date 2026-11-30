@@ -53,7 +53,7 @@ use std::ffi::OsStr;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicI8, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Cached information about a scanned app, stored on disk so the app picker
 /// doesn't have to open and parse every `.ipa`/`.app` bundle on every launch.
@@ -2350,7 +2350,7 @@ const CLASSES: ClassExports = objc_classes! {
 }
 - (())lockSliderChanged:(id)sender {
     let progress: f32 = msg![env; sender value]; // UISlider*
-    let mut host = env.objc.borrow_mut::<AppPickerDelegateHostObject>(this);
+    let host = env.objc.borrow_mut::<AppPickerDelegateHostObject>(this);
     host.lock_slider_progress = progress;
     if progress >= 0.96 {
         host.lock_screen_unlocked = true;
@@ -2608,17 +2608,6 @@ fn app_picker_inner(
         show_fullscreen_row,
     );
     let mut quick_options_show_fps = initial_quick_options_show_fps;
-    let mut quick_options_overlay_mode = picker_settings.overlay_mode;
-    let mut quick_options_overlay_corner = picker_settings.overlay_corner;
-    let mut quick_options_rotation_fix = picker_settings.rotation_fix;
-    let mut quick_options_fix_movie_player = picker_settings.fix_movie_player;
-    let mut quick_options_fix_text = picker_settings.fix_text;
-    let mut quick_options_fps_limit = picker_settings.fps_limit;
-    let mut quick_options_memory_limit_mb = picker_settings.memory_limit_mb;
-    let mut quick_options_preserve_aspect_ratio = picker_settings.preserve_aspect_ratio;
-    let mut quick_options_show_lock_screen = picker_settings.show_lock_screen;
-    let mut quick_options_force_composition_override = Some(picker_settings.force_composition);
-    let mut quick_options_cheat_engine = picker_settings.cheat_engine;
     let mut quick_options_quick_menu = picker_settings.quick_menu;
     let mut device_state = DropdownState {
         selected: picker_settings.device_model_tag,

@@ -18,11 +18,13 @@ mod native_aspect_ratio;
 use crate::gles::present::present_frame;
 use crate::gles::{
     create_gles1_ctx_no_parent_stack, create_gles2_ctx_no_parent_stack, GLESContext,
-    LoggingGLESContext, GLESImplementation, GLES,
+    LoggingGLESContext, GLESImplementation,
 };
 use crate::image::Image;
 use crate::matrix::Matrix;
-use crate::options::{Options, RendererMode};
+use crate::options::Options;
+#[cfg(any(target_os = "android", test))]
+use crate::options::RendererMode;
 use crate::options::{PerformanceOverlayCorner, PerformanceOverlayMode, VsyncMode};
 use crate::Environment;
 use sdl2::mouse::MouseButton;
@@ -3674,9 +3676,12 @@ impl Window {
             };
         }
 
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
         // Fit the actual drawable in windowed mode too: the compositor may
         // resize the window or give it more pixels than its logical size.
         geometry::fit_viewport((app_width, app_height), self.window.drawable_size())
+        }
     }
 
     /// SDL mouse coordinates must use the same pixel space as the viewport.
