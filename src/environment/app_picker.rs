@@ -557,6 +557,8 @@ struct AppPickerDelegateHostObject {
     /// "Bind buttons" (Settings > Display): the BlueStacks-style overlay.
     bind_buttons: Option<bool>,
     dladdr: Option<bool>,
+    zero_memory_on_alloc: Option<bool>,
+    ignore_main_runloop_stop: Option<bool>,
     /// `Some(..)` only when the user just flipped the switch: `None` means no
     /// change is pending. The saved state is tri-state (see `PickerSettings`).
     rotation_fix: Option<bool>,
@@ -755,6 +757,8 @@ struct PickerSettings {
     manual_ui_rotation: Option<bool>,
     preserve_dyld_stubs: Option<bool>,
     dladdr: Option<bool>,
+    zero_memory_on_alloc: Option<bool>,
+    ignore_main_runloop_stop: Option<bool>,
     corruption_mode: CorruptionMode,
     corruption_startup_delay: StartupDelayPreset,
     corruption_cooldown: CooldownPreset,
@@ -1114,6 +1118,12 @@ impl PickerSettings {
                 "manual_ui_rotation" => set_bool_override(value, &mut settings.manual_ui_rotation),
                 "preserve_dyld_stubs" => set_bool_override(value, &mut settings.preserve_dyld_stubs),
                 "dladdr" => set_bool_override(value, &mut settings.dladdr),
+                "zero_memory_on_alloc" => {
+                    set_bool_override(value, &mut settings.zero_memory_on_alloc)
+                }
+                "ignore_main_runloop_stop" => {
+                    set_bool_override(value, &mut settings.ignore_main_runloop_stop)
+                }
                 "fix_text" => set_bool_override(value, &mut settings.fix_text),
                 "no_gles3" => set_bool_override(value, &mut settings.no_gles3),
                 "corruption_mode" => {
@@ -1222,6 +1232,8 @@ impl PickerSettings {
             manual_ui_rotation: options.manual_ui_rotation.then_some(true),
             preserve_dyld_stubs: options.preserve_dyld_stubs.then_some(true),
             dladdr: options.dladdr.then_some(true),
+            zero_memory_on_alloc: options.zero_memory_on_alloc.then_some(true),
+            ignore_main_runloop_stop: options.ignore_main_runloop_stop.then_some(true),
             fix_text: options.fix_text.then_some(true),
             no_gles3: options.no_gles3.then_some(true),
             corruption_mode: CorruptionMode::Off,
@@ -1288,6 +1300,8 @@ impl PickerSettings {
              manual_ui_rotation={}\n\
              preserve_dyld_stubs={}\n\
              dladdr={}\n\
+             zero_memory_on_alloc={}\n\
+             ignore_main_runloop_stop={}\n\
              fix_text={}\n\
              no_gles3={}\n\
              corruption_mode={}\n\
@@ -1347,6 +1361,8 @@ impl PickerSettings {
             optional_bool(self.manual_ui_rotation),
             optional_bool(self.preserve_dyld_stubs),
             optional_bool(self.dladdr),
+            optional_bool(self.zero_memory_on_alloc),
+            optional_bool(self.ignore_main_runloop_stop),
             optional_bool(self.fix_text),
             optional_bool(self.no_gles3),
             self.corruption_mode.short_name(),
@@ -2181,6 +2197,14 @@ const CLASSES: ClassExports = objc_classes! {
 - (())preserveDYLDStubs:(id)switch { // UISwitch*
     let switch_state: bool = msg![env; switch isOn];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).preserve_dyld_stubs = Some(switch_state);
+}
+- (())zeroMemoryOnAlloc:(id)switch { // UISwitch*
+    let switch_state: bool = msg![env; switch isOn];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).zero_memory_on_alloc = Some(switch_state);
+}
+- (())ignoreMainRunLoopStop:(id)switch { // UISwitch*
+    let switch_state: bool = msg![env; switch isOn];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).ignore_main_runloop_stop = Some(switch_state);
 }
 - (())dladdr:(id)switch { // UISwitch*
     let switch_state: bool = msg![env; switch isOn];
@@ -3567,6 +3591,10 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             picker_settings.preserve_dyld_stubs = Some(preserve_dyld_stubs);
         } else if let Some(dladdr) = std::mem::take(&mut host_obj.dladdr) {
             picker_settings.dladdr = Some(dladdr);
+        } else if let Some(v) = std::mem::take(&mut host_obj.zero_memory_on_alloc) {
+            picker_settings.zero_memory_on_alloc = Some(v);
+        } else if let Some(v) = std::mem::take(&mut host_obj.ignore_main_runloop_stop) {
+            picker_settings.ignore_main_runloop_stop = Some(v);
         } else if std::mem::take(&mut host_obj.corruption_mode_changed) {
             picker_settings.corruption_mode =
                 host_obj.corruption_mode.unwrap_or(CorruptionMode::Off);
@@ -3839,6 +3867,12 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
     }
     if let Some(enabled) = picker_settings.preserve_dyld_stubs {
         option_args.push(quick_options_preserve_dyld_stubs_argument(enabled).to_string());
+    }
+    if let Some(enabled) = picker_settings.zero_memory_on_alloc {
+        option_args.push(quick_options_zero_memory_argument(enabled).to_string());
+    }
+    if let Some(enabled) = picker_settings.ignore_main_runloop_stop {
+        option_args.push(quick_options_ignore_runloop_stop_argument(enabled).to_string());
     }
     if let Some(enabled) = picker_settings.dladdr {
         option_args.push(quick_options_dladdr_argument(enabled).to_string());
@@ -6415,6 +6449,34 @@ fn setup_settings(
             picker_settings.fix_movie_player.unwrap_or(false),
             true,
         ),
+        SettingsRow::Toggle(
+            "Use older graphics",
+            "Tells the game this device cannot run its newest graphics mode, so games that also include an older one use that instead. Try it if a game shows a black screen, missing objects or garbled colors.",
+            "noGles3:",
+            picker_settings.no_gles3.unwrap_or(false),
+            true,
+        ),
+        SettingsRow::Toggle(
+            "Fix text",
+            "Switches to the newer way of drawing text. Can fix missing or invisible words in menus of some Unity games, but may make text disappear in others.",
+            "fixText:",
+            picker_settings.fix_text.unwrap_or(false),
+            true,
+        ),
+        SettingsRow::Toggle(
+            "Clear memory on allocation",
+            "Wipes memory clean each time a game asks for some, like iOS often does. Fixes crashes, glitches or random behavior in games that wrongly assume new memory is empty. Slightly slower.",
+            "zeroMemoryOnAlloc:",
+            picker_settings.zero_memory_on_alloc.unwrap_or(false),
+            true,
+        ),
+        SettingsRow::Toggle(
+            "Ignore run loop stop",
+            "Ignores a game's attempt to stop its main loop, which iOS apps use to keep running. Fixes games that freeze or quit on their own, or end up on a stuck screen.",
+            "ignoreMainRunLoopStop:",
+            picker_settings.ignore_main_runloop_stop.unwrap_or(false),
+            true,
+        ),
     ];
     sections.push(("FIXES", fix_rows));
     let overlay_mode_options: &'static [(&'static str, &'static str)] =
@@ -6434,13 +6496,6 @@ fn setup_settings(
         SettingsRow::RendererDropdown(
             "Renderer Mode",
             "Android only. ANGLE translates the game’s graphics calls; Native GLES uses your device’s graphics driver. If one has problems, try the other.",
-        ),
-        SettingsRow::Toggle(
-            "No GLES 3",
-            "Pretends the device has no OpenGL ES 3.0 driver, so games that also ship an older renderer use it instead.",
-            "noGles3:",
-            picker_settings.no_gles3.unwrap_or(false),
-            true,
         ),
         SettingsRow::Segmented(
             "GLES2 compatibility",
@@ -6545,13 +6600,6 @@ fn setup_settings(
                 ("Bottom\nRight", "overlayCornerBottomRight"),
                 ("Bottom\nLeft", "overlayCornerBottomLeft"),
             ],
-        ),
-        SettingsRow::Toggle(
-            "Fix text",
-            "Uses newer Core Text font handling. Fixes text in some Unity games but breaks it in others.",
-            "fixText:",
-            picker_settings.fix_text.unwrap_or(false),
-            true,
         ),
     ];
     graphics_rows.push(SettingsRow::Toggle(
@@ -8064,6 +8112,8 @@ fn toggle_value_for_selector(settings: &PickerSettings, selector: &str) -> Optio
         "manualUIRotation:" => settings.manual_ui_rotation.unwrap_or(false),
         "preserveDYLDStubs:" => settings.preserve_dyld_stubs.unwrap_or(false),
         "dladdr:" => settings.dladdr.unwrap_or(false),
+        "zeroMemoryOnAlloc:" => settings.zero_memory_on_alloc.unwrap_or(false),
+        "ignoreMainRunLoopStop:" => settings.ignore_main_runloop_stop.unwrap_or(false),
         "moviePlayerFix:" => settings.fix_movie_player.unwrap_or(false),
         "showLockScreen:" => settings.show_lock_screen,
         _ => return None,
@@ -8605,6 +8655,20 @@ fn quick_options_preserve_dyld_stubs_argument(enabled: bool) -> &'static str {
         "--preserve-dyld-stubs"
     } else {
         "--no-preserve-dyld-stubs"
+    }
+}
+fn quick_options_zero_memory_argument(enabled: bool) -> &'static str {
+    if enabled {
+        "--zero-memory-on-alloc"
+    } else {
+        "--zero-memory-on-free"
+    }
+}
+fn quick_options_ignore_runloop_stop_argument(enabled: bool) -> &'static str {
+    if enabled {
+        "--ignore-main-runloop-stop"
+    } else {
+        "--no-ignore-main-runloop-stop"
     }
 }
 fn quick_options_dladdr_argument(enabled: bool) -> &'static str {
