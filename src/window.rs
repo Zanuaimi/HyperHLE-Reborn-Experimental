@@ -2752,7 +2752,12 @@ impl Window {
                             self,
                             (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)),
                         );
-                        let coords = transform_input_coords(self, abs_coords, false);
+                        let coords = transform_input_coords(
+                            self,
+                            abs_coords,
+                            false,
+                            landscape_bounds_enabled,
+                        );
                         current_touches.insert(finger_id, coords);
                     }
                 }
