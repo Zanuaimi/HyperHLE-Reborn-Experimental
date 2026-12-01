@@ -4906,6 +4906,9 @@ fn bioshock_framebuffer(env: &mut Environment, framebuffer: GLuint) -> GLuint {
 }
 
 fn glBindFramebufferOES(env: &mut Environment, target: GLenum, framebuffer: GLuint) {
+    if env.options.trace_gl_errors {
+        log!("[--trace-gl-errors] glBindFramebufferOES({:#x}, {})", target, framebuffer);
+    }
     let framebuffer = bioshock_framebuffer(env, framebuffer);
     let thread = env.current_thread;
     env.framework_state
@@ -5039,6 +5042,12 @@ fn glFramebufferRenderbufferOES(
     renderbuffertarget: GLenum,
     renderbuffer: GLuint,
 ) {
+    if env.options.trace_gl_errors {
+        log!(
+            "[--trace-gl-errors] glFramebufferRenderbufferOES({:#x}, {:#x}, {:#x}, {})",
+            target, attachment, renderbuffertarget, renderbuffer
+        );
+    }
     if attachment == gles11::COLOR_ATTACHMENT0_OES {
         // Renderbuffers are enlarged by the scale hack, so a viewport aimed at
         // this framebuffer should be scaled as usual.
@@ -5310,6 +5319,9 @@ fn glDeleteFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: Cons
         unsafe { gles.DeleteFramebuffersOES(n, framebuffers) };
         deleted
     });
+    if env.options.trace_gl_errors {
+        log!("[--trace-gl-errors] glDeleteFramebuffersOES({:?})", deleted);
+    }
     // Framebuffer names can be handed out again, so the per-framebuffer
     // bookkeeping has to go with them.
     for framebuffer in deleted {
@@ -5328,6 +5340,9 @@ fn glDeleteRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: Co
     let deleted = (0..n as GuestUSize)
         .map(|i| env.mem.read(renderbuffers + i))
         .collect::<Vec<_>>();
+    if env.options.trace_gl_errors {
+        log!("[--trace-gl-errors] glDeleteRenderbuffersOES({:?})", deleted);
+    }
     with_ctx_mem_and_shadow(env, |gles, mem, shadow| {
         let n_usize: GuestUSize = n.try_into().unwrap();
         let renderbuffers = mem.ptr_at(renderbuffers, n_usize);
