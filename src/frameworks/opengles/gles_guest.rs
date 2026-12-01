@@ -4846,7 +4846,13 @@ fn glGenFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: MutPtr<
         let n_usize: GuestUSize = n.try_into().unwrap();
         let framebuffers = mem.ptr_at_mut(framebuffers, n_usize);
         unsafe { gles.GenFramebuffersOES(n, framebuffers) }
-    })
+    });
+    if env.options.trace_gl_errors {
+        let names: Vec<GLuint> = (0..n.max(0) as GuestUSize)
+            .map(|i| env.mem.read(framebuffers + i))
+            .collect();
+        log!("[--trace-gl-errors] glGenFramebuffersOES -> {:?}", names);
+    }
 }
 fn glGenRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: MutPtr<GLuint>) {
     if env
@@ -4865,7 +4871,13 @@ fn glGenRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: MutPt
         let n_usize: GuestUSize = n.try_into().unwrap();
         let renderbuffers = mem.ptr_at_mut(renderbuffers, n_usize);
         unsafe { gles.GenRenderbuffersOES(n, renderbuffers) }
-    })
+    });
+    if env.options.trace_gl_errors {
+        let names: Vec<GLuint> = (0..n.max(0) as GuestUSize)
+            .map(|i| env.mem.read(renderbuffers + i))
+            .collect();
+        log!("[--trace-gl-errors] glGenRenderbuffersOES -> {:?}", names);
+    }
 }
 fn glIsFramebufferOES(env: &mut Environment, framebuffer: GLuint) -> GLboolean {
     with_ctx_and_mem(env, |gles, _mem| unsafe {
