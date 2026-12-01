@@ -257,6 +257,42 @@ mod adaptive_vsync_tests {
     }
 }
 
+/// Folds directly following `TouchesMove` events into `map` (latest position
+/// per finger wins). UIKit coalesces moves of the same touch, and the guest
+/// only needs the newest position per run loop pass; dispatching every queued
+/// sample makes a backlog of stale moves that the guest plays back late.
+fn merge_queued_touch_moves(
+    queue: &mut VecDeque<Event>,
+    mut map: HashMap<FingerId, Coords>,
+) -> HashMap<FingerId, Coords> {
+    while let Some(Event::TouchesMove(_)) = queue.front() {
+        let Some(Event::TouchesMove(next)) = queue.pop_front() else {
+            unreachable!()
+        };
+        map.extend(next);
+    }
+    map
+}
+
+#[cfg(test)]
+mod touch_move_merge_tests {
+    use super::*;
+
+    #[test]
+    fn merges_moves_but_stops_at_other_events() {
+        let f = FingerId::Mouse;
+        let mut q = VecDeque::from([
+            Event::TouchesMove(HashMap::from([(f, (2.0, 2.0))])),
+            Event::TouchesMove(HashMap::from([(f, (3.0, 3.0))])),
+            Event::TouchesUp(HashMap::from([(f, (3.0, 3.0))])),
+            Event::TouchesMove(HashMap::from([(f, (9.0, 9.0))])),
+        ]);
+        let merged = merge_queued_touch_moves(&mut q, HashMap::from([(f, (1.0, 1.0))]));
+        assert_eq!(merged[&f], (3.0, 3.0));
+        assert_eq!(q.len(), 2);
+    }
+}
+
 #[cfg(test)]
 mod swap_interval_tests {
     use super::{swap_interval_for_mode, VsyncMode};
@@ -2920,9 +2956,16 @@ impl Window {
             self.auto_taps
                 .retain(|(tap_frame, _, _)| *tap_frame > frame);
         }
-        self.high_priority_event
+        let event = self
+            .high_priority_event
             .take()
-            .or_else(|| self.event_queue.pop_front())
+            .or_else(|| self.event_queue.pop_front());
+        match event {
+            Some(Event::TouchesMove(map)) => Some(Event::TouchesMove(
+                merge_queued_touch_moves(&mut self.event_queue, map),
+            )),
+            other => other,
+        }
     }
 
     fn controller_added(&mut self, joystick_idx: u32) {
