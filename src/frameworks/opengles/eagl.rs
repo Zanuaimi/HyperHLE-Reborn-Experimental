@@ -620,6 +620,9 @@ impl HostObject for EAGLContextHostObject {}
 /// renderbuffer names. Otherwise resizing a GLKView leaks each previous layer.
 pub(crate) fn forget_renderbuffer_drawables(env: &mut Environment, renderbuffers: &[GLuint]) {
     let Some(context) = *env.framework_state.opengles.current_ctx_for_thread(env.current_thread) else {
+        if env.options.trace_gl_errors {
+            log!("[--trace-gl-errors] forget_renderbuffer_drawables({:?}) with no current context", renderbuffers);
+        }
         return;
     };
     let drawables = {
@@ -627,6 +630,12 @@ pub(crate) fn forget_renderbuffer_drawables(env: &mut Environment, renderbuffers
         let mut bindings = host.renderbuffer_drawable_bindings.borrow_mut();
         renderbuffers.iter().filter_map(|buffer| bindings.remove(buffer)).collect::<Vec<_>>()
     };
+    if env.options.trace_gl_errors {
+        log!(
+            "[--trace-gl-errors] forget_renderbuffer_drawables({:?}) on {:?} released drawables {:?}",
+            renderbuffers, context, drawables
+        );
+    }
     for drawable in drawables {
         release(env, drawable);
     }
@@ -835,6 +844,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.framework_state.opengles.current_ctx_for_thread(env.current_thread).unwrap_or(nil)
 }
 + (bool)setCurrentContext:(id)context { // EAGLContext*
+    if env.options.trace_gl_errors {
+        log!("[--trace-gl-errors] +[EAGLContext setCurrentContext:{:?}] on thread {}", context, env.current_thread);
+    }
     retain(env, context);
 
     let current_ctx = env.framework_state.opengles.current_ctx_for_thread(env.current_thread);

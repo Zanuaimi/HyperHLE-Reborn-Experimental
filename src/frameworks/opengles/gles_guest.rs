@@ -4961,6 +4961,9 @@ fn glBindFramebufferOES(env: &mut Environment, target: GLenum, framebuffer: GLui
     })
 }
 fn glBindRenderbufferOES(env: &mut Environment, target: GLenum, renderbuffer: GLuint) {
+    if env.options.trace_gl_errors {
+        log!("[--trace-gl-errors] glBindRenderbufferOES({:#x}, {})", target, renderbuffer);
+    }
     if crate::env_flag_cached!("TOUCHHLE_TRACE_NATIVE_GL_STATE") {
         use std::sync::atomic::{AtomicU32, Ordering};
         static BINDS: AtomicU32 = AtomicU32::new(0);
@@ -4983,6 +4986,12 @@ fn glRenderbufferStorageOES(
     width: GLsizei,
     height: GLsizei,
 ) {
+    if env.options.trace_gl_errors {
+        log!(
+            "[--trace-gl-errors] glRenderbufferStorageOES({:#x}, {:#x}, {}, {})",
+            target, internalformat, width, height
+        );
+    }
     let factor = env.options.scale_hack.get() as GLsizei;
     let (width, height) = (width * factor, height * factor);
     with_ctx_mem_and_shadow(env, |gles, _mem, shadow| unsafe {
