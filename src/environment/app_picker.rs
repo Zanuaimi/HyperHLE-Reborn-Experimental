@@ -2,6 +2,7 @@
 
 mod access_prompt;
 mod archive_store;
+mod classic;
 
 use crate::bundle::Bundle;
 use crate::frameworks::core_graphics::cg_affine_transform::{
@@ -501,6 +502,8 @@ const IPA_COPY_SETTLE_TIME: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct AppPickerDelegateHostObject {
+    switch_motions: Vec<classic::SwitchMotion>,
+    switches: HashMap<id, classic::SwitchTracking>,
     icon_tapped: id,
     // Set by the add-app tile; kept separately from icon_tapped because the
     // picker needs to wait for a newly copied IPA to settle before reloading.
@@ -603,6 +606,8 @@ struct AppPickerDelegateHostObject {
     icon_touch_down: id,
     /// Set when a touch that started on an icon stops being a tap.
     icon_touch_cancelled: bool,
+    remove_icon: Option<usize>,
+    finish_icon_editing: bool,
     delete_cancel: bool,
     delete_confirm: bool,
     /// Set when the user taps the reset row in Settings.
@@ -618,6 +623,8 @@ struct AppPickerDelegateHostObject {
     swipe_right: bool,
     lock_screen_unlocked: bool,
     lock_slider_progress: f32,
+    lock_thumb_range: f32,
+    lock_slider_armed: bool,
 }
 impl HostObject for AppPickerDelegateHostObject {}
 
@@ -2125,26 +2132,38 @@ const CLASSES: ClassExports = objc_classes! {
 - (())orientationPortraitUpsideDown {
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).orientation_portrait_upside_down = true;
 }
-- (())analogStickTiltControls:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+- (())switchDown:(id)sender withEvent:(id)event {
+    classic::switch_down(env, this, sender, event);
+}
+- (())switchDrag:(id)sender withEvent:(id)event {
+    classic::switch_drag(env, this, sender, event);
+}
+- (())switchUp:(id)sender withEvent:(id)event {
+    classic::switch_up(env, this, sender, event);
+}
+- (())switchCancel:(id)sender {
+    classic::switch_up(env, this, sender, nil);
+}
+- (())analogStickTiltControls:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).analog_stick_tilt_controls = Some(switch_state);
 }
-- (())network:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+- (())network:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).network = Some(switch_state);
 }
-- (())gameCenterAuthenticated:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+- (())gameCenterAuthenticated:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).game_center_authenticated = Some(switch_state);
 }
 - (())traceGLErrors:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc
         .borrow_mut::<AppPickerDelegateHostObject>(this)
         .trace_gl_errors = Some(switch_state);
 }
 - (())traceGLDraws:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc
         .borrow_mut::<AppPickerDelegateHostObject>(this)
         .trace_gl_draws = Some(switch_state);
@@ -2165,11 +2184,11 @@ const CLASSES: ClassExports = objc_classes! {
         .controller_to_touch = Some(Some(false));
 }
 - (())printFPS:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).print_fps = Some(switch_state);
 }
 - (())popupErrors:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).popup_errors = Some(switch_state);
 }
 - (())vsyncAuto { env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).vsync = Some(VsyncMode::Auto); }
@@ -2187,47 +2206,47 @@ const CLASSES: ClassExports = objc_classes! {
 - (())presentRotate180 { env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).present_rotate = Some(Some(180)); }
 - (())presentRotate270 { env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).present_rotate = Some(Some(270)); }
 - (())rotationFix:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).rotation_fix = Some(switch_state);
 }
 - (())manualUIRotation:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).manual_ui_rotation = Some(switch_state);
 }
 - (())preserveDYLDStubs:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).preserve_dyld_stubs = Some(switch_state);
 }
 - (())zeroMemoryOnAlloc:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).zero_memory_on_alloc = Some(switch_state);
 }
 - (())ignoreMainRunLoopStop:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).ignore_main_runloop_stop = Some(switch_state);
 }
 - (())dladdr:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).dladdr = Some(switch_state);
 }
 - (())moviePlayerFix:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).fix_movie_player = Some(switch_state);
 }
-- (())fixText:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+- (())fixText:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).fix_text = Some(switch_state);
 }
-- (())preserveAspectRatio:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+- (())preserveAspectRatio:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).preserve_aspect_ratio = Some(switch_state);
 }
-- (())showLockScreen:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+- (())showLockScreen:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).show_lock_screen = Some(switch_state);
 }
-- (())forceComposition:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+- (())forceComposition:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).force_composition = Some(switch_state);
 }
 - (())rendererMode:(id)sender { // UIButton*
@@ -2242,8 +2261,8 @@ const CLASSES: ClassExports = objc_classes! {
         env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).renderer_mode_scroll_to = Some(position);
     }
 }
-- (())noGles3:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+- (())noGles3:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).no_gles3 = Some(switch_state);
 }
 - (())overlayModeFull {
@@ -2289,25 +2308,25 @@ const CLASSES: ClassExports = objc_classes! {
 - (())memoryLimitCustomCancel {
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).memory_limit_custom_cancel = true;
 }
-- (())showFPS:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+- (())showFPS:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).show_fps = Some(switch_state);
     env.window_mut().set_show_fps_counter(switch_state);
 }
-- (())cheatEngine:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+- (())cheatEngine:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).cheat_engine = Some(switch_state);
 }
-- (())quickMenu:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+- (())quickMenu:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).quick_menu = Some(switch_state);
 }
-- (())bindButtons:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+- (())bindButtons:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).bind_buttons = Some(switch_state);
 }
 - (())fullscreen:(id)switch { // UISwitch*
-    let switch_state: bool = msg![env; switch isOn];
+    let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).fullscreen = Some(switch_state);
 }
 - (())deviceModel:(id)sender { // UIButton*
@@ -2339,6 +2358,13 @@ const CLASSES: ClassExports = objc_classes! {
 }
 - (())iconTouchCancelled:(id)_sender { // UIButton*
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).icon_touch_cancelled = true;
+}
+- (())removeIcon:(id)sender {
+    let index: NSInteger = msg![env; sender tag];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).remove_icon = Some(index as usize);
+}
+- (())finishIconEditing {
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).finish_icon_editing = true;
 }
 - (())deleteCancel {
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).delete_cancel = true;
@@ -2376,13 +2402,23 @@ const CLASSES: ClassExports = objc_classes! {
 - (())swipeRight {
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).swipe_right = true;
 }
-- (())lockSliderChanged:(id)sender {
-    let progress: f32 = msg![env; sender value]; // UISlider*
+- (())lockSliderDown:(id)sender {
+    let value: f32 = msg![env; sender value];
     let host = env.objc.borrow_mut::<AppPickerDelegateHostObject>(this);
-    host.lock_slider_progress = progress;
-    if progress >= 0.96 {
-        host.lock_screen_unlocked = true;
-    }
+    host.lock_slider_armed = (value - host.lock_slider_progress).abs() <= host.lock_thumb_range;
+}
+- (())lockSliderChanged:(id)sender {
+    let value: f32 = msg![env; sender value];
+    let host = env.objc.borrow_mut::<AppPickerDelegateHostObject>(this);
+    if host.lock_slider_armed { host.lock_slider_progress = value; }
+}
+- (())lockSliderReleased {
+    let host = env.objc.borrow_mut::<AppPickerDelegateHostObject>(this);
+    host.lock_screen_unlocked = host.lock_slider_armed && host.lock_slider_progress >= 0.96;
+    host.lock_slider_armed = false;
+}
+- (())lockSliderCancelled {
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).lock_slider_armed = false;
 }
 - (())openRecentApp {
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).recent_app_tapped = true;
@@ -2526,6 +2562,9 @@ fn app_picker_inner(
     let main_view: id = msg_class![env; UIView alloc];
     let main_view: id = msg![env; main_view initWithFrame:app_frame];
     () = msg![env; window addSubview:main_view];
+    if let Some(bar) = status_bar {
+        () = msg![env; window bringSubviewToFront:bar];
+    }
 
     // Old-iOS home screen paging: swipe left/right anywhere on the home screen.
     // The recognizers are attached to the main view, so touches that land on
@@ -2801,8 +2840,8 @@ fn app_picker_inner(
     let mut press: Option<(id, Instant)> = None;
     // The icon of the last long press. The release that ends it is not a tap.
     let mut long_pressed_icon: Option<id> = None;
-    // Index of the app whose delete dialog is open, if any.
-    let mut pending_delete: Option<usize> = None;
+    // Resolve the actual path again at confirmation, even if an import refreshed the grid.
+    let mut pending_delete: Option<PathBuf> = None;
 
     // The status bar clock and battery only need refreshing now and then.
     let mut status_time = status_bar_time_string();
@@ -2851,6 +2890,8 @@ fn app_picker_inner(
         sync_dropdown_scroll(env, &settings.device_dropdown, &mut device_state);
         sync_dropdown_scroll(env, &settings.language_dropdown, &mut language_state);
         sync_dropdown_scroll(env, &settings.renderer_dropdown, &mut renderer_state);
+
+        classic::advance_switches(env, delegate);
 
         if status_time_updated_at.elapsed() >= Duration::from_secs(10) {
             status_time_updated_at = Instant::now();
@@ -2970,23 +3011,27 @@ fn app_picker_inner(
         if touch_cancelled {
             press = None;
         }
-        // Holding an app icon long enough opens its delete dialog, as in the
-        // iOS icon menu. The dialog is shown while the finger is still down.
-        if let Some((button, pressed_at)) = press {
-            if pressed_at.elapsed() >= APP_LONG_PRESS_DURATION {
-                press = None;
-                let app_idx = icon_grid_stuff
-                    .as_ref()
-                    .and_then(|grid| grid.icon_map.get(&button).copied());
-                let name = app_idx.and_then(|app_idx| {
-                    apps.as_ref()
-                        .ok()
-                        .and_then(|list| list.get(app_idx))
-                        .map(|app| app.display_name.clone())
-                });
-                if let (Some(app_idx), Some(name)) = (app_idx, name) {
+        if let Some(grid) = icon_grid_stuff.as_mut() {
+            if let Some((button, pressed_at)) = press {
+                if pressed_at.elapsed() >= APP_LONG_PRESS_DURATION && grid.icon_map.contains_key(&button) {
+                    press = None;
                     long_pressed_icon = Some(button);
-                    pending_delete = Some(app_idx);
+                    grid.set_editing(env, true);
+                }
+            }
+            let (done, remove) = {
+                let host = env.objc.borrow_mut::<AppPickerDelegateHostObject>(delegate);
+                (std::mem::take(&mut host.finish_icon_editing), host.remove_icon.take())
+            };
+            if done && pending_delete.is_none() {
+                grid.set_editing(env, false);
+            }
+            if grid.editing_since.is_some() && pending_delete.is_none() {
+                grid.animate_editing(env);
+                if let Some(app) = remove.and_then(|i| apps.as_ref().ok()?.get(i)) {
+                    pending_delete = Some(app.path.clone());
+                    let name = app.display_name.clone();
+                    grid.update_edit_done_visibility(env, true);
                     set_dialog_content(
                         env,
                         &delete_dialog,
@@ -3001,7 +3046,8 @@ fn app_picker_inner(
         if icon_tapped != nil {
             press = None;
             // The release that ends a long press is not a tap.
-            if long_pressed_icon.take() == Some(icon_tapped) {
+            if long_pressed_icon.take() == Some(icon_tapped)
+                || icon_grid_stuff.as_ref().is_some_and(|grid| grid.editing_since.is_some()) {
                 continue;
             }
             match icon_grid_stuff
@@ -3126,6 +3172,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 echo!("Couldn't open IPA picker: {}", e);
             }
         } else if std::mem::take(&mut host_obj.settings_show) {
+            if let Some(bar) = status_bar { () = msg![env; bar setUserInteractionEnabled:false]; }
             show_settings_screen(env, main_run_loop, delegate, &settings);
         } else if std::mem::take(&mut host_obj.settings_hide) {
             // Commit an active manual field before leaving Settings; otherwise
@@ -3185,6 +3232,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 );
             }
             hide_settings_screen(env, main_run_loop, delegate, &settings);
+            if let Some(bar) = status_bar { () = msg![env; bar setUserInteractionEnabled:true]; }
         } else if std::mem::take(&mut host_obj.scale_hack_default) {
             picker_settings.scale_hack = None;
             update_scale_hack_buttons(
@@ -3444,35 +3492,50 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 &language_label_for_tag(language_state.selected),
                 &language_state,
             );
-        } else if std::mem::take(&mut host_obj.delete_cancel) {
-            pending_delete = None;
-            hide_delete_dialog(env, main_run_loop, delegate, &delete_dialog);
-        } else if std::mem::take(&mut host_obj.delete_confirm) {
-            if let Some(app_idx) = pending_delete.take() {
+        } else if host_obj.delete_cancel || host_obj.delete_confirm {
+            let confirm = host_obj.delete_confirm && !host_obj.delete_cancel;
+            host_obj.delete_cancel = false;
+            host_obj.delete_confirm = false;
+            if let Some(path) = pending_delete.take() {
                 hide_delete_dialog(env, main_run_loop, delegate, &delete_dialog);
-                let result = match apps.as_ref().ok().and_then(|list| {
-                    list.get(app_idx)
-                        .map(|app| delete_app(app, list.as_slice()))
-                }) {
-                    Some(res) => res,
-                    None => Err("the app is no longer in the list".to_string()),
-                };
-                match result {
-                    Ok(()) => {
-                        if let Some(grid) = icon_grid_stuff.as_mut() {
-                            let page_count =
-                                reload_app_grid(env, grid, &mut apps, &mut current_page, &apps_dir);
-                            rebuild_page_dots(
-                                env,
-                                main_view,
-                                app_frame.size,
-                                &mut page_dots,
-                                page_count,
-                            );
-                            update_page_dots(env, &page_dots, current_page);
+                if confirm {
+                    let result = apps
+                        .as_ref()
+                        .ok()
+                        .and_then(|list| {
+                            list.iter()
+                                .find(|app| app.path == path)
+                                .map(|app| delete_app(app, list))
+                        })
+                        .unwrap_or_else(|| Err("the app is no longer in the list".to_string()));
+                    match result {
+                        Ok(()) => {
+                            if let Some(grid) = icon_grid_stuff.as_mut() {
+                                let page_count = reload_app_grid(
+                                    env,
+                                    grid,
+                                    &mut apps,
+                                    &mut current_page,
+                                    &apps_dir,
+                                );
+                                if apps.as_ref().is_ok_and(|list| list.is_empty()) {
+                                    grid.set_editing(env, false);
+                                }
+                                rebuild_page_dots(
+                                    env,
+                                    main_view,
+                                    app_frame.size,
+                                    &mut page_dots,
+                                    page_count,
+                                );
+                                update_page_dots(env, &page_dots, current_page);
+                            }
                         }
+                        Err(e) => echo!("Couldn't delete app: {}", e),
                     }
-                    Err(e) => echo!("Couldn't delete app: {}", e),
+                }
+                if let Some(grid) = icon_grid_stuff.as_ref() {
+                    grid.update_edit_done_visibility(env, false);
                 }
             }
         } else if let Some(mode) = std::mem::take(&mut host_obj.vsync) {
@@ -3917,8 +3980,14 @@ const APP_PICKER_ICON_GAP_X_MAX: CGFloat = 20.0;
 const APP_PICKER_LABEL_HEIGHT: CGFloat = 14.0;
 const APP_PICKER_LABEL_TOP_GAP: CGFloat = 2.0;
 const APP_PICKER_ROW_GAP_MIN: CGFloat = 2.0;
-const APP_PICKER_DOTS_ROW_HEIGHT: CGFloat = 18.0;
-const APP_PICKER_DOCK_HEIGHT: CGFloat = 88.0;
+const APP_PICKER_CONTROLS_ROW_HEIGHT: CGFloat = 36.0;
+/// Total height of the dock area, from the top of the dock icons to the
+/// bottom of the screen. On iOS 6 the dock icons sit on the glass shelf:
+/// their tops are 79pt from the bottom of the screen (57pt icon plus
+/// 22pt below the icon), and the shelf itself is only the bottom 44pt
+/// of that area (see `DOCK_GLASS_HEIGHT`).
+const APP_PICKER_DOCK_HEIGHT: CGFloat = 79.0;
+const APP_PICKER_EDIT_DONE_HEIGHT: CGFloat = 28.0;
 
 const PAGE_DOT_SIZE: CGFloat = 7.0;
 const PAGE_DOT_GAP: CGFloat = 9.0;
@@ -3930,14 +3999,27 @@ const ICON_SIZE: CGSize = CGSize {
     height: 72.0,
 };
 
-/// Vertical centre-line of the page-dot row, just above the dock.
+/// Top edge of a page dot in the row above the dock.
 fn app_picker_dots_top(app_height: CGFloat) -> CGFloat {
-    app_picker_grid_bottom(app_height) + (APP_PICKER_DOTS_ROW_HEIGHT - PAGE_DOT_SIZE) / 2.0
+    app_picker_grid_bottom(app_height) + (APP_PICKER_CONTROLS_ROW_HEIGHT - PAGE_DOT_SIZE) / 2.0
 }
 
-/// The bottom edge of the icon grid: the page-dot row sits below it.
+fn app_picker_edit_done_frame(screen_size: CGSize) -> CGRect {
+    let width = 48.0;
+    let right_margin = 5.0;
+    let top = app_picker_grid_bottom(screen_size.height)
+        + (APP_PICKER_CONTROLS_ROW_HEIGHT - APP_PICKER_EDIT_DONE_HEIGHT) / 2.0;
+    rect(
+        screen_size.width - right_margin - width,
+        top,
+        width,
+        APP_PICKER_EDIT_DONE_HEIGHT,
+    )
+}
+
+/// The page dots and the edit-mode Done button sit below the icon grid.
 fn app_picker_grid_bottom(app_height: CGFloat) -> CGFloat {
-    app_height - APP_PICKER_DOCK_HEIGHT - APP_PICKER_DOTS_ROW_HEIGHT
+    app_height - APP_PICKER_DOCK_HEIGHT - APP_PICKER_CONTROLS_ROW_HEIGHT
 }
 
 /// Geometry of the 4×4 icon grid.
@@ -4013,10 +4095,105 @@ mod layout_tests {
     }
 
     #[test]
+    fn edit_done_fits_between_the_icon_grid_and_dock() {
+        for height in [460.0, 548.0] {
+            let frame = app_picker_edit_done_frame(CGSize {
+                width: 320.0,
+                height,
+            });
+            assert!(frame.origin.y > app_picker_grid_bottom(height));
+            assert!(frame.origin.y + frame.size.height < height - APP_PICKER_DOCK_HEIGHT);
+        }
+    }
+
+    #[test]
     fn pages_hold_one_gridful_of_apps() {
         assert_eq!(compute_pages(16, 0), vec![0..0]);
         assert_eq!(compute_pages(16, 16), vec![0..16]);
         assert_eq!(compute_pages(16, 17), vec![0..16, 16..17]);
+    }
+
+    #[test]
+    fn dock_matches_ios6_springboard_geometry() {
+        // Measured on the iOS 6 reference screenshot (320pt wide screen):
+        // 57pt icons starting 16pt from the edge, the glass shelf's top
+        // edge 44pt from the bottom cutting across the icons 22pt above
+        // their bottoms, and the labels 16pt from the bottom.
+        assert_eq!(DOCK_ICON_SIZE, 57.0);
+        assert_eq!(DOCK_SIDE_MARGIN, 16.0);
+        assert_eq!(DOCK_ICON_GAP, 20.0);
+        assert_eq!(DOCK_GLASS_HEIGHT, 44.0);
+        assert_eq!(APP_PICKER_DOCK_HEIGHT, 79.0);
+
+        // The shelf is a fixed 320pt wide: 16 + 57 + 20 + 57 + 20 + 57
+        // + 20 + 57 + 16. On a wider screen it stays 320pt wide and
+        // centred instead of stretching to fill the screen.
+        let shelf_width = DOCK_SIDE_MARGIN * 2.0
+            + DOCK_ICON_SIZE * 4.0
+            + DOCK_ICON_GAP * 3.0;
+        assert_eq!(shelf_width, 320.0);
+        let shelf_x = ((568.0 - shelf_width) / 2.0).max(0.0);
+        assert_eq!(shelf_x, 124.0);
+
+        // The icons sit on the shelf: their tops are the top of the dock
+        // area, 22pt of each icon is inside the shelf and the rest
+        // protrudes above it.
+        assert_eq!(DOCK_ICON_TOP, 0.0);
+        let icon_bottom_from_dock_top = DOCK_ICON_TOP + DOCK_ICON_SIZE;
+        let glass_top_from_dock_top = APP_PICKER_DOCK_HEIGHT - DOCK_GLASS_HEIGHT;
+        assert_eq!(icon_bottom_from_dock_top - glass_top_from_dock_top, 22.0);
+        assert_eq!(glass_top_from_dock_top - DOCK_ICON_TOP, 35.0);
+
+        // Icon bottom, label and the bottom margin stack up to the dock
+        // height, with the label 16pt from the bottom of the screen.
+        let label_top = icon_bottom_from_dock_top + DOCK_LABEL_GAP;
+        assert_eq!(APP_PICKER_DOCK_HEIGHT - label_top, 16.0);
+        assert_eq!(
+            APP_PICKER_DOCK_HEIGHT - (label_top + DOCK_LABEL_HEIGHT),
+            4.0
+        );
+
+        // The reflection fills the 22pt of shelf below the icon down to
+        // the bottom of the dock.
+        let reflection_height = DOCK_ICON_SIZE * DOCK_REFLECTION_FRACTION as CGFloat;
+        assert!((reflection_height - 22.0).abs() < 0.5);
+        let reflection_bottom_from_bottom =
+            APP_PICKER_DOCK_HEIGHT - (icon_bottom_from_dock_top + reflection_height);
+        assert!(reflection_bottom_from_bottom.abs() < 0.5);
+    }
+
+    #[test]
+    fn dock_labels_stay_on_screen_and_do_not_overlap() {
+        // On a 320pt wide screen the four dock icons are 57pt with a
+        // 20pt gap, starting 16pt from the edge.
+        let width = 320.0;
+        let count = 4.0;
+        let gap = DOCK_ICON_GAP;
+        assert_eq!(gap, 20.0);
+        let step = DOCK_ICON_SIZE + gap;
+        // `make_dock` centres the row, which lands on the side margin
+        // when the gap is derived from it.
+        let row_width = DOCK_ICON_SIZE * count + gap * (count - 1.0);
+        let shelf_width = row_width + DOCK_SIDE_MARGIN * 2.0;
+        assert_eq!(shelf_width, 320.0);
+        let shelf_x = ((width - shelf_width) / 2.0).max(0.0);
+        assert_eq!(shelf_x, 0.0);
+        let first_x = shelf_x + DOCK_SIDE_MARGIN;
+        assert_eq!(first_x, DOCK_SIDE_MARGIN);
+
+        // Each label is only a little wider than its icon, so the
+        // rightmost label (the recent app's, with the longest name)
+        // stays on screen and neighbouring labels do not overlap.
+        let label_width = DOCK_ICON_SIZE + DOCK_LABEL_SIDE_EXTRA * 2.0;
+        assert_eq!(label_width, 77.0);
+        assert!(label_width <= step);
+        let last_icon_x = first_x + step * 3.0;
+        let last_label_left = last_icon_x - DOCK_LABEL_SIDE_EXTRA;
+        let last_label_right = last_label_left + label_width;
+        assert!(last_label_left >= 0.0);
+        assert!(last_label_right <= width);
+        let first_label_left = first_x - DOCK_LABEL_SIDE_EXTRA;
+        assert!(first_label_left >= 0.0);
     }
 }
 
@@ -4038,6 +4215,10 @@ struct IconGridStuff {
     pages: Vec<std::ops::Range<usize>>,
     /// Maps an on-screen icon cell's button to the app it shows.
     icon_map: HashMap<id, usize>,
+    badges: HashMap<id, id>,
+    edit_done: id,
+    editing_since: Option<Instant>,
+    jiggle_frame: u64,
 }
 
 fn make_icon_grid(
@@ -4062,6 +4243,9 @@ fn make_icon_grid(
     let icon_touch_down_sel = env.objc.lookup_selector("iconTouchDown:").unwrap();
     let icon_touch_cancelled_sel = env.objc.lookup_selector("iconTouchCancelled:").unwrap();
 
+    let mut badges = HashMap::new();
+    let badge_image = classic::remove_badge_image(env);
+    let remove_selector = env.objc.lookup_selector("removeIcon:").unwrap();
     let mut containers = Vec::new();
     for container_idx in 0..2 {
         // The container is a full-screen view, so moving it slides all its cells.
@@ -4155,6 +4339,14 @@ fn make_icon_grid(
             () = msg![env; label setBackgroundColor:bg_color];
             () = msg![env; container addSubview:label];
 
+            // As in FJSpringBoard, center a 44pt hit area on the icon's upper-left corner.
+            let badge: id = msg_class![env; UIButton buttonWithType:UIButtonTypeCustom];
+            () = msg![env; badge setFrame:(rect(icon_frame.origin.x - 19.0, icon_frame.origin.y - 19.0, 44.0, 44.0))];
+            () = msg![env; badge setImage:badge_image forState:UIControlStateNormal];
+            () = msg![env; badge addTarget:delegate action:remove_selector forControlEvents:UIControlEventTouchUpInside];
+            () = msg![env; badge setHidden:true];
+            () = msg![env; container addSubview:badge];
+            badges.insert(icon_button, badge);
             cells.push((icon_button, label));
         }
         containers.push(PageContainer {
@@ -4166,7 +4358,25 @@ fn make_icon_grid(
     let total_slots = containers[0].cells.len();
     let pages = compute_pages(total_slots, total_app_count);
 
+    let edit_done = make_alert_button(
+        env,
+        delegate,
+        app_picker_edit_done_frame(app_frame.size),
+        "Done",
+        classic::Finish::BarButton,
+        true,
+        "finishIconEditing",
+    );
+    let label: id = msg![env; edit_done titleLabel];
+    let font: id = msg_class![env; UIFont boldSystemFontOfSize:12.0f32];
+    () = msg![env; label setFont:font];
+    () = msg![env; edit_done setHidden:true];
+    () = msg![env; main_view addSubview:edit_done];
     IconGridStuff {
+        badges,
+        edit_done,
+        editing_since: None,
+        jiggle_frame: u64::MAX,
         containers,
         visible: 0,
         screen_width: app_frame.size.width,
@@ -4313,20 +4523,71 @@ fn update_icon_grid(
 
         let text = *app
             .display_name_ns_string
-            .get_or_insert_with(|| ns_string::from_rust_string(env, app.display_name.clone()));
+            .get_or_insert_with(|| {
+                let font: id = msg![env; label font];
+                let frame: CGRect = msg![env; label frame];
+                let truncated =
+                    truncate_label_text(env, &app.display_name, font, frame.size.width);
+                ns_string::from_rust_string(env, truncated)
+            });
         () = msg![env; label setText:text];
 
+        let badge = icon_grid_stuff.badges[&icon_button];
+        () = msg![env; badge setTag:(app_idx as NSInteger)];
+        let name = ns_string::from_rust_string(env, format!("Delete {}", app.display_name));
+        () = msg![env; badge setAccessibilityLabel:name];
+        release(env, name);
+        () = msg![env; badge setHidden:(icon_grid_stuff.editing_since.is_none())];
         icon_grid_stuff.icon_map.insert(icon_button, app_idx);
     }
 
     // Blank the unused cells at the end of the last page.
     for &(icon_button, label) in icon_iter {
+        let badge = icon_grid_stuff.badges[&icon_button];
+        () = msg![env; badge setHidden:true];
         () = msg![env; icon_button setImage:nil forState:UIControlStateNormal];
         () = msg![env; label setText:(ns_string::get_static_str(env, ""))];
     }
 }
 
-/// Construct and display the iPhone OS 4 lock screen over the picker wallpaper.
+impl IconGridStuff {
+    fn set_editing(&mut self, env: &mut Environment, editing: bool) {
+        self.editing_since = editing.then(Instant::now);
+        self.jiggle_frame = u64::MAX;
+        self.update_edit_done_visibility(env, false);
+        for container in &self.containers {
+            for &(icon, _) in &container.cells {
+                let badge = self.badges[&icon];
+                () = msg![env; badge setHidden:(!editing || !self.icon_map.contains_key(&icon))];
+                if !editing {
+                    () = msg![env; icon setTransform:CGAffineTransformIdentity];
+                }
+            }
+        }
+    }
+
+    fn update_edit_done_visibility(&self, env: &mut Environment, delete_dialog_open: bool) {
+        let hidden = self.editing_since.is_none() || delete_dialog_open;
+        () = msg![env; (self.edit_done) setHidden:hidden];
+    }
+
+    fn animate_editing(&mut self, env: &mut Environment) {
+        let Some(since) = self.editing_since else { return };
+        let elapsed = since.elapsed().as_secs_f32();
+        let frame = (elapsed * 30.0) as u64;
+        if self.jiggle_frame == frame { return; }
+        self.jiggle_frame = frame;
+        for &(icon, _) in &self.containers[self.visible].cells {
+            if let Some(&index) = self.icon_map.get(&icon) {
+                let phase = std::f32::consts::TAU * elapsed / 0.30 + index as f32 * 1.7;
+                let transform = CGAffineTransform::make_rotation(2.0f32.to_radians() * phase.sin());
+                () = msg![env; icon setTransform:transform];
+            }
+        }
+    }
+}
+
+/// Construct and display the iOS 6 lock screen over the picker wallpaper.
 /// A rightward swipe dismisses the lock screen; a pulsing label recreates the
 /// animated “slide to unlock” treatment.
 fn run_lock_screen(
@@ -4354,45 +4615,86 @@ fn run_lock_screen(
     let clear: id = msg_class![env; UIColor clearColor];
     let lock = new_view(env, rect(0.0, 0.0, size.width, size.height), clear);
     if let Some(bar) = status_bar {
-        let status_glass = ui_color(env, 0.02, 0.025, 0.04, 0.36);
+        // iOS 6 greys out the status strip on the lock screen. Use exactly the
+        // clock panel's top tint so the two blend into one pane of glass.
+        let status_glass = ui_color(env, 0.0, 0.0, 0.0, 0.62);
         () = msg![env; bar setBackgroundColor:status_glass];
     }
 
-    // Layered translucent bands give the clock panel the soft glass gradient
-    // of the iOS 4 lock screen while keeping the wallpaper visible beneath it.
-    let top = new_view(env, rect(0.0, 0.0, size.width, 138.0), clear);
-    const GLASS_STEPS: usize = 48;
-    for band in 0..GLASS_STEPS {
-        let t = band as CGFloat / (GLASS_STEPS - 1) as CGFloat;
-        let y = 138.0 * t;
-        let band_height = 138.0 / GLASS_STEPS as CGFloat + 0.5;
-        let tint = ui_color(env, 0.025, 0.035, 0.06, 0.30 - 0.18 * t);
-        let strip = new_view(env, rect(0.0, y, size.width, band_height), tint);
-        () = msg![env; top addSubview:strip];
-    }
-    () = msg![env; lock addSubview:top];
-    let header_edge_color = ui_color(env, 1.0, 1.0, 1.0, 0.18);
-    let header_edge = new_view(env, rect(0.0, 137.0, size.width, 1.0), header_edge_color);
+    // iOS 6 lock screen proportions: a dark glass panel over the top of the
+    // screen holding the clock and date, and a glass strip along the bottom
+    // holding the unlock slider. Both gradients are pre-rendered
+    // bitmaps — the compositor can't draw gradients, and the previous
+    // strip-stacking approach produced visible banding.
+    let header_height = (size.height * 0.21).round();
+    let header_image = make_vertical_gradient_image(
+        env,
+        size.width,
+        header_height,
+        &[
+            (0.0, (0.0, 0.0, 0.0, 0.34)),
+            (0.45, (0.0, 0.0, 0.0, 0.44)),
+            (1.0, (0.0, 0.0, 0.0, 0.62)),
+        ],
+    );
+    let header_view: id = msg_class![env; UIImageView alloc];
+    let header_view: id =
+        msg![env; header_view initWithFrame:(rect(0.0, 0.0, size.width, header_height))];
+    () = msg![env; header_view setImage:header_image];
+    () = msg![env; header_view setUserInteractionEnabled:false];
+    let header_layer: id = msg![env; header_view layer];
+    let stretch = ns_string::get_static_str(env, "resize");
+    () = msg![env; header_layer setContentsGravity:stretch];
+    () = msg![env; lock addSubview:header_view];
+    // Thin light line along the top of the panel, separating it from the
+    // (now grey) status strip above.
+    let top_edge_color = ui_color(env, 1.0, 1.0, 1.0, 0.10);
+    let top_edge = new_view(env, rect(0.0, 0.0, size.width, 1.0), top_edge_color);
+    () = msg![env; lock addSubview:top_edge];
+    // Bright hairline along the panel's lower edge with a soft shadow under
+    // it, the way the iOS 6 lock screen separates the panel from the
+    // wallpaper.
+    let header_edge_color = ui_color(env, 1.0, 1.0, 1.0, 0.14);
+    let header_edge = new_view(
+        env,
+        rect(0.0, header_height - 1.0, size.width, 1.0),
+        header_edge_color,
+    );
     () = msg![env; lock addSubview:header_edge];
+    let header_shadow_color = ui_color(env, 0.0, 0.0, 0.0, 0.30);
+    let header_shadow = new_view(env, rect(0.0, header_height, size.width, 1.0), header_shadow_color);
+    () = msg![env; lock addSubview:header_shadow];
+
     let white: id = msg_class![env; UIColor whiteColor];
+    let shadow = ui_color(env, 0.0, 0.0, 0.0, 0.55);
+    let clock_font_size = (size.height * 0.135).round();
+    // Text is drawn with its baseline at the frame's top plus the font's
+    // ascent, so the frame has to start above the cap line of the digits.
+    let clock_top = (header_height * 0.17 - clock_font_size * 0.24).max(0.0);
+    let clock_height = (clock_font_size * 1.18).round();
     let clock = new_label(
         env,
-        rect(0.0, 12.0, size.width, 82.0),
+        rect(0.0, clock_top, size.width, clock_height),
         &lock_screen_time_string(),
-        68.0,
+        clock_font_size,
         false,
         white,
     );
     () = msg![env; clock setTextAlignment:UITextAlignmentCenter];
-    let shadow = ui_color(env, 0.0, 0.0, 0.0, 0.7);
     () = msg![env; clock setShadowColor:shadow];
-    () = msg![env; clock setShadowOffset:(CGSize { width: 0.0, height: 2.0 })];
+    () = msg![env; clock setShadowOffset:(CGSize { width: 0.0, height: 1.0 })];
     () = msg![env; lock addSubview:clock];
+    let date_font_size = (size.height * 0.042).round();
+    // Cap line of the date: a little over one line above the panel's bottom
+    // edge, so the descenders keep a strip of glass below them. Text starts
+    // about half an em under its frame's top, hence the lift.
+    let date_cap_top = header_height - date_font_size * 1.3;
+    let date_top = (date_cap_top - date_font_size * 0.5).round();
     let date = new_label(
         env,
-        rect(8.0, 91.0, size.width - 16.0, 32.0),
+        rect(8.0, date_top, size.width - 16.0, (date_font_size * 1.7).round()),
         &lock_screen_date_string(),
-        22.0,
+        date_font_size,
         false,
         white,
     );
@@ -4401,72 +4703,79 @@ fn run_lock_screen(
     () = msg![env; date setShadowOffset:(CGSize { width: 0.0, height: 1.0 })];
     () = msg![env; lock addSubview:date];
 
-    let bottom = size.height - 116.0;
-    let shade = new_view(env, rect(0.0, bottom - 24.0, size.width, 140.0), clear);
-    for band in 0..GLASS_STEPS {
-        let t = band as CGFloat / (GLASS_STEPS - 1) as CGFloat;
-        let y = 140.0 * t;
-        let band_height = 140.0 / GLASS_STEPS as CGFloat + 0.5;
-        let tint = ui_color(env, 0.015, 0.02, 0.035, 0.035 + 0.20 * t);
-        let strip = new_view(env, rect(0.0, y, size.width, band_height), tint);
-        () = msg![env; shade addSubview:strip];
-    }
-    () = msg![env; lock addSubview:shade];
-    // Raised metal bezel around the black glass slider, like the inset 3D
-    // capsule on the reference iPhone OS lock screen.
-    let bezel_color = ui_color(env, 0.25, 0.26, 0.28, 1.0);
-    let bezel = new_view(
+    let bar_height = (size.height * 0.185).round();
+    let bar_top = size.height - bar_height;
+    let bar_image = make_vertical_gradient_image(
         env,
-        rect(17.0, bottom + 10.0, size.width - 34.0, 68.0),
-        bezel_color,
+        size.width,
+        bar_height,
+        &[
+            (0.0, (0.06, 0.07, 0.08, 0.60)),
+            (0.10, (0.0, 0.0, 0.0, 0.50)),
+            (1.0, (0.0, 0.0, 0.0, 0.68)),
+        ],
     );
-    let bezel_layer: id = msg![env; bezel layer];
-    () = msg![env; bezel_layer setCornerRadius:(20.0 as CGFloat)];
-    let bezel_edge = ui_color(env, 0.62, 0.64, 0.67, 1.0);
-    let bezel_edge_cg: id = msg![env; bezel_edge CGColor];
-    () = msg![env; bezel_layer setBorderColor:bezel_edge_cg];
-    () = msg![env; bezel_layer setBorderWidth:(1.5 as CGFloat)];
-    () = msg![env; lock addSubview:bezel];
+    let bar_view: id = msg_class![env; UIImageView alloc];
+    let bar_view: id =
+        msg![env; bar_view initWithFrame:(rect(0.0, bar_top, size.width, bar_height))];
+    () = msg![env; bar_view setImage:bar_image];
+    () = msg![env; bar_view setUserInteractionEnabled:false];
+    let bar_layer: id = msg![env; bar_view layer];
+    () = msg![env; bar_layer setContentsGravity:stretch];
+    () = msg![env; lock addSubview:bar_view];
+    let bar_edge_color = ui_color(env, 1.0, 1.0, 1.0, 0.18);
+    let bar_edge = new_view(env, rect(0.0, bar_top, size.width, 1.0), bar_edge_color);
+    () = msg![env; lock addSubview:bar_edge];
 
-    let track_color = ui_color(env, 0.008, 0.012, 0.02, 0.90);
+    // iOS 6 slider: a wide rounded-glass capsule centred in the strip. It is a
+    // rounded rectangle with a brushed rim, not a fully round pill, and it
+    // hangs slightly above the centre of the strip.
+    let track_inset = 22.0;
+    let track_width = (size.width - track_inset * 2.0).max(40.0);
+    let track_height = (bar_height * 0.575).round();
+    let track_top = bar_top + (bar_height * 0.155).round();
+    let track_corner = ((track_height * 0.16).round() as f32).max(4.0);
     let track = new_view(
         env,
-        rect(21.0, bottom + 13.0, size.width - 42.0, 62.0),
-        track_color,
+        rect(track_inset, track_top, track_width, track_height),
+        clear,
     );
-    let track_layer: id = msg![env; track layer];
-    () = msg![env; track_layer setCornerRadius:(18.0 as CGFloat)];
-    () = msg![env; track setClipsToBounds:true];
-    let track_edge = ui_color(env, 0.0, 0.0, 0.0, 0.85);
-    let track_edge_cg: id = msg![env; track_edge CGColor];
-    () = msg![env; track_layer setBorderColor:track_edge_cg];
-    () = msg![env; track_layer setBorderWidth:(1.0 as CGFloat)];
+    let track_background: id = msg_class![env; UIImageView alloc];
+    let track_background: id = msg![env; track_background initWithFrame:(rect(
+        0.0,
+        0.0,
+        track_width,
+        track_height,
+    ))];
+    let track_image = make_lock_track_image(env, track_width, track_height, track_corner);
+    () = msg![env; track_background setImage:track_image];
+    () = msg![env; track_background setUserInteractionEnabled:false];
+    let track_background_layer: id = msg![env; track_background layer];
+    () = msg![env; track_background_layer setContentsGravity:stretch];
+    () = msg![env; track addSubview:track_background];
     () = msg![env; lock addSubview:track];
-    // A single restrained top glint keeps the capsule glossy without visible
-    // striping on renderers that do not composite translucent bands smoothly.
-    let track_glint_color = ui_color(env, 1.0, 1.0, 1.0, 0.11);
-    let track_glint = new_view(
-        env,
-        rect(14.0, 2.0, size.width - 70.0, 1.0),
-        track_glint_color,
-    );
-    () = msg![env; track addSubview:track_glint];
-    let track_width = size.width - 42.0;
-    let thumb_width = (track_width * 0.245).clamp(76.0, 100.0);
-    let label_x = thumb_width + 24.0;
-    let label_width = (track_width - label_x - 12.0).max(0.0);
+    // The silver thumb nearly fills the capsule's height, as in iOS 6.
+    let thumb_margin = (track_height * 0.05).round();
+    let thumb_height = track_height - thumb_margin * 2.0;
+    let thumb_width = (thumb_height * 1.18).round();
+    let label_margin = 16.0;
     // Render one label per glyph. The custom renderer does not reliably clip
     // duplicate full-string labels, so animating individual glyph alpha gives
     // a clean left-to-right sheen without any overprinted text.
     let shimmer_text = "slide to unlock";
-    let font: id = msg_class![env; UIFont systemFontOfSize:(25.0 as CGFloat)];
+    let label_font_size = (track_height * 0.45).round();
+    let font: id = msg_class![env; UIFont systemFontOfSize:label_font_size];
     let whole_text = ns_string::from_rust_string(env, shimmer_text.to_string());
     let whole_size: CGSize = msg![env; whole_text sizeWithFont:font];
     release(env, whole_text);
     let mut shimmer_letters = Vec::new();
     let mut prefix = String::new();
     let mut prefix_width = 0.0 as CGFloat;
-    let text_start = label_x + (label_width - whole_size.width) * 0.5;
+    // Centre the label in the space between the thumb and the capsule's far
+    // end, so the glass shows the same gap on either side of the text.
+    let text_left = thumb_margin + thumb_width + label_margin;
+    let text_right = (track_width - label_margin).max(text_left);
+    let text_start = text_left + ((text_right - text_left) - whole_size.width).max(0.0) * 0.5;
     for glyph in shimmer_text.chars() {
         prefix.push(glyph);
         let prefix_string = ns_string::from_rust_string(env, prefix.clone());
@@ -4477,9 +4786,9 @@ fn run_lock_screen(
         let color = ui_color(env, 1.0, 1.0, 1.0, 0.86);
         let letter = new_label(
             env,
-            rect(text_start + prefix_width, 0.0, glyph_width + 0.5, 62.0),
+            rect(text_start + prefix_width, 0.0, glyph_width + 0.5, track_height),
             &glyph_text,
-            25.0,
+            label_font_size,
             false,
             color,
         );
@@ -4488,19 +4797,16 @@ fn run_lock_screen(
         shimmer_letters.push(letter);
         prefix_width = size.width;
     }
-    // The classic iOS thumb is a wide silver pill, not a square tile.
-    // Keep its proportion tied to the track so it scales with device width.
-    let thumb_height = 54.0;
     let thumb_image = make_lock_thumb_image(env);
     let knob: id = msg_class![env; UIImageView alloc];
     let knob: id = msg![env; knob initWithImage:thumb_image];
-    () = msg![env; knob setFrame:(rect(4.0, 4.0, thumb_width, thumb_height))];
+    () = msg![env; knob setFrame:(rect(thumb_margin, thumb_margin, thumb_width, thumb_height))];
     () = msg![env; track addSubview:knob];
     let arrow_image = make_lock_arrow_image(env);
     let arrow_view: id = msg_class![env; UIImageView alloc];
     let arrow_view: id = msg![env; arrow_view initWithImage:arrow_image];
-    let arrow_width = 52.0;
-    let arrow_height = 40.0;
+    let arrow_width = (thumb_width * 0.66).round();
+    let arrow_height = (thumb_height * 0.72).round();
     () = msg![env; arrow_view setFrame:(rect(
         (thumb_width - arrow_width) * 0.5,
         (thumb_height - arrow_height) * 0.5,
@@ -4515,13 +4821,13 @@ fn run_lock_screen(
     let slider: id = msg_class![env; UISlider alloc];
     // Align UISlider's touch-value endpoints with the centers of the wide
     // custom thumb so the visual knob stays directly under the finger.
-    let slider_start = 4.0 + thumb_width * 0.5 - 11.5;
+    let slider_start = thumb_margin + thumb_width * 0.5 - 11.5;
     let slider_width = track_width - slider_start * 2.0;
     let slider: id = msg![env; slider initWithFrame:(rect(
         slider_start,
         0.0,
         slider_width,
-        62.0,
+        track_height,
     ))];
     () = msg![env; slider setValue:0.0f32];
     // Keep the control itself fully hit-testable, but hide its stock blue/gray
@@ -4536,11 +4842,21 @@ fn run_lock_screen(
     () = msg![env; slider addTarget:delegate
                               action:slider_selector
                     forControlEvents:UIControlEventValueChanged];
+    for (name, events) in [
+        ("lockSliderDown:", UIControlEventTouchDown),
+        ("lockSliderReleased", UIControlEventTouchUpInside | UIControlEventTouchUpOutside),
+        ("lockSliderCancelled", UIControlEventTouchCancel),
+    ] {
+        let action = env.objc.lookup_selector(name).unwrap();
+        () = msg![env; slider addTarget:delegate action:action forControlEvents:events];
+    }
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(delegate).lock_thumb_range =
+        thumb_width * 0.5 / (track_width - thumb_width - thumb_margin * 2.0).max(1.0);
     () = msg![env; track addSubview:slider];
     () = msg![env; parent addSubview:lock];
 
     {
-        let mut host = env.objc.borrow_mut::<AppPickerDelegateHostObject>(delegate);
+        let host = env.objc.borrow_mut::<AppPickerDelegateHostObject>(delegate);
         host.lock_screen_unlocked = false;
         host.lock_slider_progress = 0.0;
     }
@@ -4574,14 +4890,14 @@ fn run_lock_screen(
             for (index, &letter) in shimmer_letters.iter().enumerate() {
                 let distance = (index as f64 - sweep).abs();
                 let glow = (1.0 - distance / 2.2).clamp(0.0, 1.0) as CGFloat;
-                () = msg![env; letter setAlpha:(0.58 + glow * 0.42)];
+                () = msg![env; letter setAlpha:((0.58 + glow * 0.42) * (1.0 - 3.5 * progress).max(0.0))];
             }
         }
         if progress != last_knob_progress {
             last_knob_progress = progress;
             let mut knob_frame: CGRect = msg![env; knob frame];
-            let travel = (track_width - thumb_width - 8.0).max(0.0);
-            knob_frame.origin.x = 4.0 + travel * progress as CGFloat;
+            let travel = (track_width - thumb_width - thumb_margin * 2.0).max(0.0);
+            knob_frame.origin.x = thumb_margin + travel * progress as CGFloat;
             () = msg![env; knob setFrame:knob_frame];
         }
         if clock_updated.elapsed() >= Duration::from_secs(1) {
@@ -4597,7 +4913,7 @@ fn run_lock_screen(
         }
     }
     {
-        let mut host = env.objc.borrow_mut::<AppPickerDelegateHostObject>(delegate);
+        let host = env.objc.borrow_mut::<AppPickerDelegateHostObject>(delegate);
         host.lock_screen_unlocked = false;
         host.lock_slider_progress = 0.0;
         host.swipe_right = false;
@@ -4634,6 +4950,86 @@ fn make_lock_thumb_image(env: &mut Environment) -> id {
     let image = Image::from_bytes(bytes).unwrap();
     let cg_image = cg_image::from_image(env, image);
     let ui_image: id = msg_class![env; UIImage imageWithCGImage:cg_image];
+    release(env, cg_image);
+    ui_image
+}
+
+/// Signed distance from a pixel centre to a rounded rectangle. Negative inside,
+/// positive outside, in bitmap pixels.
+#[allow(clippy::too_many_arguments)]
+fn rounded_rect_distance(
+    x: f32,
+    y: f32,
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> f32 {
+    let radius = radius.min(width * 0.5).min(height * 0.5).max(0.0);
+    let half_width = width * 0.5 - radius;
+    let half_height = height * 0.5 - radius;
+    let qx = (x - origin_x - width * 0.5).abs() - half_width;
+    let qy = (y - origin_y - height * 0.5).abs() - half_height;
+    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+    outside + qx.max(qy).min(0.0) - radius
+}
+
+/// Renders the lock screen's slider track: a dark glass capsule with a
+/// brushed-metal rim, brightest along its top edge. The compositor can't draw
+/// gradients or borders, so the whole shelf is baked into one bitmap.
+fn make_lock_track_image(
+    env: &mut Environment,
+    width: CGFloat,
+    height: CGFloat,
+    corner: f32,
+) -> id {
+    let ui_scale = env.options.ui_scale.get().max(1) as f32;
+    let pixel_width = ((width as f32 * ui_scale).round() as u32).max(1);
+    let pixel_height = ((height as f32 * ui_scale).round() as u32).max(1);
+    let radius = corner * ui_scale;
+    let rim = (1.2 * ui_scale).max(1.0);
+    let mut pixels = vec![0u8; (pixel_width * pixel_height * 4) as usize];
+    for y in 0..pixel_height {
+        let t = (y as f32 + 0.5) / pixel_height as f32;
+        for x in 0..pixel_width {
+            let distance = rounded_rect_distance(
+                x as f32 + 0.5,
+                y as f32 + 0.5,
+                0.0,
+                0.0,
+                pixel_width as f32,
+                pixel_height as f32,
+                radius,
+            );
+            let coverage = (0.5 - distance).clamp(0.0, 1.0);
+            if coverage <= 0.0 {
+                continue;
+            }
+            // Dark glass body, a touch lighter at the top where the light falls.
+            let shade = 0.055 + 0.05 * (1.0 - t).powf(1.6);
+            let (mut red, mut green, mut blue) = (shade * 0.94, shade * 0.96, shade);
+            let mut alpha = 0.94;
+            if distance > -rim {
+                // Brushed metal: bright along the top edge, dim at the bottom.
+                let light = 0.24 + 0.48 * (1.0 - t).powf(1.4);
+                red = light;
+                green = light;
+                blue = light;
+                alpha = 0.88;
+            }
+            let alpha = alpha * coverage;
+            let offset = ((y * pixel_width + x) * 4) as usize;
+            pixels[offset] = (red.clamp(0.0, 1.0) * alpha * 255.0).round() as u8;
+            pixels[offset + 1] = (green.clamp(0.0, 1.0) * alpha * 255.0).round() as u8;
+            pixels[offset + 2] = (blue.clamp(0.0, 1.0) * alpha * 255.0).round() as u8;
+            pixels[offset + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+    let image = Image::from_pixels(pixel_width, pixel_height, pixels);
+    let cg_image = cg_image::from_image(env, image);
+    let ui_image: id =
+        msg_class![env; UIImage imageWithCGImage:cg_image scale:(ui_scale as CGFloat)];
     release(env, cg_image);
     ui_image
 }
@@ -4946,12 +5342,78 @@ fn rebuild_page_dots(
     *dots = make_page_dots(env, main_view, screen_size, page_count);
 }
 
-const DOCK_ICON_SIZE: CGFloat = 60.0;
-const DOCK_ICON_TOP: CGFloat = 5.0;
+/// Side length of a dock icon. The iOS 6 springboard uses 57pt icons
+/// (measured on the reference screenshot: the Phone icon is 57pt wide,
+/// starting 16pt from the left edge).
+const DOCK_ICON_SIZE: CGFloat = 57.0;
+/// Distance from the top edge of the dock area to the top of the icons.
+/// The icons sit on the glass shelf, so their tops are the top of the
+/// dock area: most of each icon protrudes above the shelf, exactly as
+/// on iOS 6, where the shelf's top edge cuts across the lower third
+/// of the icons.
+const DOCK_ICON_TOP: CGFloat = 0.0;
+/// Height of the glass shelf at the bottom of the dock area. On iOS 6
+/// the shelf's top edge is 44pt from the bottom of the screen, 22pt
+/// above the bottoms of the icons (so 22pt of each 57pt icon is inside
+/// the shelf and 35pt protrudes above it).
+const DOCK_GLASS_HEIGHT: CGFloat = 44.0;
 const DOCK_LABEL_HEIGHT: CGFloat = 12.0;
+const DOCK_LABEL_FONT_SIZE: CGFloat = 11.0;
+/// Gap between the bottom of an icon and the top of its label. On iOS 6
+/// the icon bottoms are 22pt from the bottom of the screen and the
+/// labels start 16pt from the bottom, a 6pt gap; the reflection fills
+/// that gap and continues behind the label.
+const DOCK_LABEL_GAP: CGFloat = 6.0;
+/// How much wider a dock label is than its icon (10pt on each side).
+/// This is the same rule as the icon grid (`icon_size + icon_gap_x`,
+/// where the gap is at most 20pt), so neighbouring labels tile without
+/// overlapping and a long name truncates inside its own label instead
+/// of spilling over the neighbouring label or off the screen edge.
+const DOCK_LABEL_SIDE_EXTRA: CGFloat = 10.0;
+/// Horizontal margin between the edge of the glass shelf and the
+/// outermost dock icon (16pt in the iOS 6 springboard).
+const DOCK_SIDE_MARGIN: CGFloat = 16.0;
+/// Horizontal gap between dock icons. On the 320pt wide iPhone the
+/// four 57pt icons with a 20pt gap fill the shelf exactly
+/// (16 + 57 + 20 + 57 + 20 + 57 + 20 + 57 + 16 = 320). The gap is
+/// fixed, not stretched to fill the screen: on a wider screen the
+/// shelf stays 320pt wide and centred, with the icons clustered
+/// in the middle, instead of being spread out to the edges.
+const DOCK_ICON_GAP: CGFloat = 20.0;
+/// Height of the reflection under an icon, as a fraction of the icon
+/// size. On iOS 6 the reflection fills the 22pt of shelf below the 57pt
+/// icon down to the bottom of the 79pt dock (`22.0 / 57.0`), so the
+/// icon's glyph is mirrored in the glass behind its label.
+const DOCK_REFLECTION_FRACTION: f32 = 22.0 / 57.0;
+/// Peak opacity of the reflection below the icon; it fades to zero over
+/// [DOCK_REFLECTION_FRACTION] of the icon's height.
+const DOCK_REFLECTION_OPACITY: f32 = 0.34;
+/// How much the reflection is weighted towards the icon's bright pixels. The
+/// dock icons are mostly dark, and a straight mirror of them reads as a black
+/// slab on the glass, so dark pixels are faded down (a floor of
+/// `1.0 - DOCK_REFLECTION_CONTRAST`) while bright pixels are kept.
+const DOCK_REFLECTION_CONTRAST: f32 = 0.45;
+/// How far the reflected colour is lifted towards white. Zero keeps the
+/// icon's own colours (a dark icon reflects dark); raise it if the mirror
+/// should read as light bouncing off the glass instead.
+const DOCK_REFLECTION_LIFT: f32 = 0.0;
+/// Top horizontal inset (on each side) of the 3D perspective trapezoid
+/// dock shelf on iOS 6 (10pt at the back/top edge, tapering out to 0pt
+/// at the 4pt front bevel).
+const DOCK_SHELF_TOP_INSET: f32 = 10.0;
+/// Height of the vertical front bevel at the bottom of the iOS 6 dock
+/// shelf (4pt at the bottom of the 44pt shelf).
+const DOCK_SHELF_BEVEL_HEIGHT: f32 = 4.0;
 
 /// Builds the old-iOS dock at the bottom of the home screen. The shortcuts
 /// live outside the paged grid, so they stay in place while pages slide.
+///
+/// The dock is a full-width pane of translucent "glass" at the bottom of
+/// the dock area, exactly like the iOS 6 springboard: a dark vertical
+/// gradient, a bright lip along the top edge of the shelf with a hairline
+/// shadow under it, and each icon mirrored and faded below itself so it
+/// appears to stand on the glass. The icons themselves sit on the shelf,
+/// protruding above it, so the wallpaper shows behind their upper parts.
 fn make_dock(
     env: &mut Environment,
     delegate: id,
@@ -4960,35 +5422,47 @@ fn make_dock(
     recent_app: Option<(&str, id)>,
 ) -> id {
     let width = screen_size.width;
-    let dock_inset = 6.0;
-    let dock_width = width - dock_inset * 2.0;
-    let top = screen_size.height - APP_PICKER_DOCK_HEIGHT + 2.0;
-    let background = ui_color(env, 0.035, 0.045, 0.065, 0.62);
-    let dock = new_view(
-        env,
-        rect(dock_inset, top, dock_width, APP_PICKER_DOCK_HEIGHT - 4.0),
-        background,
-    );
-    let dock_layer: id = msg![env; dock layer];
-    () = msg![env; dock_layer setCornerRadius:(12.0 as CGFloat)];
-    let hairline_color = ui_color(env, 1.0, 1.0, 1.0, 0.38);
-    let hairline = new_view(env, rect(12.0, 0.0, dock_width - 24.0, 1.0), hairline_color);
-    () = msg![env; dock addSubview:hairline];
+    let height = APP_PICKER_DOCK_HEIGHT;
+    let top = screen_size.height - height;
+    let clear: id = msg_class![env; UIColor clearColor];
+    let dock = new_view(env, rect(0.0, top, width, height), clear);
 
+    // The dock is a compact 320pt wide shelf centred on the screen,
+    // exactly as on the 320pt wide iPhone: four 57pt icons with a
+    // fixed 20pt gap and a 16pt margin inside the shelf. It is not
+    // stretched to fill a wider screen.
     let count: CGFloat = 4.0;
-    let side_inset: CGFloat = 8.0;
-    let gap =
-        ((dock_width - side_inset * 2.0 - DOCK_ICON_SIZE * count) / (count - 1.0)).clamp(2.0, 18.0);
-    let first_x = (dock_width - (DOCK_ICON_SIZE * count + gap * (count - 1.0))) / 2.0;
+    let gap = DOCK_ICON_GAP;
+    let row_width = DOCK_ICON_SIZE * count + gap * (count - 1.0);
+    let shelf_width = row_width + DOCK_SIDE_MARGIN * 2.0;
+    let shelf_x = ((width - shelf_width) / 2.0).max(0.0);
+    let first_x = shelf_x + DOCK_SIDE_MARGIN;
+
+    // The Core Animation compositor can't draw gradients, so the glass shelf
+    // is pre-rendered into a bitmap and stretched across the bottom of the
+    // dock area. The area above the shelf stays transparent, so the icons
+    // protruding above it show the wallpaper behind them, as on iOS 6.
+    let glass_image = make_dock_glass_image(env, shelf_width, DOCK_GLASS_HEIGHT);
+    let glass_view: id = msg_class![env; UIImageView alloc];
+    let glass_view: id = msg![env; glass_view initWithFrame:(rect(
+        shelf_x,
+        height - DOCK_GLASS_HEIGHT,
+        shelf_width,
+        DOCK_GLASS_HEIGHT
+    ))];
+    () = msg![env; glass_view setImage:glass_image];
+    () = msg![env; glass_view setUserInteractionEnabled:false];
+    let glass_layer: id = msg![env; glass_view layer];
+    let resize_gravity = ns_string::get_static_str(env, "resize");
+    () = msg![env; glass_layer setContentsGravity:resize_gravity];
+    () = msg![env; dock addSubview:glass_view];
 
     let plus_image = make_icon_from_text(env, "+", 50.0, -6.0, (0.25, 0.25, 0.25, 1.0));
     let settings_image = make_settings_app_icon(env);
     let recent_placeholder = make_icon_from_text(env, "↻", 34.0, 0.0, (0.25, 0.25, 0.25, 1.0));
     let browse_image = make_browse_app_icon(env);
     let step = DOCK_ICON_SIZE + gap;
-    make_dock_item(
-        env, delegate, dock, first_x, plus_image, "Add .ipa", "addIpa",
-    );
+    make_dock_item(env, delegate, dock, first_x, plus_image, "Add .ipa", "addIpa", true);
     make_dock_item(
         env,
         delegate,
@@ -4997,10 +5471,16 @@ fn make_dock(
         settings_image,
         "Settings",
         "settingsShow",
+        true,
     );
     let (recent_label, recent_image) = recent_app
         .map(|(name, image)| (name, image))
         .unwrap_or(("Recent app", recent_placeholder));
+    // The recent-app shortcut is not a dock app of its own: on iOS 6 a
+    // dock icon's reflection is the springboard's mirror of a system
+    // dock icon, and mirroring a photographic app icon here only
+    // produced a bright, broken smear behind its label. It gets no
+    // reflection.
     make_dock_item(
         env,
         delegate,
@@ -5009,6 +5489,7 @@ fn make_dock(
         recent_image,
         recent_label,
         "openRecentApp",
+        false,
     );
     make_dock_item(
         env,
@@ -5018,12 +5499,14 @@ fn make_dock(
         browse_image,
         "Browse",
         "addIpa",
+        true,
     );
     () = msg![env; main_view addSubview:dock];
     dock
 }
 
-/// Adds one icon + label shortcut to the dock.
+/// Adds one icon + label shortcut to the dock, with a mirrored reflection
+/// below the icon when `reflect` is set.
 fn make_dock_item(
     env: &mut Environment,
     delegate: id,
@@ -5032,7 +5515,32 @@ fn make_dock_item(
     image: id,
     label_text: &str,
     action: &str,
+    reflect: bool,
 ) {
+    // The reflection goes in first so that the icon is composited over the
+    // top edge of it, like a real reflection in a glass shelf.
+    let reflection_image = if reflect {
+        make_dock_reflection_image(env, image)
+    } else {
+        nil
+    };
+    if reflection_image != nil {
+        let reflection_height = DOCK_ICON_SIZE * DOCK_REFLECTION_FRACTION as CGFloat;
+        let reflection_view: id = msg_class![env; UIImageView alloc];
+        let reflection_view: id = msg![env; reflection_view initWithFrame:(rect(
+            x,
+            DOCK_ICON_TOP + DOCK_ICON_SIZE,
+            DOCK_ICON_SIZE,
+            reflection_height
+        ))];
+        () = msg![env; reflection_view setImage:reflection_image];
+        () = msg![env; reflection_view setUserInteractionEnabled:false];
+        let reflection_layer: id = msg![env; reflection_view layer];
+        let gravity = ns_string::get_static_str(env, "resize");
+        () = msg![env; reflection_layer setContentsGravity:gravity];
+        () = msg![env; dock addSubview:reflection_view];
+    }
+
     let icon_button: id = msg_class![env; UIButton buttonWithType:UIButtonTypeCustom];
     () = msg![env; icon_button setFrame:(rect(
         x,
@@ -5052,29 +5560,272 @@ fn make_dock_item(
                         forControlEvents:UIControlEventTouchUpInside];
     () = msg![env; dock addSubview:icon_button];
 
-    let label_width = DOCK_ICON_SIZE + 30.0;
+    // The label is only a little wider than the icon (see
+    // `DOCK_LABEL_SIDE_EXTRA`), so even the rightmost label stays on
+    // screen and a long name truncates inside its own label.
+    let label_width = DOCK_ICON_SIZE + DOCK_LABEL_SIDE_EXTRA * 2.0;
+    let label_font: id = msg_class![env; UIFont boldSystemFontOfSize:DOCK_LABEL_FONT_SIZE];
+    let truncated_label = truncate_label_text(env, label_text, label_font, label_width);
     let white: id = msg_class![env; UIColor whiteColor];
     let label = new_label(
         env,
         rect(
             x - (label_width - DOCK_ICON_SIZE) / 2.0,
-            DOCK_ICON_TOP + DOCK_ICON_SIZE + 3.0,
+            DOCK_ICON_TOP + DOCK_ICON_SIZE + DOCK_LABEL_GAP,
             label_width,
             DOCK_LABEL_HEIGHT,
         ),
-        label_text,
-        10.5,
+        &truncated_label,
+        DOCK_LABEL_FONT_SIZE,
         true,
         white,
     );
     () = msg![env; label setTextAlignment:UITextAlignmentCenter];
-    let shadow = ui_color(env, 0.0, 0.0, 0.0, 0.65);
+    let shadow = ui_color(env, 0.0, 0.0, 0.0, 0.8);
     () = msg![env; label setShadowColor:shadow];
     () = msg![env; label setShadowOffset:(CGSize {
         width: 0.0,
         height: 1.0,
     })];
     () = msg![env; dock addSubview:label];
+}
+
+/// Renders a smooth vertical gradient into a `UIImage`, given colour stops as
+/// `(position, (r, g, b, a))` pairs with straight (non-premultiplied)
+/// colours, ordered by ascending position.
+///
+/// The Core Animation compositor can't draw gradients, and stacking dozens of
+/// translucent strips (as the lock screen used to) bands visibly, so panels
+/// like the lock screen's glass are baked into one bitmap instead.
+fn make_vertical_gradient_image(
+    env: &mut Environment,
+    width: CGFloat,
+    height: CGFloat,
+    stops: &[(f32, (f32, f32, f32, f32))],
+) -> id {
+    if stops.is_empty() {
+        return nil;
+    }
+    let ui_scale = env.options.ui_scale.get().max(1) as f32;
+    let pixel_width = ((width as f32 * ui_scale).round() as u32).max(1);
+    let pixel_height = ((height as f32 * ui_scale).round() as u32).max(1);
+    let last_stop = stops.len() - 1;
+
+    let mut pixels = vec![0u8; (pixel_width * pixel_height * 4) as usize];
+    for y in 0..pixel_height {
+        let t = y as f32 / (pixel_height.saturating_sub(1).max(1)) as f32;
+        let (r, g, b, a) = if last_stop == 0 {
+            stops[0].1
+        } else {
+            let mut lo = 0;
+            while lo < last_stop && stops[lo + 1].0 < t {
+                lo += 1;
+            }
+            let hi = (lo + 1).min(last_stop);
+            let (p0, c0) = stops[lo];
+            let (p1, c1) = stops[hi];
+            let span = (p1 - p0).max(f32::EPSILON);
+            let f = ((t - p0) / span).clamp(0.0, 1.0);
+            (
+                c0.0 + (c1.0 - c0.0) * f,
+                c0.1 + (c1.1 - c0.1) * f,
+                c0.2 + (c1.2 - c0.2) * f,
+                c0.3 + (c1.3 - c0.3) * f,
+            )
+        };
+        // The compositor blends premultiplied textures.
+        let (pr, pg, pb) = (r * a, g * a, b * a);
+        let bytes = [
+            (pr.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (pg.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (pb.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        for x in 0..pixel_width {
+            let i = ((y * pixel_width + x) * 4) as usize;
+            pixels[i..i + 4].copy_from_slice(&bytes);
+        }
+    }
+
+    let image = Image::from_pixels(pixel_width, pixel_height, pixels);
+    let cg_image = cg_image::from_image(env, image);
+    let ui_image: id =
+        msg_class![env; UIImage imageWithCGImage:cg_image scale:(ui_scale as CGFloat)];
+    release(env, cg_image);
+    ui_image
+}
+
+/// Renders the iOS 6 dock's 3D perspective trapezoid "glass" shelf into a
+/// bitmap.
+///
+/// On iOS 6 (`SBDockView`), the dock is not a flat full-width bar: the top
+/// 40pt surface is a perspective trapezoid whose left and right edges are
+/// inset by 10pt at the back/top edge and slope outward to full width at
+/// the front, with a 1pt silver-white border along the top and both
+/// slanted sides, a horizontal radial spotlight, a diagonal specular gloss
+/// split across the pane, and a 4pt vertical front bevel along the bottom.
+/// All colours are premultiplied, matching the compositor's blending.
+fn make_dock_glass_image(env: &mut Environment, width: CGFloat, height: CGFloat) -> id {
+    let ui_scale = env.options.ui_scale.get().max(1) as f32;
+    let pixel_width = ((width as f32 * ui_scale).round() as u32).max(1);
+    let pixel_height = ((height as f32 * ui_scale).round() as u32).max(1);
+    let width_points = (width as f32).max(1.0);
+    let height_points = (height as f32).max(1.0);
+    let bevel_top = (height_points - DOCK_SHELF_BEVEL_HEIGHT).max(1.0);
+    let half_width = (width_points * 0.5).max(1.0);
+
+    let mut pixels = vec![0u8; (pixel_width * pixel_height * 4) as usize];
+    for y in 0..pixel_height {
+        let y_points = (y as f32 + 0.5) / ui_scale;
+        for x in 0..pixel_width {
+            let x_points = (x as f32 + 0.5) / ui_scale;
+            // Normalized distance from the horizontal centre of the shelf
+            // (`0.0` in the middle, `1.0` at the left/right edges).
+            let u = ((x_points - half_width).abs() / half_width).clamp(0.0, 1.0);
+            let spot = (1.0 - u).powf(1.15);
+
+            let (r, g, b, a) = if y_points < bevel_top {
+                // Upper slanted trapezoid surface (`0..40pt`): the side
+                // edges taper inward by `DOCK_SHELF_TOP_INSET` (10pt) at
+                // `y = 0` and reach full width at `y = bevel_top`.
+                let t_face = (y_points / bevel_top).clamp(0.0, 1.0);
+                let inset = DOCK_SHELF_TOP_INSET * (1.0 - t_face);
+                let dist_side = (x_points - inset).min(width_points - inset - x_points);
+                if dist_side < -0.5 / ui_scale {
+                    continue;
+                }
+                let edge_cov = ((dist_side + 0.5 / ui_scale) * ui_scale).clamp(0.0, 1.0);
+
+                let base_alpha = 0.62 + 0.08 * t_face;
+                let lum_below = 0.20 + 0.25 * spot;
+
+                // Diagonal specular gloss line running from the bottom-left
+                // of the upper face through `(width / 2, 21.3pt)` to the
+                // top-right, dividing the brighter frosted upper-left pane
+                // from the shaded lower-right pane.
+                let gloss_y = 21.3 - 0.147 * (x_points - half_width);
+                let gloss_mask = ((gloss_y - y_points + 0.4) / 0.8).clamp(0.0, 1.0);
+                let gloss_boost = gloss_mask * (0.04 + 0.10 * spot);
+
+                let lum = lum_below + gloss_boost;
+                let mut r = lum * 0.98;
+                let mut g = lum;
+                let mut b = lum * 1.02;
+                let mut a = base_alpha;
+
+                // Crisp 1pt silver-white border along the back (top) edge
+                // and down both slanted side edges of the trapezoid.
+                let top_border = (1.0 - y_points / 1.1).clamp(0.0, 1.0);
+                let side_border = (1.0 - dist_side.max(0.0) / 1.1).clamp(0.0, 1.0);
+                let border = top_border.max(side_border);
+                if border > 0.0 {
+                    let b_alpha = border * (0.22 + 0.22 * spot);
+                    r = r * (1.0 - b_alpha) + b_alpha;
+                    g = g * (1.0 - b_alpha) + b_alpha;
+                    b = b * (1.0 - b_alpha) + b_alpha;
+                    a += b_alpha * (1.0 - a);
+                }
+
+                (r, g, b, a * edge_cov)
+            } else {
+                // 4pt vertical front bevel at the bottom of the shelf
+                // (`40..44pt`), spanning the full width.
+                let bevel_y = y_points - bevel_top;
+                let mut lum = 0.30 + 0.32 * spot;
+                if bevel_y < 0.8 {
+                    lum += 0.05 * (1.0 - bevel_y / 0.8);
+                } else if bevel_y > DOCK_SHELF_BEVEL_HEIGHT - 0.8 {
+                    lum += 0.06 * ((bevel_y - (DOCK_SHELF_BEVEL_HEIGHT - 0.8)) / 0.8);
+                }
+                (lum * 0.98, lum, lum * 1.01, 0.72)
+            };
+
+            // Premultiply RGB by alpha for the compositor.
+            let i = ((y * pixel_width + x) * 4) as usize;
+            let a_clamped = a.clamp(0.0, 1.0);
+            pixels[i] = ((r.clamp(0.0, 1.0) * a_clamped) * 255.0).round() as u8;
+            pixels[i + 1] = ((g.clamp(0.0, 1.0) * a_clamped) * 255.0).round() as u8;
+            pixels[i + 2] = ((b.clamp(0.0, 1.0) * a_clamped) * 255.0).round() as u8;
+            pixels[i + 3] = (a_clamped * 255.0).round() as u8;
+        }
+    }
+
+    let image = Image::from_pixels(pixel_width, pixel_height, pixels);
+    let cg_image = cg_image::from_image(env, image);
+    let ui_image: id = msg_class![env; UIImage imageWithCGImage:cg_image scale:(ui_scale as CGFloat)];
+    release(env, cg_image);
+    ui_image
+}
+
+/// Builds the faded, mirrored copy of a dock icon that sits under it, like
+/// the reflection the classic iOS dock gave its icons in the glass.
+///
+/// The compositor has no layer masking, so the fade is baked into the pixels:
+/// only the bottom part of the icon is mirrored and its alpha (including the
+/// premultiplied colour channels) is ramped down towards the bottom edge.
+fn make_dock_reflection_image(env: &mut Environment, icon: id) -> id {
+    if icon == nil {
+        return nil;
+    }
+    let cg_image_ref: cg_image::CGImageRef = msg![env; icon CGImage];
+    if cg_image_ref.is_null() {
+        return nil;
+    }
+    let (source_pixels, (width, height)) = {
+        let image = cg_image::borrow_image(&env.objc, cg_image_ref);
+        (image.pixels().to_vec(), image.dimensions())
+    };
+    if width == 0 || height == 0 {
+        return nil;
+    }
+
+    let reflection_height =
+        ((height as f32 * DOCK_REFLECTION_FRACTION).round() as u32).clamp(1, height);
+    let mut pixels = vec![0u8; (width * reflection_height * 4) as usize];
+    for y in 0..reflection_height {
+        // Row 0 of the reflection mirrors the bottom row of the icon.
+        let source_y = height - 1 - y;
+        let t = y as f32 / reflection_height as f32;
+        // A thin contact shadow along the very top of the reflection (`t < 0.08`)
+        // separates the bottom edge of the icon from its reflection in the
+        // glass shelf, as on iOS 6.
+        let contact = (t / 0.08).clamp(0.25, 1.0);
+        let fade = DOCK_REFLECTION_OPACITY * (1.0 - t).powf(1.35) * contact;
+        let ghost_floor = 1.0 - DOCK_REFLECTION_CONTRAST;
+        for x in 0..width {
+            let src = ((source_y * width + x) * 4) as usize;
+            let dst = ((y * width + x) * 4) as usize;
+            // Source pixels are premultiplied, so undo that to get the colours
+            // the icon actually shows.
+            let source_alpha = source_pixels[src + 3] as f32 / 255.0;
+            if source_alpha <= 0.0 {
+                continue;
+            }
+            let mut lift = [0.0f32; 3];
+            let mut luma = 0.0f32;
+            for channel in 0..3 {
+                let straight =
+                    (source_pixels[src + channel] as f32 / 255.0 / source_alpha).min(1.0);
+                luma += straight * [0.299, 0.587, 0.114][channel];
+                lift[channel] = straight + (1.0 - straight) * DOCK_REFLECTION_LIFT;
+            }
+            // Dark pixels (the icon's body) fade out, bright ones (glyphs and
+            // the gloss) are mirrored, like a real reflection in glass.
+            let ghost = ghost_floor + DOCK_REFLECTION_CONTRAST * luma;
+            let alpha = source_alpha * fade * ghost;
+            for channel in 0..3 {
+                pixels[dst + channel] = (lift[channel] * alpha * 255.0).round().min(255.0) as u8;
+            }
+            pixels[dst + 3] = (alpha * 255.0).round().min(255.0) as u8;
+        }
+    }
+
+    let image = Image::from_pixels(width, reflection_height, pixels);
+    let cg_image = cg_image::from_image(env, image);
+    let scale: CGFloat = msg![env; icon scale];
+    let ui_image: id = msg_class![env; UIImage imageWithCGImage:cg_image scale:scale];
+    release(env, cg_image);
+    ui_image
 }
 
 /// Helper to build a `CGRect` from its components.
@@ -5143,6 +5894,45 @@ fn new_setting_description_label(
     label
 }
 
+/// Truncates `text` with a trailing horizontal ellipsis (`…`) when its
+/// rendered width in `font` exceeds `max_width`, matching the single-line
+/// tail truncation used on the iOS 6 SpringBoard for long app names.
+fn truncate_label_text(env: &mut Environment, text: &str, font: id, max_width: CGFloat) -> String {
+    if max_width <= 0.0 || text.chars().count() <= 1 {
+        return text.to_string();
+    }
+    let full_ns = ns_string::from_rust_string(env, text.to_string());
+    let full_size: CGSize = msg![env; full_ns sizeWithFont:font];
+    release(env, full_ns);
+    if full_size.width <= max_width {
+        return text.to_string();
+    }
+    let mut best = String::new();
+    let mut prefix = String::new();
+    for ch in text.chars() {
+        prefix.push(ch);
+        let candidate = format!("{}…", prefix);
+        let cand_ns = ns_string::from_rust_string(env, candidate.clone());
+        let cand_size: CGSize = msg![env; cand_ns sizeWithFont:font];
+        release(env, cand_ns);
+        if cand_size.width > max_width {
+            break;
+        }
+        best = candidate;
+    }
+    if best.is_empty() {
+        text.to_string()
+    } else {
+        best
+    }
+}
+
+fn set_view_x(env: &mut Environment, view: id, x: CGFloat) {
+    let mut frame: CGRect = msg![env; view frame];
+    frame.origin.x = x;
+    () = msg![env; view setFrame:frame];
+}
+
 fn new_setting_title_label(
     env: &mut Environment,
     frame: CGRect,
@@ -5155,12 +5945,6 @@ fn new_setting_title_label(
     () = msg![env; label setLineBreakMode:UILineBreakModeWordWrap];
     () = msg![env; label setNumberOfLines:0];
     label
-}
-
-fn set_view_x(env: &mut Environment, view: id, x: CGFloat) {
-    let mut frame: CGRect = msg![env; view frame];
-    frame.origin.x = x;
-    () = msg![env; view setFrame:frame];
 }
 
 fn lerp_f(a: CGFloat, b: CGFloat, t: CGFloat) -> CGFloat {
@@ -5513,7 +6297,7 @@ fn slide_to_page(
     () = msg![env; back_view setHidden:false];
 
     animate_for(env, run_loop, delegate, PAGE_SLIDE_DURATION, |env, t| {
-        let p = ease_out_cubic(t) as CGFloat;
+        let p = classic::spring(t) as CGFloat;
         set_view_x(env, front_view, -direction * width * p);
         set_view_x(env, back_view, direction * width * (1.0 - p));
     });
@@ -5529,9 +6313,9 @@ fn slide_to_page(
 fn pop_dialog_state_at(t: f64, open: bool) -> (CGFloat, CGFloat) {
     let t = t.clamp(0.0, 1.0);
     let visible = if open {
-        ease_out_cubic(t)
+        classic::spring(t)
     } else {
-        1.0 - ease_out_cubic(t)
+        1.0 - classic::spring(t)
     };
     let scale = DELETE_DIALOG_START_SCALE + (1.0 - DELETE_DIALOG_START_SCALE) * visible;
     (scale as CGFloat, visible as CGFloat)
@@ -5765,17 +6549,11 @@ fn make_browse_app_icon(env: &mut Environment) -> id {
 fn update_segment_buttons(env: &mut Environment, buttons: &[id], selected_idx: usize) {
     for (idx, &button) in buttons.iter().enumerate() {
         let selected = idx == selected_idx;
-        let bg = if selected {
-            ui_color(env, 0.0, 0.478, 1.0, 1.0)
-        } else {
-            ui_color(env, 0.87, 0.87, 0.89, 1.0)
-        };
-        let title_color: id = if selected {
-            msg_class![env; UIColor whiteColor]
-        } else {
-            msg_class![env; UIColor blackColor]
-        };
-        () = msg![env; button setBackgroundColor:bg];
+        () = msg![env; button setSelected:selected];
+        let title_color: id = if selected { msg_class![env; UIColor whiteColor] }
+            else { classic::rgb(env, classic::HEADER) };
+        let label: id = msg![env; button titleLabel];
+        classic::etch(env, label, !selected);
         () = msg![env; button setTitleColor:title_color forState:UIControlStateNormal];
     }
 }
@@ -5837,7 +6615,7 @@ fn make_segment_buttons(
     frame: CGRect,
     buttons: &[(&'static str, &'static str)],
 ) -> Vec<id> {
-    let gap: CGFloat = 4.0;
+    let gap: CGFloat = 0.0;
     let count = buttons.len() as CGFloat;
     let button_width = (frame.size.width - gap * (count - 1.0)) / count;
     let mut result = Vec::new();
@@ -5860,8 +6638,7 @@ fn make_segment_buttons(
         () = msg![env; label setTextAlignment:UITextAlignmentCenter];
         () = msg![env; label setLineBreakMode:UILineBreakModeWordWrap];
         () = msg![env; label setNumberOfLines:2];
-        let layer: id = msg![env; button layer];
-        () = msg![env; layer setCornerRadius:(5.0 as CGFloat)];
+        classic::button(env, button, classic::Finish::Silver, 4.0);
         let selector = env.objc.lookup_selector(selector).unwrap();
         () = msg![env; button addTarget:delegate
                                  action:selector
@@ -5914,7 +6691,7 @@ const SETTINGS_GROUP_INSET: CGFloat = 16.0;
 const SETTINGS_ROW_SIDE_INSET: CGFloat = 16.0;
 const SETTINGS_DESCRIPTION_FONT_SIZE: CGFloat = 11.0;
 const SETTINGS_HEADER_HEIGHT: CGFloat = 28.0;
-const SETTINGS_SECTION_GAP: CGFloat = 10.0;
+const SETTINGS_SECTION_GAP: CGFloat = 18.0;
 /// Width of the dropdown lists (list plus scrollbar).
 const SETTINGS_DROPDOWN_MENU_WIDTH: CGFloat = 280.0;
 const MANUAL_DEADZONE: NSInteger = 1001;
@@ -6140,8 +6917,7 @@ fn refresh_dropdown(
         state.scroll,
         dropdown.list_width,
     );
-    let arrow = if state.open { "▲" } else { "▼" };
-    let title = ns_string::from_rust_string(env, format!("{label} {arrow}"));
+    let title = ns_string::from_rust_string(env, format!("{label}  ›"));
     () = msg![env; (dropdown.button) setTitle:title forState:UIControlStateNormal];
     release(env, title);
 }
@@ -6216,80 +6992,47 @@ fn setup_settings(
     () = msg![env; dimmer setHidden:true];
     () = msg![env; super_view addSubview:dimmer];
 
-    let grouped_bg = ui_color(env, 0.79, 0.82, 0.85, 1.0);
+    let grouped_bg = classic::rgb(env, [211, 215, 224]);
     let settings_view = new_view(env, full_frame, grouped_bg);
     () = msg![env; settings_view setHidden:true];
     () = msg![env; super_view addSubview:settings_view];
-    let stripe = ui_color(env, 0.55, 0.58, 0.62, 0.10);
-    let mut stripe_x: CGFloat = 2.0;
-    while stripe_x < width {
-        let stripe_view = new_view(
-            env,
-            rect(stripe_x, 0.0, 1.0, height + status_offset),
-            stripe,
-        );
-        () = msg![env; settings_view addSubview:stripe_view];
-        stripe_x += 5.0;
-    }
+    classic::stripes(env, settings_view, full_frame.size);
 
     let clear: id = msg_class![env; UIColor clearColor];
     let black: id = msg_class![env; UIColor blackColor];
     let white: id = msg_class![env; UIColor whiteColor];
     let manual_value_background = ui_color(env, 0.94, 0.94, 0.96, 1.0);
-    let gray_text = ui_color(env, 0.43, 0.43, 0.45, 1.0);
-    // Navigation bar with the title and a "Done" button.
-    let nav_bar_bg = ui_color(env, 0.20, 0.34, 0.52, 1.0);
-    let nav_bar = new_view(
-        env,
-        rect(0.0, 0.0, width, SETTINGS_NAV_BAR_HEIGHT + status_offset),
-        nav_bar_bg,
-    );
+    let gray_text = classic::rgb(env, classic::HEADER);
+    let cell_fill = classic::rgb(env, classic::CELL);
+    let switch_images = classic::SwitchImages::new(env);
+    let status_color = classic::rgb(env, [70, 97, 131]);
+    let nav_bar = new_view(env, rect(0.0, 0.0, width, status_offset + SETTINGS_NAV_BAR_HEIGHT), status_color);
+    classic::bar(env, nav_bar, rect(0.0, status_offset, width, SETTINGS_NAV_BAR_HEIGHT), classic::Finish::Navigation);
     () = msg![env; settings_view addSubview:nav_bar];
-    let nav_height = SETTINGS_NAV_BAR_HEIGHT + status_offset;
-    const NAV_GRADIENT_STEPS: usize = 48;
-    for step in 0..NAV_GRADIENT_STEPS {
-        let t = step as CGFloat / (NAV_GRADIENT_STEPS - 1) as CGFloat;
-        let y = nav_height * t;
-        let band_height = nav_height / NAV_GRADIENT_STEPS as CGFloat + 0.5;
-        let color = ui_color(env, 0.39 - 0.18 * t, 0.56 - 0.25 * t, 0.75 - 0.23 * t, 1.0);
-        let band = new_view(env, rect(0.0, y, width, band_height), color);
-        () = msg![env; nav_bar addSubview:band];
-    }
-    let nav_separator_color = ui_color(env, 0.12, 0.22, 0.36, 1.0);
-    let nav_separator = new_view(
-        env,
-        rect(
-            0.0,
-            SETTINGS_NAV_BAR_HEIGHT + status_offset - 1.0,
-            width,
-            1.0,
-        ),
-        nav_separator_color,
-    );
-    () = msg![env; settings_view addSubview:nav_separator];
 
-    let title_color = ui_color(env, 1.0, 1.0, 1.0, 1.0);
     let title = new_label(
         env,
         rect(60.0, status_offset, width - 120.0, SETTINGS_NAV_BAR_HEIGHT),
         "Settings",
-        17.0,
+        20.0,
         true,
-        title_color,
+        white,
     );
     () = msg![env; title setTextAlignment:UITextAlignmentCenter];
+    classic::etch(env, title, false);
     () = msg![env; settings_view addSubview:title];
 
     let done: id = msg_class![env; UIButton buttonWithType:UIButtonTypeCustom];
-    () =
-        msg![env; done setFrame:(rect(width - 72.0, status_offset, 64.0, SETTINGS_NAV_BAR_HEIGHT))];
+    () = msg![env; done setFrame:(rect(width - 57.0, status_offset + 7.0, 52.0, 30.0))];
     let done_text = ns_string::get_static_str(env, "Done");
     () = msg![env; done setTitle:done_text forState:UIControlStateNormal];
     // FIXME: manually calling layoutSubviews shouldn't be needed?
     () = msg![env; done layoutSubviews];
     () = msg![env; done setTitleColor:white forState:UIControlStateNormal];
     let done_label: id = msg![env; done titleLabel];
-    let done_font: id = msg_class![env; UIFont boldSystemFontOfSize:(17.0 as CGFloat)];
+    let done_font: id = msg_class![env; UIFont boldSystemFontOfSize:(12.0 as CGFloat)];
+    classic::button(env, done, classic::Finish::Selected, 5.0);
+    classic::etch(env, done_label, false);
     () = msg![env; done_label setFont:done_font];
     let hide_selector = env.objc.lookup_selector("settingsHide").unwrap();
     () = msg![env; done addTarget:delegate
@@ -6361,7 +7104,6 @@ fn setup_settings(
     () = msg![env; settings_view bringSubviewToFront:track_button];
     // The navigation bar must stay on top of the scrolled content.
     () = msg![env; settings_view bringSubviewToFront:nav_bar];
-    () = msg![env; settings_view bringSubviewToFront:nav_separator];
     () = msg![env; settings_view bringSubviewToFront:title];
     () = msg![env; settings_view bringSubviewToFront:done];
 
@@ -6752,7 +7494,7 @@ fn setup_settings(
         },
     ));
     sections.push((
-        "DEVICE",
+        "Device",
         vec![
             SettingsRow::DeviceDropdown(
                 "Device model",
@@ -6765,7 +7507,7 @@ fn setup_settings(
         ],
     ));
     sections.push((
-        "EMULATION",
+        "Emulation",
         vec![
             SettingsRow::MemoryLimitDropdown(
                 "RAM Limiter",
@@ -6842,14 +7584,15 @@ fn setup_settings(
     for (header, rows) in sections {
         let header_label = new_label(
             env,
-            rect(SETTINGS_GROUP_INSET + 12.0, y, inner_width - 12.0, 18.0),
+            rect(SETTINGS_GROUP_INSET + 10.0, y, inner_width - 10.0, 23.0),
             header,
-            13.0,
-            false,
+            17.0,
+            true,
             gray_text,
         );
+        classic::etch(env, header_label, true);
         () = msg![env; scroll addSubview:header_label];
-        scroll_items.push((header_label, y, y + 18.0));
+        scroll_items.push((header_label, y, y + 23.0));
         y += SETTINGS_HEADER_HEIGHT;
 
         let row_heights: Vec<CGFloat> = rows
@@ -6875,7 +7618,7 @@ fn setup_settings(
         let group = new_view(
             env,
             rect(SETTINGS_GROUP_INSET, y, inner_width, group_height),
-            white,
+            cell_fill,
         );
         let group_layer: id = msg![env; group layer];
         () = msg![env; group_layer setCornerRadius:(10.0 as CGFloat)];
@@ -7137,7 +7880,7 @@ fn setup_settings(
                     // Keep every switch the same size; the title gives way to
                     // it, while the description runs the full width under the
                     // title instead of being squeezed into a narrow column.
-                    let switch_width: CGFloat = 94.0;
+                    let switch_width: CGFloat = classic::SWITCH_WIDTH;
                     let title_width = inner_width - 2.0 * side - switch_width - 8.0;
                     let description_width = inner_width - 2.0 * side;
                     let title_height = settings_text_height(env, title, 16.0, title_width);
@@ -7169,19 +7912,17 @@ fn setup_settings(
                     );
                     () = msg![env; group addSubview:description_view];
 
-                    let switch: id = msg_class![env; UISwitch alloc];
-                    let switch: id = msg![env; switch initWithFrame:(rect(
-                        inner_width - side - switch_width,
-                        row_y + 8.0 + (band_height - 27.0) / 2.0,
-                        switch_width,
-                        27.0,
-                    ))];
-                    () = msg![env; switch setOn:default_state];
-                    () = msg![env; switch setEnabled:enabled];
                     let selector = env.objc.lookup_selector(selector_name).unwrap();
-                    () = msg![env; switch addTarget:delegate
-                        action:selector
-                        forControlEvents:UIControlEventValueChanged];
+                    let switch = classic::make_switch(
+                        env,
+                        delegate,
+                        rect(inner_width - side - switch_width, row_y + 8.0, switch_width, band_height),
+                        &switch_images,
+                        title,
+                        selector,
+                        default_state,
+                        enabled,
+                    );
                     () = msg![env; group addSubview:switch];
                     toggle_switches.push((selector_name, switch));
                 }
@@ -7285,10 +8026,10 @@ fn setup_settings(
             row_y += row_height;
             // Hairline separator between rows, inset from the left like iOS.
             if index + 1 < row_count {
-                let separator_color = ui_color(env, 0.85, 0.85, 0.87, 1.0);
+                let separator_color = classic::rgb(env, [183, 183, 183]);
                 let separator = new_view(
                     env,
-                    rect(side, row_y - 1.0, inner_width - side, 1.0),
+                    rect(0.0, row_y - 1.0, inner_width, 1.0),
                     separator_color,
                 );
                 () = msg![env; group addSubview:separator];
@@ -7660,7 +8401,8 @@ fn make_settings_dropdown(
     // The toggle button, shown in the settings row. Its title is set by
     // `refresh_dropdown`.
     let button: id = msg_class![env; UIButton buttonWithType:UIButtonTypeCustom];
-    let blue = ui_color(env, 0.0, 0.478, 1.0, 1.0);
+    let blue = classic::rgb(env, classic::VALUE);
+    () = msg![env; button setContentHorizontalAlignment:2i32];
     () = msg![env; button setTitleColor:blue forState:UIControlStateNormal];
     () = msg![env; button setFrame:button_frame];
     () = msg![env; button layoutSubviews];
@@ -7685,6 +8427,8 @@ fn make_settings_dropdown(
     let menu_view: id = msg_class![env; UIView alloc];
     let menu_view: id = msg![env; menu_view initWithFrame:menu_frame];
     () = msg![env; menu_view setBackgroundColor:dark_gray];
+    let layer: id = msg![env; menu_view layer];
+    () = msg![env; layer setCornerRadius:8.0f32];
     () = msg![env; menu_view setClipsToBounds:true];
     () = msg![env; menu_view setHidden:true];
     () = msg![env; root_view addSubview:menu_view];
@@ -7824,7 +8568,7 @@ fn reload_app_grid(
 
 /// Width and height of the delete dialog's box, and the height of its row of
 /// buttons at the bottom.
-const DELETE_DIALOG_WIDTH: CGFloat = 270.0;
+const DELETE_DIALOG_WIDTH: CGFloat = 284.0;
 const DELETE_DIALOG_HEIGHT: CGFloat = 166.0;
 const DELETE_DIALOG_BUTTON_HEIGHT: CGFloat = 44.0;
 
@@ -7841,8 +8585,6 @@ struct DeleteDialog {
     /// The action buttons.
     cancel: id,
     confirm: id,
-    /// The separator between the two buttons.
-    vertical_separator: id,
 }
 
 /// Builds one button of an alert box.
@@ -7851,7 +8593,7 @@ fn make_alert_button(
     delegate: id,
     frame: CGRect,
     title: &str,
-    color: id,
+    finish: classic::Finish,
     bold: bool,
     selector: &str,
 ) -> id {
@@ -7862,7 +8604,8 @@ fn make_alert_button(
     let text = ns_string::from_rust_string(env, title.to_string());
     () = msg![env; button setTitle:text forState:UIControlStateNormal];
     release(env, text);
-    () = msg![env; button setTitleColor:color forState:UIControlStateNormal];
+    let white: id = msg_class![env; UIColor whiteColor];
+    () = msg![env; button setTitleColor:white forState:UIControlStateNormal];
     // FIXME: manually calling layoutSubviews shouldn't be needed?
     () = msg![env; button layoutSubviews];
     let label: id = msg![env; button titleLabel];
@@ -7872,6 +8615,8 @@ fn make_alert_button(
         msg_class![env; UIFont systemFontOfSize:(17.0 as CGFloat)]
     };
     () = msg![env; label setFont:font];
+    classic::button(env, button, finish, 6.0);
+    classic::etch(env, label, false);
     let sel = env.objc.lookup_selector(selector).unwrap();
     () = msg![env; button addTarget:delegate
                              action:sel
@@ -7910,30 +8655,24 @@ fn make_delete_dialog(
         DELETE_DIALOG_HEIGHT,
     );
     let white: id = msg_class![env; UIColor whiteColor];
-    let panel = new_view(env, panel_frame, white);
-    let panel_layer: id = msg![env; panel layer];
-    () = msg![env; panel_layer setCornerRadius:(12.0 as CGFloat)];
-    let border = ui_color(env, 0.70, 0.72, 0.75, 1.0);
-    let border_cg: id = msg![env; border CGColor];
-    () = msg![env; panel_layer setBorderColor:border_cg];
-    () = msg![env; panel_layer setBorderWidth:(1.0 as CGFloat)];
+    let panel = classic::alert_panel(env, panel_frame);
     () = msg![env; panel setHidden:true];
     () = msg![env; main_view addSubview:panel];
 
-    let black: id = msg_class![env; UIColor blackColor];
     let title = new_label(
         env,
         rect(12.0, 14.0, DELETE_DIALOG_WIDTH - 24.0, 44.0),
         "",
         17.0,
         true,
-        black,
+        white,
     );
+    classic::etch(env, title, false);
     () = msg![env; title setTextAlignment:UITextAlignmentCenter];
     () = msg![env; title setNumberOfLines:2];
     () = msg![env; panel addSubview:title];
 
-    let message_color = ui_color(env, 0.25, 0.25, 0.25, 1.0);
+    let message_color = white;
     let message = new_label(
         env,
         rect(12.0, 58.0, DELETE_DIALOG_WIDTH - 24.0, 52.0),
@@ -7942,45 +8681,30 @@ fn make_delete_dialog(
         false,
         message_color,
     );
+    classic::etch(env, message, false);
     () = msg![env; message setTextAlignment:UITextAlignmentCenter];
     () = msg![env; message setNumberOfLines:3];
     () = msg![env; panel addSubview:message];
 
-    let separator_color = ui_color(env, 0.82, 0.83, 0.85, 1.0);
-    let button_y = DELETE_DIALOG_HEIGHT - DELETE_DIALOG_BUTTON_HEIGHT;
+    let button_y = DELETE_DIALOG_HEIGHT - DELETE_DIALOG_BUTTON_HEIGHT - 6.0;
     let half = DELETE_DIALOG_WIDTH / 2.0;
-    let separator = new_view(
-        env,
-        rect(0.0, button_y, DELETE_DIALOG_WIDTH, 1.0),
-        separator_color,
-    );
-    () = msg![env; panel addSubview:separator];
-    let v_separator = new_view(
-        env,
-        rect(half, button_y, 1.0, DELETE_DIALOG_BUTTON_HEIGHT),
-        separator_color,
-    );
-    () = msg![env; panel addSubview:v_separator];
-
-    let blue = ui_color(env, 0.0, 0.478, 1.0, 1.0);
-    let red = ui_color(env, 0.88, 0.18, 0.20, 1.0);
     let cancel = make_alert_button(
         env,
         delegate,
-        rect(0.0, button_y, half, DELETE_DIALOG_BUTTON_HEIGHT),
+        rect(7.0, button_y, half - 10.0, DELETE_DIALOG_BUTTON_HEIGHT),
         "Cancel",
-        blue,
-        false,
+        classic::Finish::BarButton,
+        true,
         cancel_selector,
     );
     () = msg![env; panel addSubview:cancel];
     let confirm = make_alert_button(
         env,
         delegate,
-        rect(half, button_y, half, DELETE_DIALOG_BUTTON_HEIGHT),
+        rect(half + 3.0, button_y, half - 10.0, DELETE_DIALOG_BUTTON_HEIGHT),
         "Action",
-        red,
-        true,
+        classic::Finish::BarButton,
+        false,
         confirm_selector,
     );
     () = msg![env; panel addSubview:confirm];
@@ -7992,7 +8716,6 @@ fn make_delete_dialog(
         message,
         cancel,
         confirm,
-        vertical_separator: v_separator,
     }
 }
 
@@ -8046,12 +8769,10 @@ fn set_dialog_content(
             () = msg![env; (dialog.confirm) setTitle:text forState:UIControlStateNormal];
             release(env, text);
             () = msg![env; (dialog.confirm) setHidden:false];
-            () = msg![env; (dialog.vertical_separator) setHidden:false];
             DELETE_DIALOG_WIDTH / 2.0
         }
         None => {
             () = msg![env; (dialog.confirm) setHidden:true];
-            () = msg![env; (dialog.vertical_separator) setHidden:true];
             DELETE_DIALOG_WIDTH
         }
     };
@@ -8198,7 +8919,7 @@ fn refresh_settings_controls(
     );
     for &(selector, switch) in &settings.toggle_switches {
         if let Some(value) = toggle_value_for_selector(picker_settings, selector) {
-            () = msg![env; switch setOn:value];
+            classic::set_switch(env, switch, value);
         }
     }
     let (width, height) = picker_touch_screen_size(&env.options, picker_settings);
@@ -8421,7 +9142,7 @@ fn make_custom_limit_dialog(
         .min(CUSTOM_LIMIT_DIALOG_HEIGHT)
         .max(220.0);
     let white: id = msg_class![env; UIColor whiteColor];
-    let panel = new_view(
+    let panel = classic::alert_panel(
         env,
         rect(
             (screen_size.width - width) / 2.0,
@@ -8429,18 +9150,11 @@ fn make_custom_limit_dialog(
             width,
             height,
         ),
-        white,
     );
-    let panel_layer: id = msg![env; panel layer];
-    () = msg![env; panel_layer setCornerRadius:(12.0 as CGFloat)];
-    let border = ui_color(env, 0.70, 0.72, 0.75, 1.0);
-    let border_cg: id = msg![env; border CGColor];
-    () = msg![env; panel_layer setBorderColor:border_cg];
-    () = msg![env; panel_layer setBorderWidth:(1.0 as CGFloat)];
     () = msg![env; panel setHidden:true];
     () = msg![env; main_view addSubview:panel];
 
-    let black: id = msg_class![env; UIColor blackColor];
+    let black = white;
     let title = new_label(
         env,
         rect(10.0, 8.0, width - 20.0, 22.0),
@@ -8452,7 +9166,7 @@ fn make_custom_limit_dialog(
     () = msg![env; title setTextAlignment:UITextAlignmentCenter];
     () = msg![env; panel addSubview:title];
 
-    let hint_color = ui_color(env, 0.25, 0.25, 0.25, 1.0);
+    let hint_color = white;
     let hint = new_label(
         env,
         rect(10.0, 30.0, width - 20.0, 16.0),
@@ -8464,7 +9178,7 @@ fn make_custom_limit_dialog(
     () = msg![env; hint setTextAlignment:UITextAlignmentCenter];
     () = msg![env; panel addSubview:hint];
 
-    let blue = ui_color(env, 0.0, 0.478, 1.0, 1.0);
+    let blue = white;
     let value = new_label(
         env,
         rect(10.0, 48.0, width - 20.0, 30.0),
@@ -8528,9 +9242,9 @@ fn make_custom_limit_dialog(
     let cancel = make_alert_button(
         env,
         delegate,
-        rect(0.0, actions_top, half, CUSTOM_LIMIT_ACTION_HEIGHT),
+        rect(6.0, actions_top + 2.0, half - 9.0, CUSTOM_LIMIT_ACTION_HEIGHT - 6.0),
         "Cancel",
-        blue,
+        classic::Finish::BarButton,
         false,
         "memoryLimitCustomCancel",
     );
@@ -8538,9 +9252,9 @@ fn make_custom_limit_dialog(
     let set = make_alert_button(
         env,
         delegate,
-        rect(half, actions_top, half, CUSTOM_LIMIT_ACTION_HEIGHT),
+        rect(half + 3.0, actions_top + 2.0, half - 9.0, CUSTOM_LIMIT_ACTION_HEIGHT - 6.0),
         "Set",
-        blue,
+        classic::Finish::Selected,
         true,
         "memoryLimitCustomConfirm",
     );
