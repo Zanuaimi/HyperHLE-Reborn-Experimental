@@ -333,6 +333,11 @@ com.go.starwave.scarface: --landscape-right --force-composition
 # Landscape iPad title; its first menu is rendered by the fixed-function GLES 1.1 path.
 com.DavidWilliamson.HackSlashLootiPad: --landscape-left --device-family=ipad --gles1=gles1_on_gl2
 
+# Overkill 2
+# This IPA only ships ipad_* atlases (ipad_persistentTex1.xml); in iPhone mode ImageAtlas::loadSparrowFormat
+# cannot find persistentTex1.xml and writes through a NULL Image*.
+com.craneballs.overkill2: --device-family=ipad
+
 # Super Battle Racers / Battle Racers
 # Unity 4.5 uses the GLES 1.1 compatibility path on this build.
 com.gamehivecorp.superbattleracers: --landscape-right --gles1=gles1_on_gl2
