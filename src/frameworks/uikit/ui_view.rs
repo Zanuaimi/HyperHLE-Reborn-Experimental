@@ -613,8 +613,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         ],
     );
 
-    let fire_sel = env.objc.lookup_selector("_touchHLE_animationDidStopFireMethod:")
-        .expect("UIView _touchHLE_animationDidStopFireMethod: not registered");
+    let fire_sel = env
+        .objc
+        .lookup_selector_or_register("_touchHLE_animationDidStopFireMethod:", &mut env.mem);
     let ui_view_class: Class = env.objc.get_known_class("UIView", &mut env.mem);
     let _: id = msg_class![env;
         NSTimer scheduledTimerWithTimeInterval:total_delay
@@ -786,8 +787,7 @@ crate::frameworks::core_animation::view_transition::expire(env);
 
     let fire_sel = env
         .objc
-        .lookup_selector("_touchHLE_blockAnimationDidFinish:")
-        .expect("UIView _touchHLE_blockAnimationDidFinish: not registered");
+        .lookup_selector_or_register("_touchHLE_blockAnimationDidFinish:", &mut env.mem);
     let ui_view_class: Class = env.objc.get_known_class("UIView", &mut env.mem);
     let _: id = msg_class![env;
         NSTimer scheduledTimerWithTimeInterval:total_delay
@@ -1902,8 +1902,8 @@ completion:(MutPtr<()>)completion {
     let this_class = ObjC::read_isa(this, &env.mem);
     let ui_view_class = env.objc.get_known_class("UIView", &mut env.mem);
 
-    let draw_layer_sel = env.objc.lookup_selector("drawLayer:inContext:").unwrap();
-    let draw_rect_sel = env.objc.lookup_selector("drawRect:").unwrap();
+    let draw_layer_sel = env.objc.lookup_selector_or_register("drawLayer:inContext:", &mut env.mem);
+    let draw_rect_sel = env.objc.lookup_selector_or_register("drawRect:", &mut env.mem);
 
     if env.objc.class_overrides_method_of_superclass(this_class, draw_rect_sel, ui_view_class) ||
        env.objc.class_overrides_method_of_superclass(this_class, draw_layer_sel, ui_view_class) {
@@ -1928,8 +1928,8 @@ completion:(MutPtr<()>)completion {
     let this_class = ObjC::read_isa(this, &env.mem);
     let ui_view_class = env.objc.get_known_class("UIView", &mut env.mem);
 
-    let draw_layer_sel = env.objc.lookup_selector("drawLayer:inContext:").unwrap();
-    let draw_rect_sel = env.objc.lookup_selector("drawRect:").unwrap();
+    let draw_layer_sel = env.objc.lookup_selector_or_register("drawLayer:inContext:", &mut env.mem);
+    let draw_rect_sel = env.objc.lookup_selector_or_register("drawRect:", &mut env.mem);
 
     if !(env.objc.class_overrides_method_of_superclass(this_class, draw_rect_sel, ui_view_class)
         || env
