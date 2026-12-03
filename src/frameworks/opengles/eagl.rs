@@ -1173,6 +1173,17 @@ let mut gles_ins = match gles_ins {
         });
     }
 
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_ROTATION") {
+        let bounds: CGRect = msg![env; drawable bounds];
+        let transform: crate::frameworks::core_graphics::cg_affine_transform::CGAffineTransform =
+            msg![env; drawable affineTransform];
+        log!(
+            "ROTATION-DIAG renderbufferStorage:fromDrawable: layer={:?} bounds={:?} transform={:?}",
+            drawable,
+            bounds,
+            transform
+        );
+    }
     let (width, height) = {
         // ULTRAHLE_MINIONJUMP_RENDERBUFFER_BEGIN
         if matches!(
@@ -1926,6 +1937,11 @@ let mut gles_ins = match gles_ins {
         // NSRunLoop-driven ticks remain rate-limited.
         crate::frameworks::core_animation::recomposite_if_necessary(env, true);
     }
+
+    // Report the runtime profile from every presentation route, not only the
+    // direct one: a game that renders through the readback/compositor path
+    // is exactly the kind of run where the profile is needed.
+    crate::runtime_profile::report();
 
     if let Some(frame_due) = frame_due {
         let _profile = crate::runtime_profile::scope(env.current_thread, "eagl.frame-sync");
@@ -4247,7 +4263,6 @@ unsafe fn present_renderbuffer(
     context_token: usize,
 ) {
     let _profile = crate::runtime_profile::scope(env.current_thread, "eagl.presentation");
-    crate::runtime_profile::report();
 
     // Capture this up front because the env borrow is moved into the GL
     // context machinery below.

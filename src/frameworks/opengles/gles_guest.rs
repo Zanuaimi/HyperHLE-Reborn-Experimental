@@ -61,6 +61,31 @@ fn trace_draw_enabled() -> bool {
     crate::env_flag_cached!("TOUCHHLE_TRACE_DRAW") && trace_draw_delay_elapsed()
 }
 
+/// `TOUCHHLE_TRACE_FBO=1`: log the renderbuffer/framebuffer set-up calls
+/// and what the driver answered. Apps that fail to get a depth or stencil
+/// buffer usually find out through `glGetRenderbufferParameterivOES` or
+/// `glCheckFramebufferStatusOES`, so the answer has to be in the log.
+/// Capped so a game that rebuilds its framebuffers every frame can't flood
+/// the log.
+fn fbo_trace_log(args: std::fmt::Arguments) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    if n < 400 {
+        log!("FBO-TRACE {}", args);
+    } else if n == 400 {
+        log!("FBO-TRACE (further lines suppressed)");
+    }
+}
+
+macro_rules! fbo_trace {
+    ($($arg:tt)+) => {
+        if crate::env_flag_cached!("TOUCHHLE_TRACE_FBO") {
+            fbo_trace_log(format_args!($($arg)+));
+        }
+    };
+}
+
 fn trace_debug_draw_enabled() -> bool {
     crate::env_flag_cached!("TOUCHHLE_DEBUG_ES2_DRAW") && trace_draw_delay_elapsed()
 }
@@ -1009,6 +1034,16 @@ fn glScissor(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height: 
             );
         }
     }
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_ROTATION") {
+        static SEEN_SCISSORS: std::sync::Mutex<Vec<(GLint, GLint, GLsizei, GLsizei)>> =
+            std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN_SCISSORS.lock().unwrap();
+        let vp = (x, y, width, height);
+        if !seen.contains(&vp) && seen.len() < 40 {
+            log!("ROTATION-DIAG glScissor({}, {}, {}, {})", x, y, width, height);
+            seen.push(vp);
+        }
+    }
     let factor = env.options.scale_hack.get() as GLsizei;
     let (x, y) = (x * factor, y * factor);
     let (width, height) = (width * factor, height * factor);
@@ -1085,6 +1120,16 @@ pub(crate) fn glViewport(
                 width,
                 height
             );
+        }
+    }
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_ROTATION") {
+        static SEEN_VIEWPORTS: std::sync::Mutex<Vec<(GLint, GLint, GLsizei, GLsizei)>> =
+            std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN_VIEWPORTS.lock().unwrap();
+        let vp = (x, y, width, height);
+        if !seen.contains(&vp) && seen.len() < 40 {
+            log!("ROTATION-DIAG glViewport({}, {}, {}, {})", x, y, width, height);
+            seen.push(vp);
         }
     }
     let factor = env.options.scale_hack.get() as GLsizei;
@@ -4853,6 +4898,13 @@ fn glGenFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: MutPtr<
             .collect();
         log!("[--trace-gl-errors] glGenFramebuffersOES -> {:?}", names);
     }
+    fbo_trace!(
+        "GenFramebuffers n={} => {:?}",
+        n,
+        (0..n.max(0) as GuestUSize)
+            .map(|i| env.mem.read(framebuffers + i))
+            .collect::<Vec<GLuint>>()
+    );
 }
 fn glGenRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: MutPtr<GLuint>) {
     if env
@@ -4878,6 +4930,13 @@ fn glGenRenderbuffersOES(env: &mut Environment, n: GLsizei, renderbuffers: MutPt
             .collect();
         log!("[--trace-gl-errors] glGenRenderbuffersOES -> {:?}", names);
     }
+    fbo_trace!(
+        "GenRenderbuffers n={} => {:?}",
+        n,
+        (0..n.max(0) as GuestUSize)
+            .map(|i| env.mem.read(renderbuffers + i))
+            .collect::<Vec<GLuint>>()
+    );
 }
 fn glIsFramebufferOES(env: &mut Environment, framebuffer: GLuint) -> GLboolean {
     with_ctx_and_mem(env, |gles, _mem| unsafe {
@@ -4922,6 +4981,7 @@ fn glBindFramebufferOES(env: &mut Environment, target: GLenum, framebuffer: GLui
         log!("[--trace-gl-errors] glBindFramebufferOES({:#x}, {})", target, framebuffer);
     }
     let framebuffer = bioshock_framebuffer(env, framebuffer);
+    fbo_trace!("BindFramebuffer target={:#x} framebuffer={}", target, framebuffer);
     let thread = env.current_thread;
     env.framework_state
         .opengles
@@ -4961,6 +5021,7 @@ fn glBindFramebufferOES(env: &mut Environment, target: GLenum, framebuffer: GLui
     })
 }
 fn glBindRenderbufferOES(env: &mut Environment, target: GLenum, renderbuffer: GLuint) {
+    fbo_trace!("BindRenderbuffer target={:#x} renderbuffer={}", target, renderbuffer);
     if env.options.trace_gl_errors {
         log!("[--trace-gl-errors] glBindRenderbufferOES({:#x}, {})", target, renderbuffer);
     }
@@ -4994,6 +5055,13 @@ fn glRenderbufferStorageOES(
     }
     let factor = env.options.scale_hack.get() as GLsizei;
     let (width, height) = (width * factor, height * factor);
+    fbo_trace!(
+        "RenderbufferStorage target={:#x} internalformat={:#x} {}x{}",
+        target,
+        internalformat,
+        width,
+        height
+    );
     with_ctx_mem_and_shadow(env, |gles, _mem, shadow| unsafe {
         gles.RenderbufferStorageOES(target, internalformat, width, height);
         // An auto-attached depth renderbuffer was sized from the colour
@@ -5063,6 +5131,12 @@ fn glFramebufferRenderbufferOES(
     renderbuffertarget: GLenum,
     renderbuffer: GLuint,
 ) {
+    fbo_trace!(
+        "FramebufferRenderbuffer target={:#x} attachment={:#x} renderbuffer={}",
+        target,
+        attachment,
+        renderbuffer
+    );
     if env.options.trace_gl_errors {
         log!(
             "[--trace-gl-errors] glFramebufferRenderbufferOES({:#x}, {:#x}, {:#x}, {})",
@@ -5150,6 +5224,12 @@ fn glFramebufferRenderbufferOES(
                     gles11::RENDERBUFFER_OES,
                     gles11::RENDERBUFFER_HEIGHT_OES,
                     &mut h,
+                );
+                fbo_trace!(
+                    "FramebufferRenderbuffer: auto-attaching depth, existing={} {}x{}",
+                    depth_attached,
+                    w,
+                    h
                 );
                 if w > 0 && h > 0 {
                     let mut depth_rb: GLuint = 0;
@@ -5308,7 +5388,15 @@ fn glGetFramebufferAttachmentParameterivOES(
 ) {
     with_ctx_and_mem(env, |gles, mem| {
         let params = mem.ptr_at_mut(params, 1);
-        unsafe { gles.GetFramebufferAttachmentParameterivOES(target, attachment, pname, params) }
+        unsafe { gles.GetFramebufferAttachmentParameterivOES(target, attachment, pname, params) };
+        fbo_trace!(
+            "GetFramebufferAttachmentParameteriv target={:#x} attachment={:#x} \
+             pname={:#x} => {}",
+            target,
+            attachment,
+            pname,
+            unsafe { params.read_unaligned() }
+        );
     })
 }
 fn glGetRenderbufferParameterivOES(
@@ -5321,15 +5409,23 @@ fn glGetRenderbufferParameterivOES(
     with_ctx_and_mem(env, |gles, mem| {
         let params = mem.ptr_at_mut(params, 1);
         unsafe { gles.GetRenderbufferParameterivOES(target, pname, params) };
+        fbo_trace!(
+            "GetRenderbufferParameteriv target={:#x} pname={:#x} => {}",
+            target,
+            pname,
+            unsafe { params.read_unaligned() }
+        );
         if pname == gles11::RENDERBUFFER_WIDTH_OES || pname == gles11::RENDERBUFFER_HEIGHT_OES {
             unsafe { params.write_unaligned(params.read_unaligned() / factor) }
         }
     })
 }
 fn glCheckFramebufferStatusOES(env: &mut Environment, target: GLenum) -> GLenum {
-    with_ctx_and_mem(env, |gles, _mem| unsafe {
+    let status = with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.CheckFramebufferStatusOES(target)
-    })
+    });
+    fbo_trace!("CheckFramebufferStatus target={:#x} => {:#x}", target, status);
+    status
 }
 fn glDeleteFramebuffersOES(env: &mut Environment, n: GLsizei, framebuffers: ConstPtr<GLuint>) {
     let deleted: Vec<GLuint> = with_ctx_and_mem(env, |gles, mem| {

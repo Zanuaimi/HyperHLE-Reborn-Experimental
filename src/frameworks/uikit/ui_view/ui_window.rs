@@ -311,6 +311,20 @@ pub const CLASSES: ClassExports = objc_classes! {
 // `-addSubview:`.
 - (())setRootViewController:(id)view_controller {
     log_dbg!("[(UIWindow*){:?} setRootViewController:{:?}]", this, view_controller);
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_ROTATION") {
+        let name = if view_controller == nil {
+            "<nil>".to_string()
+        } else {
+            let vc_class: crate::objc::Class = msg![env; view_controller class];
+            env.objc.get_class_name(vc_class).to_owned()
+        };
+        log!(
+            "ROTATION-DIAG [UIWindow {:?} setRootViewController:{} {:?}]",
+            this,
+            name,
+            view_controller
+        );
+    }
 
     let previous = env
         .framework_state

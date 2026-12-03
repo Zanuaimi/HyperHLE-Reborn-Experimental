@@ -46,6 +46,9 @@ struct UIApplicationHostObject {
     user_notification_settings: id,
     background_tasks: HashMap<NSUInteger, BackgroundTask>,
     next_background_task_id: NSUInteger,
+    /// Fallback orientation and idle-timer state in headless mode (no window).
+    headless_status_bar_orientation: Option<UIInterfaceOrientation>,
+    idle_timer_disabled: bool,
 }
 
 struct BackgroundTask {
@@ -146,6 +149,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         user_notification_settings: nil,
         background_tasks: HashMap::new(),
         next_background_task_id: 1,
+        headless_status_bar_orientation: None,
+        idle_timer_disabled: false,
     });
     env.objc.alloc_static_object(this, host_object, &mut env.mem)
 }
@@ -222,6 +227,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (UIInterfaceOrientation)statusBarOrientation {
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_ROTATION") {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 20 {
+            log!(
+                "ROTATION-DIAG statusBarOrientation getter (call #{}) host={:?}",
+                n,
+                env.window.as_ref().map(|window| window.current_rotation())
+            );
+        }
+    }
     // ULTRAHLE_MINIONJUMP_STATUSBAR_BEGIN
     if matches!(
         env.bundle.bundle_identifier(),
@@ -230,6 +246,14 @@ pub const CLASSES: ClassExports = objc_classes! {
         return 4 as UIInterfaceOrientation;
     }
     // ULTRAHLE_MINIONJUMP_STATUSBAR_END
+
+    if env.window.is_none() {
+        return env
+            .objc
+            .borrow::<UIApplicationHostObject>(this)
+            .headless_status_bar_orientation
+            .unwrap_or(UIDeviceOrientationPortrait);
+    }
 
     match env.window().current_rotation() {
         DeviceOrientation::Portrait => UIDeviceOrientationPortrait,
@@ -244,6 +268,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())setStatusBarOrientation:(UIInterfaceOrientation)orientation {
+    if crate::env_flag_cached!("TOUCHHLE_TRACE_ROTATION") {
+        log!(
+            "ROTATION-DIAG setStatusBarOrientation:{} host_before={:?} autorotated={}",
+            orientation,
+            env.window.as_ref().map(|window| window.current_rotation()),
+            env.framework_state.uikit.autorotation_transform_applied
+        );
+    }
     // touchHLE rotates the simulated device here, because many old games call
     // this to pick their orientation and then rotate their drawing to match.
     // Once a root view controller has been autorotated to landscape, though,
@@ -266,6 +298,20 @@ pub const CLASSES: ClassExports = objc_classes! {
             "setStatusBarOrientation:{} ignored: root view controller is autorotated to landscape",
             orientation
         );
+        return;
+    }
+    if env.window.is_none() {
+        if matches!(
+            orientation,
+            UIDeviceOrientationPortrait
+                | UIDeviceOrientationPortraitUpsideDown
+                | UIDeviceOrientationLandscapeLeft
+                | UIDeviceOrientationLandscapeRight
+        ) {
+            env.objc
+                .borrow_mut::<UIApplicationHostObject>(this)
+                .headless_status_bar_orientation = Some(orientation);
+        }
         return;
     }
     match orientation {
@@ -298,10 +344,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)isIdleTimerDisabled {
-    !env.window().is_screen_saver_enabled()
+    if env.window.is_some() {
+        !env.window().is_screen_saver_enabled()
+    } else {
+        env.objc
+            .borrow::<UIApplicationHostObject>(this)
+            .idle_timer_disabled
+    }
 }
 - (())setIdleTimerDisabled:(bool)disabled {
-    env.on_parent_stack_in_coroutine(|window, _| window.set_screen_saver_enabled(!disabled))
+    env.objc
+        .borrow_mut::<UIApplicationHostObject>(this)
+        .idle_timer_disabled = disabled;
+    if env.window.is_some() {
+        env.on_parent_stack_in_coroutine(|window, _| window.set_screen_saver_enabled(!disabled));
+    }
 }
 
 - (bool)canOpenURL:(id)url { // NSURL

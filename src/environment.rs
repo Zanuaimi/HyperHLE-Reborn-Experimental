@@ -1753,6 +1753,7 @@ impl Environment {
             }
         }
         self.stack_trace_all();
+        crate::objc::dump_stall_diag_messages(self);
     }
 
     /// The guest thread whose stack contains `addr`, if any. Diagnostics use
