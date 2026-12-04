@@ -7340,13 +7340,6 @@ fn setup_settings(
             picker_settings.force_composition,
             true,
         ),
-        SettingsRow::Toggle(
-            "Performance display",
-            "Shows performance information such as FPS while the game runs.",
-            "showFPS:",
-            show_fps,
-            true,
-        ),
         SettingsRow::Segmented(
             "Presentation mode",
             "Auto chooses a compatible path; Direct is faster; Readback is slower but can help broken drivers. Default: Auto.",
@@ -7392,21 +7385,6 @@ fn setup_settings(
             picker_settings.print_fps,
             true,
         ),
-        SettingsRow::Segmented(
-            "Display mode",
-            "Choose how much performance information appears on screen. Title bar is only useful on desktop.",
-            overlay_mode_options,
-        ),
-        SettingsRow::Segmented(
-            "Screen corner",
-            "Choose where the on-screen performance display appears.",
-            &[
-                ("Top\nLeft", "overlayCornerTopLeft"),
-                ("Top\nRight", "overlayCornerTopRight"),
-                ("Bottom\nRight", "overlayCornerBottomRight"),
-                ("Bottom\nLeft", "overlayCornerBottomLeft"),
-            ],
-        ),
     ];
     graphics_rows.push(SettingsRow::Toggle(
         "Show slide to unlock",
@@ -7425,6 +7403,33 @@ fn setup_settings(
         ));
     }
     sections.push(("GRAPHICS", graphics_rows));
+    sections.push((
+        "Performance Display",
+        vec![
+            SettingsRow::Toggle(
+                "Performance display",
+                "Shows performance information such as FPS while the game runs.",
+                "showFPS:",
+                show_fps,
+                true,
+            ),
+            SettingsRow::Segmented(
+                "Display mode",
+                "Choose how much performance information appears on screen. Title bar is only useful on desktop.",
+                overlay_mode_options,
+            ),
+            SettingsRow::Segmented(
+                "Screen corner",
+                "Choose where the on-screen performance display appears.",
+                &[
+                    ("Top\nLeft", "overlayCornerTopLeft"),
+                    ("Top\nRight", "overlayCornerTopRight"),
+                    ("Bottom\nRight", "overlayCornerBottomRight"),
+                    ("Bottom\nLeft", "overlayCornerBottomLeft"),
+                ],
+            ),
+        ],
+    ));
     let mut input_rows = vec![
         SettingsRow::Segmented(
             "Controller to touch",

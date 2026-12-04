@@ -406,7 +406,8 @@ Other options:
         mobile. The display is never drawn in the app picker or its settings;
         its setting applies to games. F1 toggles it for the current game; F2
         moves the on-screen panel clockwise through the four corners.
-        TOUCHHLE_OVERLAY=0 starts hidden, but F1 can still enable it.
+        TOUCHHLE_OVERLAY=0 starts hidden, but F1 can still enable it. Also
+        available as "Performance display" in Settings > Performance Display.
 
     --overlay-mode=full|minimal|titlebar
         Show all counters and the frame-time graph, only FPS/CPU/GPU/time, or
@@ -420,11 +421,13 @@ Other options:
         HyperHLE's GLES path, not Vulkan. CPU is the process's usage of one
         core, like top's %CPU, so a value above 100% means more than one core
         is busy. Android GPU load is read from vendor kernel counters when the
-        app can access them.
+        app can access them. Also available as "Display mode" in
+        Settings > Performance Display.
 
     --overlay-corner=topleft|topright|bottomright|bottomleft
         Choose the saved corner for the on-screen panel. F2 changes the corner
-        for the current run only.
+        for the current run only. Also available as "Screen corner" in
+        Settings > Performance Display.
 
     --print-fps
     --no-print-fps

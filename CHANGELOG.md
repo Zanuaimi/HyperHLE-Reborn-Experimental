@@ -341,6 +341,7 @@ Quality and performance:
 
 Usability:
 
+- New "Performance Display" section in Settings, below Graphics. "Performance display", "Display mode" and "Screen corner" moved there from Graphics; the options they set are unchanged.
 - New "Debugging" section in Settings, below Emulation. "Error popups", "Trace GL errors" and "Trace GL draws" moved there from Graphics; the options they set are unchanged.
 - Settings > Fixes: the "Use older graphics" switch is now a three-way "GLES 3 mode" setting (Off, No GLES3, GLES3) for `--no-gles3` / `--gles3`. Off passes neither flag, so a per-app default in `touchHLE_default_options.txt` still applies; GLES3 forces real ES 3.0 support on. The Input section no longer lists "D-pad touch area" and "Stick touch area", which Bind buttons replaces; `--dpad-to-touch=` and `--stick-to-touch=` still work.
 - New "Manual UI rotation" switch in Settings, for games that rotate their own UI. It passes `--manual-ui-rotation` or `--no-manual-ui-rotation` to the game, and Exploration needs it.
