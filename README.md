@@ -71,7 +71,7 @@ Each of these settings used to be a command-line flag or an entry in a hand-edit
 ### Build, CI and docs
 
 - **Release workflow** hardened for macOS and Linux, with the macOS Intel build opt-in, a working test matrix, a cache cleanup workflow, parallel CMake builds and ANGLE caching.
-- **Documentation** kept in step: `OPTIONS_HELP.txt` lists every flag, `CHANGELOG.md` carries the release notes, and `HANDOFF.md` records in-flight investigations.
+- **Documentation** kept in step: `OPTIONS_HELP.txt` lists every flag, and `CHANGELOG.md` carries the release notes.
 
 ## Newly tested and working games
 
