@@ -7404,7 +7404,7 @@ fn setup_settings(
     }
     sections.push(("GRAPHICS", graphics_rows));
     sections.push((
-        "Performance Display",
+        "PERFORMANCE DISPLAY",
         vec![
             SettingsRow::Toggle(
                 "Performance display",
@@ -7541,7 +7541,7 @@ fn setup_settings(
         },
     ));
     sections.push((
-        "Device",
+        "DEVICE",
         vec![
             SettingsRow::DeviceDropdown(
                 "Device model",
@@ -7554,7 +7554,7 @@ fn setup_settings(
         ],
     ));
     sections.push((
-        "Emulation",
+        "EMULATION",
         vec![
             SettingsRow::MemoryLimitDropdown(
                 "RAM Limiter",
@@ -7591,7 +7591,7 @@ fn setup_settings(
         ],
     ));
     sections.push((
-        "Debugging",
+        "DEBUGGING",
         vec![
             SettingsRow::Toggle(
                 "Error popups",
@@ -7618,7 +7618,7 @@ fn setup_settings(
     ));
     if cfg!(target_os = "android") {
         sections.push((
-            "General",
+            "GENERAL",
             vec![SettingsRow::Navigation(
                 "Software Update",
                 "Check Updates  ›",
