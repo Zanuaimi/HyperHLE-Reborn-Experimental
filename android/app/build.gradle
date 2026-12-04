@@ -89,7 +89,9 @@ android {
     }
     defaultConfig {
         def branding = getTouchHLEBranding()
-        applicationId 'org.hyperhle.reborn'
+        // Not 'org.hyperhle.reborn': a different id installs next to HyperHLE-Reborn
+        // instead of replacing it. Keep src/paths.rs ANDROID_APPLICATION_ID in sync.
+        applicationId 'org.hyperhle.reborn_experimental'
         applicationIdSuffix(branding.isEmpty() ? null : '.' + branding.toLowerCase())
         resValue 'string', 'app_name', join('HyperHLE-Reborn', ' ', branding)
         buildConfigField 'String', 'APP_NAME', ('"' + join('HyperHLE-Reborn', ' ', branding) + '"')

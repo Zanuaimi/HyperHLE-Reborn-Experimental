@@ -488,7 +488,8 @@ Next, from the tester's next log **and PNGs**:
 ### 3.6 Android logging facts that keep coming up
 
 - Log path: `/storage/emulated/0/Android/data/<package>/files/touchHLE_log.txt`;
-  `<package>` is `org.hyperhle.reborn` or `org.hyperhle.reborn.unofficial` for
+  `<package>` is `org.hyperhle.reborn_experimental` or
+  `org.hyperhle.reborn_experimental.unofficial` for
   branded/CI builds (`applicationIdSuffix` in `android/app/build.gradle`).
 - The file is **truncated on every launch** (`File::create` in `src/log.rs`), and
   the crash handler writes into the same handle. Pull it after each run.

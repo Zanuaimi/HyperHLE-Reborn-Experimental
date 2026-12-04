@@ -849,8 +849,13 @@ fn check_for_trunk_update() -> Result<CheckOutcome, String> {
     let learn_more_url = format!("https://github.com/{repo}/commits/trunk");
 
     Ok(CheckOutcome::Available(UpdateInfo {
-        title: format!("HyperHLE {} ({})", env!("CARGO_PKG_VERSION"), short_sha),
-        subtitle: "HyperHLE-Reborn-Experimental · trunk".to_string(),
+        title: format!(
+            "{} {} ({})",
+            crate::DISPLAY_NAME,
+            env!("CARGO_PKG_VERSION"),
+            short_sha
+        ),
+        subtitle: format!("{} · trunk", crate::DISPLAY_NAME),
         size_bytes,
         notes,
         download_url,

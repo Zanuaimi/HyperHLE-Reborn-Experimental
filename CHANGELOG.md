@@ -361,6 +361,7 @@ Usability:
 
 Other:
 
+- The Android package id is now `org.hyperhle.reborn_experimental` (was `org.hyperhle.reborn`), so this build installs next to HyperHLE-Reborn instead of replacing it. Android keeps each app's files separate, so games and saves in HyperHLE-Reborn are not visible here; copy them over by hand. The build name shown in Settings and Software Update is now "HyperHLE-Reborn-Experimental".
 - Real `dladdr()` is now opt-in with `--dladdr`. The default stays the failure stub, because resolving images and symbols hangs several legacy titles at startup; Earn to Die is the reason the full implementation exists.
 - The macOS Intel (x86_64) build is now opt-in in the release workflow. Intel Macs are rare and `macos-15-intel` is both the slowest and the scarcest GitHub-hosted runner, so that leg alone decided how long a full build took. A run now builds it only when the new “Build the macOS Intel (x86_64) DMG too” box is ticked, which means **a release published without ticking it ships no `HyperHLE_macOS_x86_64.zip`**; the publish job says so in a warning. The Apple Silicon build, the tests and every other platform are unaffected, and the tests still run on the Intel runner because that is the only one that can run the x86_64 TestApp.
 - The performance display is now hidden throughout the app picker, including the lock screen and settings, regardless of the saved setting or hotkeys. Its saved setting still controls games. The build identifier was removed from the picker's home screen; it remains at the bottom of Settings.
