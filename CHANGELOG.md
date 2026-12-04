@@ -1,4 +1,5 @@
 # Changelog
+- Touch debugging for dragging bugs: each `TOUCH-SWIPE` log line now also shows `max_gap` (the longest wait between two moves of one finger), up to 40 are logged per launch instead of 12, and the first 60 finger Down/Up events are logged as `TOUCH-TRACE` with the live touch count. Diagnostics only; no behaviour changes.
 
 This will list notable changes from release to release, and credit the people who contributed them. This mainly covers changes that are visible to end users, so please look at the commit history if you want to know all the details.
 

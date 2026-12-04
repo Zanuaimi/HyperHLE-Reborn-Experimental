@@ -33,12 +33,33 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static UNTRACKED_TOUCH_WARNS: AtomicUsize = AtomicUsize::new(8);
 static TOUCH_BEGAN_DIAGNOSTICS: AtomicUsize = AtomicUsize::new(0);
 static TOUCH_ENDED_DIAGNOSTICS: AtomicUsize = AtomicUsize::new(0);
+/// Down/Up lines logged per launch by [trace_finger_event], so a log shows
+/// whether a second finger was lifted or replaced during a two-thumb drag.
+static FINGER_TRACE_BUDGET: AtomicUsize = AtomicUsize::new(60);
 
-/// Drags reported without needing [crate::env_flags]: the first twelve
+/// Logs which fingers a Down/Up carries and how many touches are live, without
+/// needing [crate::env_flags] (not settable on Android).
+fn trace_finger_event(env: &Environment, kind: &str, map: &HashMap<FingerId, Coords>) {
+    if FINGER_TRACE_BUDGET
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_err()
+    {
+        return;
+    }
+    let live = env.framework_state.uikit.ui_touch.current_touches.len();
+    let mut fingers: Vec<_> = map
+        .iter()
+        .map(|(id, c)| format!("{:?}@({:.0}, {:.0})", id, c.0, c.1))
+        .collect();
+    fingers.sort();
+    log!("TOUCH-TRACE {} {} (live before: {})", kind, fingers.join(" "), live);
+}
+
+/// Drags reported without needing [crate::env_flags]: the first forty
 /// gestures that moved at least [SWIPE_REPORT_POINTS]. Taps do not consume
 /// the budget, so a report of "the scroll does not follow my finger" gets its
 /// drags logged even on Android, where the environment cannot be set.
-const SWIPE_REPORTS_PER_LAUNCH: usize = 12;
+const SWIPE_REPORTS_PER_LAUNCH: usize = 40;
 const SWIPE_REPORT_POINTS: f64 = 20.0;
 
 fn log_touch_delivery(marker: &str, counter: &AtomicUsize, count: usize) {
@@ -62,9 +83,9 @@ fn log_touch_delivery(marker: &str, counter: &AtomicUsize, count: usize) {
 /// other than the game's).
 fn log_swipe_summary(env: &mut Environment, touch: id, view: id) {
     let end = touch_ivars(env, touch, |v| v.location);
-    let (start, moves, max_step) = {
+    let (start, moves, max_step, max_gap_ms) = {
         let host = env.objc.borrow::<UITouchHostObject>(touch);
-        (host.start_location, host.move_count, host.max_step)
+        (host.start_location, host.move_count, host.max_step, host.max_gap_ms)
     };
     let (start_x, start_y) = (start.x, start.y);
     let (end_x, end_y) = (end.x, end.y);
@@ -87,13 +108,15 @@ fn log_swipe_summary(env: &mut Environment, touch: id, view: id) {
     let scroll_class: id = msg_class![env; UIScrollView class];
     let scroll = view != nil && msg![env; view isKindOfClass:scroll_class];
     log!(
-        "TOUCH-SWIPE #{}: {} {:?} scroll={} moves={} max_step={:.0} ({:.0}, {:.0}) -> ({:.0}, {:.0})",
+        "TOUCH-SWIPE #{}: {} {:?} scroll={} moves={} max_step={:.0} \
+         max_gap={:.0}ms ({:.0}, {:.0}) -> ({:.0}, {:.0})",
         sequence,
         view_class,
         view,
         scroll,
         moves,
         max_step,
+        max_gap_ms,
         start_x,
         start_y,
         end_x,
@@ -222,6 +245,11 @@ pub(super) struct UITouchHostObject {
     /// Largest single Moved step in points. Diagnostics only: a skipping drag
     /// pad shows as a huge value next to a small drag.
     max_step: f32,
+    /// When this touch last moved, and the longest wait between two moves in
+    /// milliseconds. Diagnostics only: a long gap is a stalled drag even when
+    /// every step is small.
+    last_move: Option<std::time::Instant>,
+    max_gap_ms: f32,
 }
 
 const SCROLL_VIEW_DRAG_THRESHOLD: f32 = 6.0;
@@ -568,6 +596,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         scroll_view: nil,
         move_count: 0,
         max_step: 0.0,
+        last_move: None,
+        max_gap_ms: 0.0,
     });
     // The guest allocation must cover the ivars (see `UITouchIvars`): guest
     // engines bit-copy the whole 0x40-byte object and message the copy.
@@ -1111,6 +1141,7 @@ fn touchhle_find_cocos_touch_target(env: &mut Environment, root: id) -> id {
 }
 
 fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
+    trace_finger_event(env, "down", &map);
     let pool: id = msg_class![env;
         NSAutoreleasePool new];
 
@@ -1472,6 +1503,10 @@ fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>) {
         let host = env.objc.borrow_mut::<UITouchHostObject>(touch);
         host.move_count += 1;
         host.max_step = host.max_step.max(step);
+        let now = std::time::Instant::now();
+        if let Some(last) = host.last_move.replace(now) {
+            host.max_gap_ms = host.max_gap_ms.max(now.duration_since(last).as_secs_f32() * 1000.0);
+        }
 
         if let Entry::Vacant(e) = view_touches.entry(view) {
             let s: id = msg_class![env; NSMutableSet new];
@@ -1574,6 +1609,7 @@ fn ultrahle_minionjump_drain_pending_callback(env: &mut Environment, select_only
 }
 
 fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>) {
+    trace_finger_event(env, "up", &map);
     let pool: id = msg_class![env;
         NSAutoreleasePool new];
     let timestamp: NSTimeInterval = {
