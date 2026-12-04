@@ -562,6 +562,7 @@ struct AppPickerDelegateHostObject {
     overlay_corner: Option<PerformanceOverlayCorner>,
     cheat_engine: Option<bool>,
     quick_menu: Option<bool>,
+    touch_move_merge: Option<bool>,
     /// "Bind buttons" (Settings > Display): the BlueStacks-style overlay.
     bind_buttons: Option<bool>,
     dladdr: Option<bool>,
@@ -787,6 +788,9 @@ struct PickerSettings {
     cheat_engine: bool,
     /// Show the in-game quick menu (the pause button in the top-left corner).
     quick_menu: bool,
+    /// Fold queued touch moves into one delivery (`--touch-move-merge=all`).
+    /// Off delivers every sample like iOS.
+    touch_move_merge: bool,
     /// Show the "Bind buttons" overlay (the gamepad-to-touch markers).
     bind_buttons: bool,
     network: bool,
@@ -1169,6 +1173,7 @@ impl PickerSettings {
                 }
                 "cheat_engine" => set_bool(value, &mut settings.cheat_engine),
                 "quick_menu" => set_bool(value, &mut settings.quick_menu),
+                "touch_move_merge" => set_bool(value, &mut settings.touch_move_merge),
                 "bind_buttons" => set_bool(value, &mut settings.bind_buttons),
                 "network" => set_bool(value, &mut settings.network),
                 "game_center_authenticated" => {
@@ -1234,6 +1239,7 @@ impl PickerSettings {
             stick_to_touch: options.stick_to_touch,
             fps_limit: options.fps_limit,
             quick_menu: options.quick_menu,
+            touch_move_merge: options.touch_move_merge != 0,
             memory_limit_mb: options.memory_limit_mb,
             overlay_mode: options.performance_overlay_mode.for_current_platform(),
             overlay_corner: options.performance_overlay_corner,
@@ -1327,6 +1333,7 @@ impl PickerSettings {
              memory_limit_mb={}\n\
              cheat_engine={}\n\
              quick_menu={}\n\
+             touch_move_merge={}\n\
              bind_buttons={}\n\
              network={}\n\
              game_center_authenticated={}\n\
@@ -1391,6 +1398,7 @@ impl PickerSettings {
                 .map_or_else(|| "default".to_string(), |mb| mb.to_string()),
             self.cheat_engine,
             self.quick_menu,
+            self.touch_move_merge,
             self.bind_buttons,
             self.network,
             self.game_center_authenticated,
@@ -2337,6 +2345,10 @@ const CLASSES: ClassExports = objc_classes! {
 - (())quickMenu:(id)switch {
     let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).quick_menu = Some(switch_state);
+}
+- (())touchMoveMerge:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).touch_move_merge = Some(switch_state);
 }
 - (())bindButtons:(id)switch {
     let switch_state: bool = msg![env; switch isSelected];
@@ -3632,6 +3644,8 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             picker_settings.game_center_authenticated = enabled;
         } else if let Some(enabled) = std::mem::take(&mut host_obj.quick_menu) {
             picker_settings.quick_menu = enabled;
+        } else if let Some(enabled) = std::mem::take(&mut host_obj.touch_move_merge) {
+            picker_settings.touch_move_merge = enabled;
         } else if let Some(enabled) = std::mem::take(&mut host_obj.bind_buttons) {
             picker_settings.bind_buttons = enabled;
         } else if let Some(enabled) = std::mem::take(&mut host_obj.cheat_engine) {
@@ -3894,6 +3908,14 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             "--quick-menu"
         } else {
             "--no-quick-menu"
+        }
+        .to_string(),
+    );
+    option_args.push(
+        if picker_settings.touch_move_merge {
+            "--touch-move-merge=all"
+        } else {
+            "--touch-move-merge=0"
         }
         .to_string(),
     );
@@ -7261,6 +7283,13 @@ fn setup_settings(
             picker_settings.ignore_main_runloop_stop.unwrap_or(false),
             true,
         ),
+        SettingsRow::Toggle(
+            "Touch move merge",
+            "While your finger drags, the screen reports many tiny moves per frame. Off (default): the game gets every one, like iOS, so on-screen joysticks and drag pads follow your finger smoothly. On: they are squashed into one big jump per frame. Turn on only if a game falls behind your finger or replays old drags late.",
+            "touchMoveMerge:",
+            picker_settings.touch_move_merge,
+            true,
+        ),
     ];
     sections.push(("FIXES", fix_rows));
     let overlay_mode_options: &'static [(&'static str, &'static str)] =
@@ -8903,6 +8932,7 @@ fn toggle_value_for_selector(settings: &PickerSettings, selector: &str) -> Optio
     Some(match selector {
         "cheatEngine:" => settings.cheat_engine,
         "quickMenu:" => settings.quick_menu,
+        "touchMoveMerge:" => settings.touch_move_merge,
         "bindButtons:" => settings.bind_buttons,
         "network:" => settings.network,
         "gameCenterAuthenticated:" => settings.game_center_authenticated,

@@ -62,9 +62,9 @@ fn log_touch_delivery(marker: &str, counter: &AtomicUsize, count: usize) {
 /// other than the game's).
 fn log_swipe_summary(env: &mut Environment, touch: id, view: id) {
     let end = touch_ivars(env, touch, |v| v.location);
-    let (start, moves) = {
+    let (start, moves, max_step) = {
         let host = env.objc.borrow::<UITouchHostObject>(touch);
-        (host.start_location, host.move_count)
+        (host.start_location, host.move_count, host.max_step)
     };
     let (start_x, start_y) = (start.x, start.y);
     let (end_x, end_y) = (end.x, end.y);
@@ -87,12 +87,13 @@ fn log_swipe_summary(env: &mut Environment, touch: id, view: id) {
     let scroll_class: id = msg_class![env; UIScrollView class];
     let scroll = view != nil && msg![env; view isKindOfClass:scroll_class];
     log!(
-        "TOUCH-SWIPE #{}: {} {:?} scroll={} moves={} ({:.0}, {:.0}) -> ({:.0}, {:.0})",
+        "TOUCH-SWIPE #{}: {} {:?} scroll={} moves={} max_step={:.0} ({:.0}, {:.0}) -> ({:.0}, {:.0})",
         sequence,
         view_class,
         view,
         scroll,
         moves,
+        max_step,
         start_x,
         start_y,
         end_x,
@@ -218,6 +219,9 @@ pub(super) struct UITouchHostObject {
     scroll_view: id,
     /// How many Moved updates this touch has received. Diagnostics only.
     move_count: u32,
+    /// Largest single Moved step in points. Diagnostics only: a skipping drag
+    /// pad shows as a huge value next to a small drag.
+    max_step: f32,
 }
 
 const SCROLL_VIEW_DRAG_THRESHOLD: f32 = 6.0;
@@ -563,6 +567,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         start_location: CGPoint { x: 0.0, y: 0.0 },
         scroll_view: nil,
         move_count: 0,
+        max_step: 0.0,
     });
     // The guest allocation must cover the ivars (see `UITouchIvars`): guest
     // engines bit-copy the whole 0x40-byte object and message the copy.
@@ -1448,10 +1453,12 @@ fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>) {
             y: coords.1,
         };
         let view = touch_delivery_view(env, touch);
+        let mut step = 0.0f32;
         let moved = touch_ivars(env, touch, |v| {
             if v.location == location {
                 false
             } else {
+                step = (location.x - v.location.x).hypot(location.y - v.location.y);
                 v.previous_location = v.location;
                 v.location = location;
                 v.timestamp = timestamp;
@@ -1462,7 +1469,9 @@ fn handle_touches_move(env: &mut Environment, map: HashMap<FingerId, Coords>) {
         if !moved {
             continue;
         }
-        env.objc.borrow_mut::<UITouchHostObject>(touch).move_count += 1;
+        let host = env.objc.borrow_mut::<UITouchHostObject>(touch);
+        host.move_count += 1;
+        host.max_step = host.max_step.max(step);
 
         if let Entry::Vacant(e) = view_touches.entry(view) {
             let s: id = msg_class![env; NSMutableSet new];

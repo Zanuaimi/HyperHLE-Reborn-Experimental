@@ -484,6 +484,14 @@ Other options:
         change how much RAM the app thinks the device has: that still comes
         from the Device model.
 
+    --touch-move-merge=...
+        How many queued touch-move samples are folded into one touchesMoved:
+        delivery ("Touch move merge" in the graphical settings screen's Fixes
+        section). The default, 0, delivers every sample like iOS, so
+        drag pads (e.g. Gun Bros 2's shoot joypad) see every step instead of
+        one big jump. A number caps the folding per delivery; "all" folds a
+        whole burst into the newest position (the old behaviour).
+
     --quick-menu
         Show a pause button in the top-left corner of the screen while an app
         runs ("Quick menu" in the graphical settings screen's Emulation

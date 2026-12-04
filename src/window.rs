@@ -257,15 +257,21 @@ mod adaptive_vsync_tests {
     }
 }
 
-/// Folds directly following `TouchesMove` events into `map` (latest position
-/// per finger wins). UIKit coalesces moves of the same touch, and the guest
-/// only needs the newest position per run loop pass; dispatching every queued
-/// sample makes a backlog of stale moves that the guest plays back late.
+/// Folds up to `max` directly following `TouchesMove` events into `map`
+/// (latest position per finger wins). Real iOS delivers `touchesMoved:` once
+/// per touch scan (~60 Hz) and drag pads integrate the step between
+/// `previousLocation` and `location`, so folding a whole burst into one
+/// delivery makes the pad jump (Gun Bros 2's shoot joypad). `max` = 0 keeps
+/// every sample; `u32::MAX` is the old fold-everything behaviour. Set with
+/// `--touch-move-merge=`.
 fn merge_queued_touch_moves(
     queue: &mut VecDeque<Event>,
     mut map: HashMap<FingerId, Coords>,
+    max: u32,
 ) -> HashMap<FingerId, Coords> {
-    while let Some(Event::TouchesMove(_)) = queue.front() {
+    let mut folded = 0;
+    while folded < max && matches!(queue.front(), Some(Event::TouchesMove(_))) {
+        folded += 1;
         let Some(Event::TouchesMove(next)) = queue.pop_front() else {
             unreachable!()
         };
@@ -287,9 +293,35 @@ mod touch_move_merge_tests {
             Event::TouchesUp(HashMap::from([(f, (3.0, 3.0))])),
             Event::TouchesMove(HashMap::from([(f, (9.0, 9.0))])),
         ]);
-        let merged = merge_queued_touch_moves(&mut q, HashMap::from([(f, (1.0, 1.0))]));
+        let merged = merge_queued_touch_moves(&mut q, HashMap::from([(f, (1.0, 1.0))]), u32::MAX);
         assert_eq!(merged[&f], (3.0, 3.0));
         assert_eq!(q.len(), 2);
+    }
+
+    /// A fast circular sweep (the Gun Bros 2 shoot pad): with the default cap
+    /// of 0 every sample must reach the guest, so no step is skipped.
+    /// iOS: apps move a dragged view by `locationInView:` minus
+    /// `previousLocationInView:` in each `touchesMoved:withEvent:`, so a
+    /// merged burst becomes one big step. Apple's "Event Handling Guide for
+    /// iOS", "Multitouch Events" (Listing 3-2, dragging a view), archived at
+    /// https://web.archive.org/web/2013/https://developer.apple.com/library/ios/documentation/EventHandling/Conceptual/EventHandlingiPhoneOS/multitouch_background/multitouch_background.html
+    #[test]
+    fn default_keeps_every_sample_of_a_sweep() {
+        let f = FingerId::Mouse;
+        let sample = |i: usize| {
+            let a = i as f32 * 0.1;
+            Event::TouchesMove(HashMap::from([(f, (a.cos(), a.sin()))]))
+        };
+        let mut q: VecDeque<Event> = (1..20).map(sample).collect();
+        let first = HashMap::from([(f, (0.0, 0.0))]);
+        let merged = merge_queued_touch_moves(&mut q, first.clone(), 0);
+        assert_eq!(merged, first);
+        assert_eq!(q.len(), 19);
+        // A cap folds at most that many samples per delivery.
+        let merged = merge_queued_touch_moves(&mut q, first, 4);
+        assert_eq!(q.len(), 15);
+        let (x, y) = merged[&f];
+        assert!(((y.atan2(x)) - 0.4).abs() < 1e-5);
     }
 }
 
@@ -1280,6 +1312,8 @@ pub struct Window {
     /// Separate queue for extremely high-priority events (e.g. app about to
     /// terminate).
     high_priority_event: Option<Event>,
+    /// See [merge_queued_touch_moves]; copied from the options on each poll.
+    touch_move_merge: u32,
     enable_event_polling: bool,
     #[cfg(target_os = "macos")]
     max_height: u32,
@@ -1720,6 +1754,7 @@ impl Window {
             last_polled: Instant::now() - Duration::from_secs(1),
             last_poll_dt: 0.0,
             high_priority_event: None,
+            touch_move_merge: 0,
             enable_event_polling: true,
             #[cfg(target_os = "macos")]
             max_height,
@@ -1940,6 +1975,7 @@ impl Window {
     }
 
     pub fn poll_for_events(&mut self, options: &Options) {
+        self.touch_move_merge = options.touch_move_merge;
         if !self.on_main_stack {
             log!("Warning: poll_for_events called off main stack, skipping");
             return;
@@ -2975,7 +3011,7 @@ impl Window {
             .or_else(|| self.event_queue.pop_front());
         match event {
             Some(Event::TouchesMove(map)) => Some(Event::TouchesMove(
-                merge_queued_touch_moves(&mut self.event_queue, map),
+                merge_queued_touch_moves(&mut self.event_queue, map, self.touch_move_merge),
             )),
             other => other,
         }

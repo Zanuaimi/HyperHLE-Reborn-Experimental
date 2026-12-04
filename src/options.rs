@@ -334,6 +334,10 @@ pub struct Options {
     /// RAM limiter, Cheat Engine) and an "Exit emulator" button that goes
     /// back to the app picker.
     pub quick_menu: bool,
+    /// `--touch-move-merge=N|all`: how many queued touch-move samples are
+    /// folded into each `touchesMoved:` delivery. 0 (default) delivers every
+    /// sample like iOS; `u32::MAX` ("all") folds a whole burst into one.
+    pub touch_move_merge: u32,
     /// `--bind-buttons`: show the BlueStacks-style "Bind buttons" overlay. A
     /// button at the top centre of the screen opens a menu where on-screen
     /// controls can be placed and bound to gamepad buttons, so a pad button
@@ -604,6 +608,7 @@ impl Default for Options {
             preserve_aspect_ratio: false,
             trainer_disabled: true,
             quick_menu: false,
+            touch_move_merge: 0,
             bind_buttons: false,
             device_family: None,
             auto_device_family: false,
@@ -1138,6 +1143,14 @@ impl Options {
             self.trainer_disabled = true;
         } else if arg == "--trainer" {
             self.trainer_disabled = false;
+        } else if let Some(value) = arg.strip_prefix("--touch-move-merge=") {
+            self.touch_move_merge = if value == "all" {
+                u32::MAX
+            } else {
+                value.parse().map_err(|_| {
+                    "Invalid value for --touch-move-merge= (expected a number or all)".to_string()
+                })?
+            };
         } else if arg == "--quick-menu" {
             self.quick_menu = true;
         } else if arg == "--no-quick-menu" {
@@ -1496,6 +1509,17 @@ mod option_parsing_tests {
         assert_eq!(options.renderer_mode, RendererMode::Angle);
 
         assert!(options.parse_argument("--renderer-mode=vulkan").is_err());
+    }
+
+    #[test]
+    fn touch_move_merge_parses_numbers_and_all() {
+        let mut options = Options::default();
+        assert_eq!(options.touch_move_merge, 0);
+        assert!(options.parse_argument("--touch-move-merge=3").unwrap());
+        assert_eq!(options.touch_move_merge, 3);
+        assert!(options.parse_argument("--touch-move-merge=all").unwrap());
+        assert_eq!(options.touch_move_merge, u32::MAX);
+        assert!(options.parse_argument("--touch-move-merge=x").is_err());
     }
 
     #[test]
