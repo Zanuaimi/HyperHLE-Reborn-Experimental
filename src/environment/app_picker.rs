@@ -7347,20 +7347,6 @@ fn setup_settings(
             show_fps,
             true,
         ),
-        SettingsRow::Toggle(
-            "Trace GL errors",
-            "Logs where OpenGL errors occur. Diagnostic only: checking errors changes what the game receives from glGetError().",
-            "traceGLErrors:",
-            picker_settings.trace_gl_errors,
-            true,
-        ),
-        SettingsRow::Toggle(
-            "Trace GL draws",
-            "Logs draw state for debugging. May create large logs and cache up to 16 MiB.",
-            "traceGLDraws:",
-            picker_settings.trace_gl_draws,
-            true,
-        ),
         SettingsRow::Segmented(
             "Presentation mode",
             "Auto chooses a compatible path; Direct is faster; Readback is slower but can help broken drivers. Default: Auto.",
@@ -7404,13 +7390,6 @@ fn setup_settings(
             "Prints the current frame rate once per second. Default: Off.",
             "printFPS:",
             picker_settings.print_fps,
-            true,
-        ),
-        SettingsRow::Toggle(
-            "Error popups",
-            "Show error dialogs or log errors only. Default: Show.",
-            "popupErrors:",
-            picker_settings.popup_errors,
             true,
         ),
         SettingsRow::Segmented(
@@ -7602,6 +7581,32 @@ fn setup_settings(
                 "Tells the game that a local player is signed in. Online Game Center services are not provided.",
                 "gameCenterAuthenticated:",
                 picker_settings.game_center_authenticated,
+                true,
+            ),
+        ],
+    ));
+    sections.push((
+        "Debugging",
+        vec![
+            SettingsRow::Toggle(
+                "Error popups",
+                "Show error dialogs or log errors only. Default: Show.",
+                "popupErrors:",
+                picker_settings.popup_errors,
+                true,
+            ),
+            SettingsRow::Toggle(
+                "Trace GL errors",
+                "Logs where OpenGL errors occur. Diagnostic only: checking errors changes what the game receives from glGetError().",
+                "traceGLErrors:",
+                picker_settings.trace_gl_errors,
+                true,
+            ),
+            SettingsRow::Toggle(
+                "Trace GL draws",
+                "Logs draw state for debugging. May create large logs and cache up to 16 MiB.",
+                "traceGLDraws:",
+                picker_settings.trace_gl_draws,
                 true,
             ),
         ],

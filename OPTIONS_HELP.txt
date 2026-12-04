@@ -332,7 +332,7 @@ Debugging options:
 
     --error-popup
         Enables graphical error message boxes. This has no effect in headless
-        mode.
+        mode. Also available as "Error popups" in Settings > Debugging.
 
     --dump=...
         Dumps some information about app/emulator to dump file. Check
@@ -804,7 +804,7 @@ Other options:
         This option exists for debugging black-screen / wrong-render bugs
         and adds a glGetError() round-trip per call, so it should not be
         left on for normal use. Diagnostic only. Also available as "Trace GL
-        errors" in the app picker's Settings screen.
+        errors" in Settings > Debugging.
 
         It also saves a handful of presented frames as PNG files in
         touchHLE_dumps/ beside the log (frames 0, 60, 300, 600, 1200 and
@@ -821,8 +821,8 @@ Other options:
         up to 128 larger draws of each kind per GL context. Use this when
         `--trace-gl-errors` shows no errors but geometry still looks wrong.
         Diagnostic only; logs can be large and the vertex-buffer mirror is
-        capped at 16 MiB. Also available as "Trace GL draws" in the app
-        picker's Settings screen.
+        capped at 16 MiB. Also available as "Trace GL draws" in
+        Settings > Debugging.
 
         ANGLE is never used on some known-bad configurations regardless of
         this option: PowerVR BXM-8-256 (ANGLE startup crash) and Qualcomm
