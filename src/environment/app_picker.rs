@@ -594,8 +594,9 @@ struct AppPickerDelegateHostObject {
     show_lock_screen: Option<bool>,
     force_composition: Option<bool>,
     renderer_mode_tag: Option<i32>,
-    /// `Some(..)` only when the user just flipped the switch.
-    no_gles3: Option<bool>,
+    /// `Some(..)` only when the user just tapped a "GLES 3 mode" segment
+    /// (`Some(None)` is Off).
+    no_gles3: Option<Option<bool>>,
     fullscreen: Option<bool>,
     device_model_tag: Option<i32>,
     device_model_toggle: bool,
@@ -1493,6 +1494,15 @@ fn present_mode_short_name(mode: PresentMode) -> &'static str {
     }
 }
 
+/// "GLES 3 mode" segment: 0 Off (no argument), 1 No GLES3, 2 GLES3.
+fn gles3_selected_index(no_gles3: Option<bool>) -> usize {
+    match no_gles3 {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    }
+}
+
 fn vsync_selected_index(mode: VsyncMode) -> usize {
     match mode {
         VsyncMode::Auto => 0,
@@ -2286,10 +2296,9 @@ const CLASSES: ClassExports = objc_classes! {
         env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).renderer_mode_scroll_to = Some(position);
     }
 }
-- (())noGles3:(id)switch {
-    let switch_state: bool = msg![env; switch isSelected];
-    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).no_gles3 = Some(switch_state);
-}
+- (())gles3Default { env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).no_gles3 = Some(None); }
+- (())gles3Disabled { env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).no_gles3 = Some(Some(true)); }
+- (())gles3Enabled { env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).no_gles3 = Some(Some(false)); }
 - (())overlayModeFull {
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).overlay_mode = Some(PerformanceOverlayMode::Full);
 }
@@ -2766,6 +2775,11 @@ fn app_picker_inner(
         env,
         &settings.vsync_buttons,
         vsync_selected_index(picker_settings.vsync),
+    );
+    update_segment_buttons(
+        env,
+        &settings.gles3_buttons,
+        gles3_selected_index(picker_settings.no_gles3),
     );
     update_segment_buttons(
         env,
@@ -3750,7 +3764,8 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
         } else if let Some(force_composition) = std::mem::take(&mut host_obj.force_composition) {
             picker_settings.force_composition = force_composition;
         } else if let Some(no_gles3) = std::mem::take(&mut host_obj.no_gles3) {
-            picker_settings.no_gles3 = Some(no_gles3);
+            picker_settings.no_gles3 = no_gles3;
+            update_segment_buttons(env, &settings.gles3_buttons, gles3_selected_index(no_gles3));
         } else if let Some(fullscreen) = std::mem::take(&mut host_obj.fullscreen) {
             picker_settings.fullscreen = fullscreen;
         }
@@ -3973,9 +3988,9 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
         picker_settings.fix_movie_player,
         picker_settings.fix_text,
     ));
-    if let Some(enabled) = picker_settings.no_gles3 {
-        option_args.push(quick_options_no_gles3_argument(enabled).to_string());
-    }
+    option_args.extend(
+        quick_options_no_gles3_argument(picker_settings.no_gles3).map(str::to_string),
+    );
     if let Some(enabled) = picker_settings.manual_ui_rotation {
         option_args.push(quick_options_manual_ui_rotation_argument(enabled).to_string());
     }
@@ -6892,6 +6907,7 @@ struct SettingsStuff {
     corruption_cooldown_buttons: Vec<id>,
     gles2_mode_buttons: Vec<id>,
     vsync_buttons: Vec<id>,
+    gles3_buttons: Vec<id>,
     present_mode_buttons: Vec<id>,
     texture_filter_buttons: Vec<id>,
     present_rotate_buttons: Vec<id>,
@@ -7255,12 +7271,10 @@ fn setup_settings(
             picker_settings.fix_movie_player.unwrap_or(false),
             true,
         ),
-        SettingsRow::Toggle(
-            "Use older graphics",
-            "Tells the game this device cannot run its newest graphics mode, so games that also include an older one use that instead. Try it if a game shows a black screen, missing objects or garbled colors.",
-            "noGles3:",
-            picker_settings.no_gles3.unwrap_or(false),
-            true,
+        SettingsRow::Segmented(
+            "GLES 3 mode",
+            "Which OpenGL ES version the game is told this device supports. Off: leave it to the game's built-in defaults. No GLES3: hide OpenGL ES 3.0 so a game that also ships an ES 2.0 mode uses that; try it for a black screen, missing objects or garbled colors. GLES3: force real ES 3.0 support on, overriding a built-in default that hides it.",
+            &[("Off", "gles3Default"), ("No GLES3", "gles3Disabled"), ("GLES3", "gles3Enabled")],
         ),
         SettingsRow::Toggle(
             "Fix text",
@@ -7488,24 +7502,6 @@ fn setup_settings(
             false,
         ),
     ];
-    input_rows.push(manual_value_row(
-        picker_settings,
-        MANUAL_DPAD_TOUCH,
-        "D-pad touch area".to_string(),
-        manual_screen_width,
-        manual_screen_height,
-        manual_value_enabled(MANUAL_DPAD_TOUCH, picker_settings),
-        false,
-    ));
-    input_rows.push(manual_value_row(
-        picker_settings,
-        MANUAL_STICK_TOUCH,
-        "Stick touch area".to_string(),
-        manual_screen_width,
-        manual_screen_height,
-        manual_value_enabled(MANUAL_STICK_TOUCH, picker_settings),
-        false,
-    ));
     sections.push(("INPUT", input_rows));
     sections.push((
         "CORRUPTION",
@@ -7644,6 +7640,7 @@ fn setup_settings(
     let mut corruption_cooldown_buttons = Vec::new();
     let mut gles2_mode_buttons = Vec::new();
     let mut vsync_buttons = Vec::new();
+    let mut gles3_buttons = Vec::new();
     let mut present_mode_buttons = Vec::new();
     let mut texture_filter_buttons = Vec::new();
     let mut present_rotate_buttons = Vec::new();
@@ -7756,6 +7753,7 @@ fn setup_settings(
                         "corruptionCooldownHalf" => corruption_cooldown_buttons = seg_buttons,
                         "gles2Off" => gles2_mode_buttons = seg_buttons,
                         "vsyncAuto" => vsync_buttons = seg_buttons,
+                        "gles3Default" => gles3_buttons = seg_buttons,
                         "presentModeAuto" => present_mode_buttons = seg_buttons,
                         "textureFilterDefault" => texture_filter_buttons = seg_buttons,
                         "presentRotateDefault" => present_rotate_buttons = seg_buttons,
@@ -8182,6 +8180,7 @@ fn setup_settings(
         corruption_cooldown_buttons,
         gles2_mode_buttons,
         vsync_buttons,
+        gles3_buttons,
         present_mode_buttons,
         texture_filter_buttons,
         present_rotate_buttons,
@@ -9010,6 +9009,11 @@ fn refresh_settings_controls(
     );
     update_segment_buttons(
         env,
+        &settings.gles3_buttons,
+        gles3_selected_index(picker_settings.no_gles3),
+    );
+    update_segment_buttons(
+        env,
         &settings.present_mode_buttons,
         present_mode_selected_index(picker_settings.present_mode),
     );
@@ -9455,14 +9459,11 @@ fn quick_options_rotation_fix_argument(enabled: bool) -> &'static str {
     }
 }
 
-/// `--no-gles3` pretends the GPU has no OpenGL ES 3.0 support; `--gles3`
-/// (the explicit "off" of the switch) restores the default.
-fn quick_options_no_gles3_argument(enabled: bool) -> &'static str {
-    if enabled {
-        "--no-gles3"
-    } else {
-        "--gles3"
-    }
+/// "GLES 3 mode": `--no-gles3` pretends the GPU has no OpenGL ES 3.0
+/// support, `--gles3` forces the default on. Off (`None`) passes no flag
+/// at all, so an options-file default for the app still applies.
+fn quick_options_no_gles3_argument(no_gles3: Option<bool>) -> Option<&'static str> {
+    no_gles3.map(|no| if no { "--no-gles3" } else { "--gles3" })
 }
 
 fn quick_options_fix_movie_player_argument(enabled: bool) -> &'static str {
@@ -9867,8 +9868,17 @@ mod quick_options_no_gles3_tests {
 
     #[test]
     fn switch_emits_explicit_arguments_both_ways() {
-        assert_eq!(quick_options_no_gles3_argument(true), "--no-gles3");
-        assert_eq!(quick_options_no_gles3_argument(false), "--gles3");
+        assert_eq!(quick_options_no_gles3_argument(Some(true)), Some("--no-gles3"));
+        assert_eq!(quick_options_no_gles3_argument(Some(false)), Some("--gles3"));
+        // Off: no flag at all.
+        assert_eq!(quick_options_no_gles3_argument(None), None);
+    }
+
+    #[test]
+    fn gles3_mode_segments_map_to_the_setting() {
+        assert_eq!(gles3_selected_index(None), 0);
+        assert_eq!(gles3_selected_index(Some(true)), 1);
+        assert_eq!(gles3_selected_index(Some(false)), 2);
     }
 
     #[test]

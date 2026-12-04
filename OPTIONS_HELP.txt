@@ -757,7 +757,9 @@ Other options:
         Pretend the GPU has no OpenGL ES 3.0 support, so apps that
         feature-test for it fall back to their older GLES renderer. ON means
         "no ES 3.0"; --gles3 restores the default (real driver support).
-        Also available as the "No GLES 3" switch in Settings > Graphics.
+        Also available as the "GLES 3 mode" setting (Off, No GLES3, GLES3) in
+        Settings > Fixes. Off passes neither flag, so a per-app default in
+        touchHLE_default_options.txt still applies.
 
         Apple only exposes ES 3.0 on A7-class GPUs and later (iPhone 5s,
         iPad Air), so on every earlier device the call

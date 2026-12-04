@@ -510,8 +510,8 @@ pub struct Options {
     /// Engines that ship both a 3.0 and an older renderer then take the older
     /// path instead of the 3.0 one.
     ///
-    /// Enable with `--no-gles3` (the "No GLES 3" switch in the app picker's
-    /// Settings > Graphics screen) or per-app via the options files.
+    /// Enable with `--no-gles3` (the "GLES 3 mode" setting in the app picker's
+    /// Settings > Fixes screen) or per-app via the options files.
     pub no_gles3: bool,
     pub network_access: bool,
     /// Report a local Game Center player as signed in, without providing
