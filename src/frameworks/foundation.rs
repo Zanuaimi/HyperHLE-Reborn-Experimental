@@ -1714,24 +1714,6 @@ fn NSStringFromRange(env: &mut Environment, range: NSRange) -> id {
     autorelease(env, string)
 }
 
-fn NSRangeFromString(env: &mut Environment, string: id) -> NSRange {
-    if string.is_null() {
-        return NSRange {
-            location: 0,
-            length: 0,
-        };
-    }
-    let text = ns_string::to_rust_string(env, string);
-    let mut fields = text
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|part| !part.is_empty())
-        .map(|part| part.parse::<NSUInteger>().unwrap_or(NSUInteger::MAX));
-    NSRange {
-        location: fields.next().unwrap_or_default(),
-        length: fields.next().unwrap_or_default(),
-    }
-}
-
 /// One integer of `NSRangeFromString`'s text: a run of digits, optionally
 /// signed. A run with no digits is not a number; one too long for `i64` is
 /// clamped, so the caller still gets a value instead of a zero in its place.
