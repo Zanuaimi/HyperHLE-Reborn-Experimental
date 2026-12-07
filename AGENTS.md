@@ -42,6 +42,55 @@ lines and indentation, and enough context to match once; set `replaceAll` only
 when every occurrence should change. Use `write` for new files or full rewrites,
 never shell redirection or `sed`. Run `git diff --check` after editing.
 
+## Agent working notes (from past sessions)
+
+Practical knowledge for agents starting work on the emulator, learned the
+hard way. These do not override the rules above.
+
+1. **Restricted sandbox means CI-only.** If your sandbox has no Rust
+   toolchain, few cores/RAM, or can only reach a few hosts, do not try to
+   build locally: push the branch and do everything (build, `cargo test`,
+   game runs, screenshots) in GitHub Actions. Poll with
+   `gh run view <id> --json status,conclusion,jobs`; a full diagnostic run
+   takes roughly 10–20 minutes.
+2. **Fetching CI results from a restricted sandbox.** `gh run download` and
+   `gh run view --log` fail (EOF) when the Actions artifact/log hosts are
+   unreachable from your network. Workaround: add a *temporary* step to the
+   diagnostic workflow that commits trimmed logs/screenshots back to the
+   branch with a `[skip ci]` message (which prevents a retrigger loop), then
+   `git pull`. That step needs `contents: write`. Revert the step and the
+   permission, and delete the scratch directories (`*-results/`,
+   `*-shots/`), before the PR is merged — scratch must never reach trunk.
+3. **Per-game diagnostic workflows are the convention.** See the existing
+   `*-diagnostic.yml` files in `.github/workflows/`: build the emulator,
+   download the game on the runner, run it (headless + virtual display),
+   run unit tests, run the full `cargo test` incl. TestApp, and upload
+   logs/screenshots with `upload-artifact`. Note their
+   `concurrency.cancel-in-progress`: pushing again cancels the run you are
+   waiting for, so do not stack pushes.
+4. **Code search specifics.** Old `gh` versions (e.g. 2.23) have no
+   `gh search code` subcommand; use `gh api 'search/code?q=...'` instead.
+   Upstream touchHLE for code search is `repo:touchHLE/touchHLE` — the
+   `hikari-no-yume/touchHLE` path returns zero hits.
+5. **Mobile launches go through their own workflows.** `android-emulator-launch.yml`
+   builds an x86_64 APK and drives it with `adb` in an Android emulator;
+   `ios-launch.yml` builds the simulator app, installs it in a booted simulator
+   and launches it. Both put a game in the app library and set
+   `HyperHLE_auto_launch.txt` (or `HYPERHLE_AUTO_LAUNCH`), which makes the picker
+   start that game without a tap. The Android APK is a device build, so it can
+   only run in an emulator, never on the host; `HYPERHLE_ANDROID_ABIS=x86_64`
+   *replaces* the ABI list, so that build does not also need the arm64 target.
+6. **Screenshots are the proof of progress.** Drive the game with
+   `dev-scripts/ai-tap-sequence.py --step "WAIT:X,Y"` (X/Y are fractions of
+   the window; `-` takes a screenshot without tapping) and read the
+   `step*.png`/`final.png` frames. FPS lines and "still alive" timeouts only
+   prove the emulator runs — they never prove the game reached its menu or
+   gameplay. Screenshots belong in workflow artifacts, not in the repo.
+7. **Style gates.** `//` comment lines wrap at 80 columns (lines containing
+   URLs are exempt), code at rustfmt's default 100.
+   `dev-scripts/lint.sh` enforces the comment check plus
+   `cargo clippy -- --deny warnings` and `cargo doc`.
+
 ## Where things live
 
 - `src/lib.rs` — `main()` and the module list; `src/environment.rs` —

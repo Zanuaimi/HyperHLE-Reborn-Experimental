@@ -52,6 +52,8 @@ int test_UITableViewCell_nib_controls(void);
 int test_ObjC_exception_catch_rethrow_cleanup(void);
 int test_ObjC_exception_nested_message_dispatch(void);
 int test_GLKViewController_render_loop(void);
+int test_CFHost_result_ownership(void);
+int test_CFBitVector_operations(void);
 
 @interface NSObject (PerformSelectorOnMainThreadTest)
 - (void)performSelectorOnMainThread:(SEL)selector
@@ -487,6 +489,59 @@ int test_view_backing_layer(void) {
   if ([[view layer] contentsScale] != 2)
     return -3;
   [view release];
+  return 0;
+}
+
+// Core Data: an inserted object is returned by later fetches, keeps the values
+// the guest set through KVC, and answers the attribute accessors Core Data
+// generates from the entity description.
+// https://developer.apple.com/documentation/coredata/nsmanagedobject
+int test_NSManagedObject_attribute_accessors(void) {
+  id model = [NSManagedObjectModel mergedModelFromBundles:nil];
+  if (model == nil)
+    return -1;
+  id coordinator = [[NSPersistentStoreCoordinator alloc]
+      initWithManagedObjectModel:model];
+  id context = [[NSManagedObjectContext alloc] init];
+  [context setPersistentStoreCoordinator:coordinator];
+
+  id object = [NSEntityDescription
+      insertNewObjectForEntityForName:@"SaveData"
+               inManagedObjectContext:context];
+  if (object == nil)
+    return -2;
+  // +insertNewObjectForEntityForName: inserts the object into the context.
+  id request = [NSFetchRequest fetchRequestWithEntityName:@"SaveData"];
+  NSUInteger count = [context countForFetchRequest:request error:NULL];
+  if (count != 1)
+    return -3;
+
+  [object setValue:@"42" forKey:@"guitarSkill"];
+  if (![[object valueForKey:@"guitarSkill"] isEqual:@"42"])
+    return -4;
+  // The generated accessor pair reads and writes the same storage as KVC.
+  [object setBassSkill:@"7"];
+  if (![[object valueForKey:@"bassSkill"] isEqual:@"7"])
+    return -5;
+  if (![[object guitarSkill] isEqual:@"42"])
+    return -6;
+  return 0;
+}
+
+// +[UIImage imageNamed:] answers nil for a name the bundle does not contain.
+// Guests use that nil as a loop terminator when walking numbered animation
+// frames, so returning a placeholder image made them allocate forever.
+// https://developer.apple.com/documentation/uikit/uiimage/imagenamed(_:)
+int test_UIImage_imageNamed_missing_returns_nil(void) {
+  // test_1x1_black_pixel.jpg ships inside TestApp.app itself.
+  UIImage *present = [UIImage imageNamed:@"test_1x1_black_pixel.jpg"];
+  if (present == nil)
+    return -1;
+  if ([UIImage imageNamed:@"HyperHLETestAppDefinitelyMissingAsset.png"] != nil)
+    return -2;
+  // The miss must not be cached as a hit either: a repeated lookup stays nil.
+  if ([UIImage imageNamed:@"HyperHLETestAppDefinitelyMissingAsset.png"] != nil)
+    return -3;
   return 0;
 }
 
@@ -6185,6 +6240,84 @@ int test_CFURLHasDirectoryPath() {
   return 0;
 }
 
+// https://developer.apple.com/documentation/foundation/nsunionrange(_:_:)
+// https://developer.apple.com/documentation/foundation/nsintersectionrange(_:_:)
+// https://developer.apple.com/documentation/foundation/nsrangefromstring(_:)
+extern NSRange NSUnionRange(NSRange, NSRange);
+extern NSRange NSIntersectionRange(NSRange, NSRange);
+extern NSString *NSStringFromRange(NSRange);
+extern NSRange NSRangeFromString(NSString *);
+
+int test_NSRange_functions(void) {
+  NSRange left = NSMakeRange(10, 5);
+  NSRange overlap = NSMakeRange(13, 5);
+  NSRange right = NSMakeRange(20, 3);
+  NSRange range = NSUnionRange(left, right);
+  if (range.location != 10 || range.length != 13)
+    return -1;
+  range = NSUnionRange(overlap, NSMakeRange(14, 1));
+  if (range.location != 13 || range.length != 5)
+    return -2;
+  range = NSIntersectionRange(left, overlap);
+  if (range.location != 13 || range.length != 2)
+    return -3;
+  if (NSIntersectionRange(left, right).length != 0 ||
+      NSIntersectionRange(left, NSMakeRange(15, 2)).length != 0)
+    return -4;
+  if (![NSStringFromRange(left) isEqualToString:@"{10, 5}"])
+    return -5;
+  range = NSRangeFromString(NSStringFromRange(left));
+  if (range.location != 10 || range.length != 5)
+    return -6;
+  range = NSRangeFromString(@"offset 23, length 45 (unused 67)");
+  if (range.location != 23 || range.length != 45)
+    return -7;
+  range = NSRangeFromString(@"offset 8");
+  if (range.location != 8 || range.length != 0)
+    return -8;
+  range = NSRangeFromString(@"no digits");
+  if (range.location != 0 || range.length != 0)
+    return -9;
+  return 0;
+}
+
+// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/timegm.3.html
+extern time_t timegm(struct tm *);
+
+int test_timegm_utc_conversion(void) {
+  const time_t samples[] = {INT32_MIN, -1, 0, 951782400, INT32_MAX};
+  for (unsigned i = 0; i < sizeof(samples) / sizeof(samples[0]); i++) {
+    struct tm date;
+    if (!gmtime_r(&samples[i], &date))
+      return -1;
+    int weekday = date.tm_wday;
+    int yearday = date.tm_yday;
+    date.tm_wday = -10;
+    date.tm_yday = -10;
+    date.tm_isdst = 1;
+    errno = 0;
+    if (timegm(&date) != samples[i] || errno != 0)
+      return -2;
+    if (date.tm_wday != weekday || date.tm_yday != yearday ||
+        date.tm_isdst != 0 || date.tm_gmtoff != 0 || !date.tm_zone ||
+        strcmp(date.tm_zone, "GMT") != 0)
+      return -3;
+  }
+
+  struct tm normalized = {.tm_year = 100, .tm_mon = 14,
+                          .tm_mday = 0, .tm_hour = 24};
+  if (timegm(&normalized) != 983404800 || normalized.tm_year != 101 ||
+      normalized.tm_mon != 2 || normalized.tm_mday != 1 ||
+      normalized.tm_hour != 0)
+    return -4;
+
+  struct tm outside = {.tm_year = INT_MAX, .tm_mon = INT_MAX, .tm_mday = 1};
+  errno = 0;
+  if (timegm(&outside) != (time_t)-1 || errno != EOVERFLOW)
+    return -5;
+  return 0;
+}
+
 int test_NSMutableString_deleteCharactersInRange() {
   NSAutoreleasePool *pool = [NSAutoreleasePool new];
   NSMutableString *str = [NSMutableString stringWithUTF8String:"abc"];
@@ -7531,6 +7664,8 @@ int test_pthread_static_tls(void);
 int test_pthread_dynamic_tls(void);
 int test_UIView_animation_default_delegate_selectors(void);
 int test_UIApplication_headless_orientation_and_idle_timer(void);
+int test_AudioFileStream_wave_pcm_and_openal_static_buffer(void);
+int test_NSManagedObject_attribute_accessors(void);
 // clang-format on
 
 int test_munmap_partial_mapping(void) {
@@ -7846,6 +7981,8 @@ struct {
     FUNC_DEF(test_inet_ntop),
     FUNC_DEF(test_inet_pton),
     FUNC_DEF(test_CFURL),
+    FUNC_DEF(test_CFHost_result_ownership),
+    FUNC_DEF(test_CFBitVector_operations),
     FUNC_DEF(test_CFNumberCompare_simple),
     FUNC_DEF(test_CFNumber_type_queries),
     FUNC_DEF(test_ObjC_exception_catch_rethrow_cleanup),
@@ -7855,6 +7992,8 @@ struct {
     FUNC_DEF(test_CGGeometry),
     FUNC_DEF(test_CFURLHasDirectoryPath),
     FUNC_DEF(test_CGImage_JPEG),
+    FUNC_DEF(test_NSRange_functions),
+    FUNC_DEF(test_timegm_utc_conversion),
     FUNC_DEF(test_NSMutableString_deleteCharactersInRange),
     FUNC_DEF(test_NSString_stringByReplacingOccurrencesOfString),
     FUNC_DEF(test_NSString_stringByReplacingOccurrencesOfString_options_range),
@@ -7909,6 +8048,8 @@ struct {
     FUNC_DEF(test_dlopen_handle_lifetime_and_constants),
     FUNC_DEF(test_core_surface_buffer),
     FUNC_DEF(test_view_backing_layer),
+    FUNC_DEF(test_UIImage_imageNamed_missing_returns_nil),
+    FUNC_DEF(test_NSManagedObject_attribute_accessors),
     FUNC_DEF(test_objc_dynamic_class_pair),
     FUNC_DEF(test_UIViewController_nib_name_selection),
     FUNC_DEF(test_UINavigationController_modal_layout),
@@ -7938,6 +8079,7 @@ struct {
     FUNC_DEF(test_libxml_xpath_document_and_namespace_nodes),
     FUNC_DEF(test_UIView_animation_default_delegate_selectors),
     FUNC_DEF(test_UIApplication_headless_orientation_and_idle_timer),
+    FUNC_DEF(test_AudioFileStream_wave_pcm_and_openal_static_buffer),
 };
 
 // The dispatch tests that used to live here are gone with the revert of
@@ -8589,6 +8731,254 @@ int test_UIApplication_headless_orientation_and_idle_timer(void) {
     [application release];
   }
   [pool drain];
+  return 0;
+}
+
+typedef void *TestAudioFileStreamID;
+typedef void (*TestAFSPropertyListenerProc)(void *inClientData,
+                                            TestAudioFileStreamID inStream,
+                                            uint32_t inPropertyID,
+                                            uint32_t *ioFlags);
+typedef void (*TestAFSPacketsProc)(void *inClientData,
+                                   uint32_t inNumberBytes,
+                                   uint32_t inNumberPackets,
+                                   const void *inInputData,
+                                   void *inPacketDescriptions);
+
+extern int32_t AudioFileStreamOpen(void *inClientData,
+                                   TestAFSPropertyListenerProc inPropProc,
+                                   TestAFSPacketsProc inPacketsProc,
+                                   uint32_t inFileTypeHint,
+                                   TestAudioFileStreamID *outStream);
+extern int32_t AudioFileStreamParseBytes(TestAudioFileStreamID inStream,
+                                         uint32_t inDataByteSize,
+                                         const void *inData,
+                                         uint32_t inFlags);
+extern int32_t AudioFileStreamGetProperty(TestAudioFileStreamID inStream,
+                                          uint32_t inPropertyID,
+                                          uint32_t *ioPropertyDataSize,
+                                          void *outPropertyData);
+extern int32_t AudioFileStreamClose(TestAudioFileStreamID inStream);
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+typedef void (*TestALBufferDataStaticProc)(int32_t bid, int32_t format,
+                                           const void *data, int32_t size,
+                                           int32_t freq);
+extern signed char alIsExtensionPresent(const char *extname);
+extern void *alcOpenDevice(const char *devicename);
+extern signed char alcCloseDevice(void *device);
+extern void *alcCreateContext(void *device, const int32_t *attrlist);
+extern signed char alcMakeContextCurrent(void *context);
+extern void alcDestroyContext(void *context);
+extern void *alcGetProcAddress(void *device, const char *funcname);
+extern void alGenBuffers(int32_t n, uint32_t *buffers);
+extern void alDeleteBuffers(int32_t n, const uint32_t *buffers);
+extern void alGetBufferi(uint32_t bid, int32_t param, int32_t *value);
+#endif
+
+struct TestAudioStreamBasicDescription {
+  double mSampleRate;
+  uint32_t mFormatID;
+  uint32_t mFormatFlags;
+  uint32_t mBytesPerPacket;
+  uint32_t mFramesPerPacket;
+  uint32_t mBytesPerFrame;
+  uint32_t mChannelsPerFrame;
+  uint32_t mBitsPerChannel;
+  uint32_t mReserved;
+};
+
+struct TestAFSProbe {
+  struct TestAudioStreamBasicDescription format;
+  uint32_t byteCount32;
+  uint32_t ready;
+  int propCalls;
+  int nullFlagsSeen;
+  const uint8_t *lastInputPtr;
+  uint32_t totalBytes;
+  uint32_t totalPackets;
+  int nonNullDescsSeen;
+  uint8_t copied[32];
+};
+
+static void test_afs_prop_listener(void *inClientData,
+                                   TestAudioFileStreamID inStream,
+                                   uint32_t inPropertyID,
+                                   uint32_t *ioFlags) {
+  struct TestAFSProbe *p = (struct TestAFSProbe *)inClientData;
+  p->propCalls++;
+  if (ioFlags == NULL) {
+    p->nullFlagsSeen = 1;
+    return;
+  }
+  // Dereference ioFlags to ensure host passes a valid guest pointer.
+  volatile uint32_t flagsVal = *ioFlags;
+  (void)flagsVal;
+
+  uint32_t sz = 0;
+  if (inPropertyID == 0x64666d74u) { // 'dfmt'
+    sz = sizeof(p->format);
+    AudioFileStreamGetProperty(inStream, inPropertyID, &sz, &p->format);
+  } else if (inPropertyID == 0x62636e74u) { // 'bcnt' into 4-byte UInt32
+    sz = sizeof(p->byteCount32);
+    AudioFileStreamGetProperty(inStream, inPropertyID, &sz, &p->byteCount32);
+  } else if (inPropertyID == 0x72656479u) { // 'redy'
+    sz = sizeof(p->ready);
+    AudioFileStreamGetProperty(inStream, inPropertyID, &sz, &p->ready);
+  }
+}
+
+static void test_afs_packets_listener(void *inClientData,
+                                      uint32_t inNumberBytes,
+                                      uint32_t inNumberPackets,
+                                      const void *inInputData,
+                                      void *inPacketDescriptions) {
+  struct TestAFSProbe *p = (struct TestAFSProbe *)inClientData;
+  p->lastInputPtr = (const uint8_t *)inInputData;
+  if (inPacketDescriptions != NULL) {
+    p->nonNullDescsSeen = 1;
+  }
+  if (p->totalBytes + inNumberBytes <= sizeof(p->copied)) {
+    memcpy(p->copied + p->totalBytes, inInputData, inNumberBytes);
+  }
+  p->totalBytes += inNumberBytes;
+  p->totalPackets += inNumberPackets;
+}
+
+static void build_test_wav(uint8_t *out, uint16_t bitsPerSample,
+                           uint32_t sampleRate, const uint8_t *pcm,
+                           uint32_t pcmLen) {
+  uint16_t channels = 1;
+  uint16_t blockAlign = (uint16_t)(channels * (bitsPerSample / 8));
+  uint32_t byteRate = sampleRate * blockAlign;
+  uint32_t riffLen = 36 + pcmLen;
+  uint32_t fmtLen = 16;
+  uint16_t pcmTag = 1;
+  memcpy(out + 0, "RIFF", 4);
+  memcpy(out + 4, &riffLen, 4);
+  memcpy(out + 8, "WAVEfmt ", 8);
+  memcpy(out + 16, &fmtLen, 4);
+  memcpy(out + 20, &pcmTag, 2);
+  memcpy(out + 22, &channels, 2);
+  memcpy(out + 24, &sampleRate, 4);
+  memcpy(out + 28, &byteRate, 4);
+  memcpy(out + 32, &blockAlign, 2);
+  memcpy(out + 34, &bitsPerSample, 2);
+  memcpy(out + 36, "data", 4);
+  memcpy(out + 40, &pcmLen, 4);
+  memcpy(out + 44, pcm, pcmLen);
+}
+
+// Exercises AudioFileStream RIFF WAVE LPCM parsing (one-shot zero-copy and
+// multi-chunk streaming), 40-byte Float64 ASBD layout, ioFlags pointer ABI,
+// and OpenAL's AL_EXT_STATIC_BUFFER extension query.
+// https://developer.apple.com/documentation/audiotoolbox/audio_file_stream_services
+int test_AudioFileStream_wave_pcm_and_openal_static_buffer(void) {
+  if (sizeof(struct TestAudioStreamBasicDescription) != 40)
+    return -1;
+
+  // 1. One-shot 16-bit 22050 Hz mono WAVE (Gameloft SoundDataParser pattern).
+  const uint8_t pcm16[8] = {0xa8, 0xfe, 0x1b, 0xf2, 0xf6, 0xf5, 0x29, 0xfd};
+  uint8_t wav16[44 + 8];
+  build_test_wav(wav16, 16, 22050, pcm16, sizeof(pcm16));
+
+  struct TestAFSProbe probe1;
+  memset(&probe1, 0, sizeof(probe1));
+  TestAudioFileStreamID stream1 = NULL;
+  if (AudioFileStreamOpen(&probe1, test_afs_prop_listener,
+                          test_afs_packets_listener, 0, &stream1) != 0 ||
+      stream1 == NULL)
+    return -2;
+  if (AudioFileStreamParseBytes(stream1, sizeof(wav16), wav16, 0) != 0)
+    return -3;
+  if (probe1.nullFlagsSeen || probe1.nonNullDescsSeen || probe1.ready != 1)
+    return -4;
+  // kAudioFormatLinearPCM = 'lpcm' (0x6c70636d), SignedInteger|Packed = 0xc.
+  if (probe1.format.mSampleRate != 22050.0 ||
+      probe1.format.mFormatID != 0x6c70636du ||
+      probe1.format.mFormatFlags != 0x0cu ||
+      probe1.format.mBytesPerPacket != 2 ||
+      probe1.format.mFramesPerPacket != 1 ||
+      probe1.format.mBytesPerFrame != 2 ||
+      probe1.format.mChannelsPerFrame != 1 ||
+      probe1.format.mBitsPerChannel != 16)
+    return -5;
+  if (probe1.byteCount32 != 8 || probe1.totalBytes != 8 ||
+      probe1.totalPackets != 4 || memcmp(probe1.copied, pcm16, 8) != 0)
+    return -6;
+  // Zero-copy contract: inInputData remains valid even after Close because it
+  // points into the caller's wav16 buffer (or survives until Close).
+  if (probe1.lastInputPtr == NULL ||
+      memcmp(probe1.lastInputPtr, pcm16, 8) != 0)
+    return -7;
+  AudioFileStreamClose(stream1);
+  if (probe1.lastInputPtr == wav16 + 44 &&
+      memcmp(probe1.lastInputPtr, pcm16, 8) != 0)
+    return -8;
+
+  // 2. Multi-chunk 8-bit 16000 Hz mono WAVE (unsigned Packed = 0x8).
+  const uint8_t pcm8[6] = {0x90, 0x70, 0xa0, 0x60, 0xb0, 0x50};
+  uint8_t wav8[44 + 6];
+  build_test_wav(wav8, 8, 16000, pcm8, sizeof(pcm8));
+
+  struct TestAFSProbe probe2;
+  memset(&probe2, 0, sizeof(probe2));
+  TestAudioFileStreamID stream2 = NULL;
+  if (AudioFileStreamOpen(&probe2, test_afs_prop_listener,
+                          test_afs_packets_listener, 0, &stream2) != 0)
+    return -9;
+  if (AudioFileStreamParseBytes(stream2, 20, wav8, 0) != 0)
+    return -10;
+  if (probe2.totalBytes != 0)
+    return -11;
+  if (AudioFileStreamParseBytes(stream2, 27, wav8 + 20, 0) != 0)
+    return -12;
+  if (probe2.format.mSampleRate != 16000.0 ||
+      probe2.format.mFormatFlags != 0x08u || probe2.totalBytes != 3)
+    return -13;
+  // Chunked guest buffer must remain valid and non-zero until Close.
+  if (probe2.lastInputPtr == NULL ||
+      memcmp(probe2.lastInputPtr, pcm8, 3) != 0)
+    return -14;
+  if (AudioFileStreamParseBytes(stream2, 3, wav8 + 47, 0) != 0)
+    return -15;
+  if (probe2.totalBytes != 6 || probe2.totalPackets != 6 ||
+      memcmp(probe2.copied, pcm8, 6) != 0)
+    return -16;
+  AudioFileStreamClose(stream2);
+
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+  if (alIsExtensionPresent("AL_EXT_STATIC_BUFFER") != 1)
+    return -17;
+  if (alIsExtensionPresent("AL_EXT_DOES_NOT_EXIST") != 0)
+    return -18;
+  TestALBufferDataStaticProc bufDataStatic =
+      (TestALBufferDataStaticProc)alcGetProcAddress(NULL, "alBufferDataStatic");
+  if (bufDataStatic == NULL)
+    return -19;
+  void *alDev = alcOpenDevice(NULL);
+  if (alDev != NULL) {
+    void *alCtx = alcCreateContext(alDev, NULL);
+    if (alCtx == NULL || alcMakeContextCurrent(alCtx) == 0)
+      return -20;
+    if (alIsExtensionPresent("AL_EXT_STATIC_BUFFER") != 1)
+      return -21;
+    uint32_t alBuf = 0;
+    alGenBuffers(1, &alBuf);
+    // AL_FORMAT_MONO16 = 0x1101, AL_FREQUENCY = 0x2001, AL_SIZE = 0x2004
+    bufDataStatic((int32_t)alBuf, 0x1101, pcm16, sizeof(pcm16), 22050);
+    int32_t bufSize = 0;
+    int32_t bufFreq = 0;
+    alGetBufferi(alBuf, 0x2004, &bufSize);
+    alGetBufferi(alBuf, 0x2001, &bufFreq);
+    alDeleteBuffers(1, &alBuf);
+    alcMakeContextCurrent(NULL);
+    alcDestroyContext(alCtx);
+    alcCloseDevice(alDev);
+    if (bufSize != (int32_t)sizeof(pcm16) || bufFreq != 22050)
+      return -22;
+  }
+#endif
+
   return 0;
 }
 // clang-format on

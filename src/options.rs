@@ -547,7 +547,8 @@ pub struct Options {
     pub verbose_gles: bool,
     /// Select the host OpenGL ES renderer on Android. ANGLE is the default;
     /// native GLES can be selected for compatibility with vendor-driver quirks.
-    /// Ignored on other platforms.
+    /// Ignored on other platforms. ANGLE is never loaded on PowerVR GPUs
+    /// (every model) or on Adreno 610; the native driver is always used there.
     pub renderer_mode: RendererMode,
     /// After a `glTexImage2D(level=0, …)` upload, if the bound texture's
     /// `GL_TEXTURE_MIN_FILTER` is still the ES 1.1 default

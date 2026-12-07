@@ -12,3 +12,4 @@ pub mod socket;
 pub mod timeb;
 pub mod utsname;
 pub mod wait;
+pub mod xattr;

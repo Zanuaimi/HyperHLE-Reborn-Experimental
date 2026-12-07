@@ -92,6 +92,60 @@ struct NSManagedObjectHostObject {
 }
 impl HostObject for NSManagedObjectHostObject {}
 
+/// Whether `object` is one of our `NSManagedObject`s. Used by the message
+/// dispatch fallback to give managed objects their generated attribute
+/// accessors.
+pub fn is_managed_object(env: &mut crate::Environment, object: id) -> bool {
+    if object == nil {
+        return false;
+    }
+    env.objc
+        .get_host_object(object)
+        .map(|host| host.as_any().is::<NSManagedObjectHostObject>())
+        .unwrap_or(false)
+}
+
+/// Split a Core Data attribute accessor into its key and whether it is a
+/// setter. `-setGuitarSkill:` maps to `guitarSkill` (Core Data lowercases the
+/// first letter, as KVC does), `-guitarSkill` maps to `guitarSkill`.
+pub fn attribute_key_for_accessor(selector_name: &str) -> Option<(String, bool)> {
+    if let Some(rest) = selector_name.strip_prefix("set") {
+        if let Some(name) = rest.strip_suffix(':') {
+            if !name.is_empty() {
+                let mut chars = name.chars();
+                let first = chars.next().unwrap();
+                return Some((format!("{}{}", first.to_lowercase(), chars.as_str()), true));
+            }
+        }
+        return None;
+    }
+    // Plain getter: no colons, not an obviously non-KVC selector.
+    if selector_name.is_empty()
+        || selector_name.contains(':')
+        || selector_name == "entity"
+        || selector_name == "description"
+        || selector_name == "debugDescription"
+    {
+        return None;
+    }
+    Some((selector_name.to_owned(), false))
+}
+
+/// The value stored for `key` on a managed object, or `nil`.
+pub fn attribute_object(env: &mut crate::Environment, object: id, key: &str) -> id {
+    env.objc
+        .borrow::<NSManagedObjectHostObject>(object)
+        .values
+        .get(key)
+        .copied()
+        .unwrap_or(nil)
+}
+
+/// Same path as `-setValue:forKey:`, so dirty tracking and retains match.
+pub fn set_attribute_object(env: &mut crate::Environment, object: id, key: &str, value: id) {
+    runtime::set_value(env, object, key, value);
+}
+
 // MARK: - NSEntityDescription
 
 #[derive(Default)]

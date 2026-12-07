@@ -50,6 +50,10 @@ pub const UIUserInterfaceIdiomPad: UIUserInterfaceIdiom = 1;
 #[derive(Default)]
 pub struct State {
     current_device: Option<id>,
+    /// `-orientation` last reported in headless mode. A real device remembers
+    /// the orientation it is held in, so a headless session does too instead
+    /// of panicking on the missing window.
+    headless_orientation: Option<UIDeviceOrientation>,
     battery_monitoring_enabled: bool,
     proximity_monitoring_enabled: bool,
     generates_device_orientation_notifications: bool,
@@ -147,6 +151,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     // ULTRAHLE_MINIONJUMP_DEVICE_ORIENTATION_END
 
+    if env.window.is_none() {
+        return env
+            .framework_state
+            .uikit
+            .ui_device
+            .headless_orientation
+            .unwrap_or(UIDeviceOrientationPortrait);
+    }
+
     match env.window().current_rotation() {
         DeviceOrientation::Portrait      => UIDeviceOrientationPortrait,
         DeviceOrientation::PortraitUpsideDown => UIDeviceOrientationPortraitUpsideDown,
@@ -156,6 +169,21 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())setOrientation:(UIDeviceOrientation)orientation {
+    if env.window.is_none() {
+        // Headless: no window to rotate, but remember the orientation so
+        // `-orientation` stays consistent with what the app just set.
+        if matches!(
+            orientation,
+            UIDeviceOrientationPortrait
+                | UIDeviceOrientationPortraitUpsideDown
+                | UIDeviceOrientationLandscapeLeft
+                | UIDeviceOrientationLandscapeRight
+        ) {
+            env.framework_state.uikit.ui_device.headless_orientation =
+                Some(orientation);
+        }
+        return;
+    }
     env.window_mut().rotate_device(match orientation {
         UIDeviceOrientationPortrait      => DeviceOrientation::Portrait,
         UIDeviceOrientationPortraitUpsideDown => DeviceOrientation::PortraitUpsideDown,
@@ -184,7 +212,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     // ULTRAHLE_MINIONJUMP_MODEL_END
 
-    let family = env.window().device_family();
+    let family = env.device_family();
     let model = if family.is_ipad() {
         "iPad"
     } else if family.is_ipod_touch() {
@@ -207,7 +235,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     // ULTRAHLE_MINIONJUMP_NAME_END
 
-    let family = env.window().device_family();
+    let family = env.device_family();
     let name = if family.is_ipad() {
         "iPad"
     } else if family.is_ipod_touch() {
@@ -289,7 +317,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     // ULTRAHLE_MINIONJUMP_IDIOM_END
 
-    if env.window().device_family().is_ipad() {
+    if env.device_family().is_ipad() {
         UIUserInterfaceIdiomPad
     } else {
         UIUserInterfaceIdiomPhone
@@ -361,7 +389,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     // This must agree with sysctl/uname: apps with device whitelists (e.g.
     // BioShock) check the model through UIDevice categories like this one
     // and refuse to start the engine if they see an unsupported device.
-    let machine_name = env.window().device_family().machine_name();
+    let machine_name = env.device_family().machine_name();
     ns_string::get_static_str(env, machine_name)
 }
 
@@ -375,7 +403,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     // ULTRAHLE_MINIONJUMP_HWMODEL_END
 
-    let machine_name = env.window().device_family().machine_name();
+    let machine_name = env.device_family().machine_name();
     ns_string::get_static_str(env, machine_name)
 }
 

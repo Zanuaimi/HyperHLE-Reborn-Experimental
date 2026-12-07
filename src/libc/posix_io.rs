@@ -71,6 +71,20 @@ impl State {
             .and_then(|file_or_none| file_or_none.as_ref())
             .map(|file_obj| &file_obj.file)
     }
+
+    /// The guest path an open file descriptor was opened with (the same
+    /// one `fcntl(fd, F_GETPATH)` reports), or `None` for stdio, for a
+    /// closed descriptor and for descriptors that are not files in the
+    /// guest file system (pipes, sockets).
+    pub fn path_for_fd(&self, fd: FileDescriptor) -> Option<&str> {
+        if fd < NORMAL_FILENO_BASE {
+            return None;
+        }
+        self.files
+            .get(fd_to_file_idx(fd))
+            .and_then(|file_or_none| file_or_none.as_ref())
+            .and_then(|file_obj| file_obj.path.as_deref())
+    }
 }
 
 /// A single byte-range advisory lock recorded against a file descriptor.
@@ -697,6 +711,17 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
             actual_path_string,
             flags,
             res
+        );
+    } else if crate::env_flag_cached!("TOUCHHLE_TRACE_OPEN_FAILED") && res == -1 {
+        let thread = env.current_thread;
+        let errno = crate::libc::errno::get_errno(env);
+        log!(
+            "OPEN-FAIL-DIAG t={} req={:?} resolved={:?} flags={:#x} errno={}",
+            thread,
+            path_string,
+            actual_path_string,
+            flags,
+            errno
         );
     }
     if res != -1 && (flags & O_SHLOCK) != 0 {
