@@ -16,6 +16,10 @@ Changes are categorised as follows:
 
 ## NEXT
 
+Usability:
+
+- Software Update (Android) has a Nightly/Stable channel row below Learn More. Nightly builds are published per platform to the `trunk-latest` prerelease on every push to trunk; Stable releases are manual only and need every build and the macOS tests to pass. The default is the channel of the installed build.
+
 Compatibility:
 
 - Blockheads can save a world again. Saving builds a property list in memory, but `NSPropertyListSerialization` only had the file-based writer, so `+dataWithPropertyList:format:options:error:` fell through to an unimplemented selector, the save aborted with `DataSaveException`, and the next launch showed no saved worlds. It now writes the XML or binary format the caller asks for and reports `NSPropertyListWriteInvalidError` through the error out-parameter, and `NSMutableIndexSet` can enumerate its indexes for a block, which the save path also needed.

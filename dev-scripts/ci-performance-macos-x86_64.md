@@ -5,9 +5,12 @@ Every other job finishes in 6–13 minutes; this one takes 24–39. Because
 `publish-hyperhle-release` needs *all* build jobs, its duration was the whole
 workflow's duration.
 
-**Since 2026-10-27 the leg is opt-in** (`build_macos_x86_64`, a
-`workflow_dispatch` input defaulting to `false`, resolved by the `plan-macos`
-job): Intel Macs are rare, and the runner it needs is the scarcest one, so a
+**Update (nightly/stable channels): the leg is always built again** — the
+`build_macos_x86_64` input and `plan-macos` job are gone, and `test-macos` is
+mandatory for a stable release (advisory via `run_macos_tests` otherwise).
+The text below is the 2026-10-27 history, when the leg was opt-in
+(`build_macos_x86_64`, a `workflow_dispatch` input defaulting to `false`,
+resolved by the `plan-macos` job): Intel Macs are rare, and the runner it needs is the scarcest one, so a
 run no longer pays for it unless the DMG is wanted. Everything below still
 describes that leg and still applies whenever it is enabled — the measurements
 are what the per-target environment and the phase 3a setting are justified by —
