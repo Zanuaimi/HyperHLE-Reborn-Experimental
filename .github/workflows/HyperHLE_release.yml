@@ -232,7 +232,7 @@ jobs:
       CMAKE_BUILD_PARALLEL_LEVEL: "2"
 
     steps:
-      - name: Checkout touchHLE
+      - name: Checkout HyperHLE
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
           submodules: recursive
@@ -264,8 +264,7 @@ jobs:
         with:
           cmakeVersion: "~3.29.0"
 
-      # TestApp is built with LLVM 12 against the common-3.0 SDK, as in
-      # touchHLE's CI. These steps were removed in 49d9d48e.
+      # TestApp is built with LLVM 12 against the common-3.0 SDK.
       - name: Try to get cached copy of LLVM
         id: cache-llvm
         uses: actions/cache@3edfce9056124e459a23f683a21433670d47daca
