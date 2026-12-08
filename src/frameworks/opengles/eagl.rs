@@ -4351,14 +4351,8 @@ unsafe fn present_renderbuffer(
             "TOUCHHLE_DISABLE_PRESENT_ROTATION=1: presenting EAGL renderbuffer without texture rotation"
         );
         crate::matrix::Matrix::<2>::identity()
-    } else if needs_autorotation_compensation {
-        env.window
-            .as_mut()
-            .unwrap()
-            .rotation_matrix()
-            .multiply(&crate::matrix::Matrix::z_rotation(std::f32::consts::PI))
     } else {
-        env.window.as_mut().unwrap().rotation_matrix()
+        env.window().rotation_matrix()
     };
     // Fixed present-rotation override: `--present-rotate=N` (per-app via the
     // default options file) or the live TOUCHHLE_PRESENT_ROTATE env var wins
@@ -4396,11 +4390,7 @@ unsafe fn present_renderbuffer(
         static GEOM_LOGGED: std::sync::Once = std::sync::Once::new();
         GEOM_LOGGED.call_once(|| {
             log!(
-                "PRESENT-GEOM viewport={:?} device_family_ipad={} orientation={:?} needs_autorot={} layer_rotation={}",
-                viewport,
-                device_family.is_ipad(),
-                device_orientation,
-                needs_autorotation_compensation,
+                "PRESENT-GEOM viewport={viewport:?} orientation={device_orientation:?} layer_rotation={}",
                 options.layer_rotation
             );
         });

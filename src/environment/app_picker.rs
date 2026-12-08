@@ -9569,12 +9569,11 @@ fn quick_options_fix_text_argument(enabled: bool) -> &'static str {
         "--no-fix-text"
     }
 }
-/// Launch arguments for the compatibility fix switches (rotation, movie
-/// player, text). An untouched
-/// switch (`None`) emits nothing; a flipped switch emits an explicit
-/// `--rotation-fix` / `--no-rotation-fix` or `--fix-movie-player` /
-/// `--no-fix-movie-player`. The app's bundled defaults in
-/// touchHLE_default_options.txt are still applied afterwards and win.
+
+/// Launch arguments for the compatibility fix switches. An untouched switch
+/// (`None`) emits nothing: `--no-rotation-fix` / `--no-fix-movie-player` /
+/// `--no-fix-text` are explicit overrides that would cancel the app-specific
+/// defaults in HyperHLE_default_options.txt (GTA III needs two of them).
 fn quick_options_fix_arguments(
     rotation_fix: Option<bool>,
     fix_movie_player: Option<bool>,

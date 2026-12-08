@@ -67,14 +67,21 @@ def download(game, temp, log):
         if source is None:
             source = truckers_url()
         ipa = temp / "game.ipa"
-        cmd = ["curl", "-fLsS", "--retry", "2", "--retry-max-time", "360",
-               "--connect-timeout", "15", "--max-time", "360", "--output", str(ipa),
-               "--write-out", "HTTP %{http_code}, %{size_download} bytes\n", source]
+        download_seconds = str(game.get("download_seconds", 360))
+        if game.get("parallel_download") and shutil.which("aria2c"):
+            cmd = ["timeout", download_seconds, "aria2c", "--dir", str(temp), "--out", ipa.name,
+                   "--max-connection-per-server=6", "--split=6", "--min-split-size=16M",
+                   "--timeout=30", "--max-tries=3", "--file-allocation=none", source]
+        else:
+            cmd = ["curl", "-fLsS", "--retry", "2", "--retry-max-time", download_seconds,
+                   "--connect-timeout", "15", "--max-time", download_seconds, "--output", str(ipa),
+                   "--write-out", "HTTP %{http_code}, %{size_download} bytes\n", source]
         result = subprocess.run(cmd, stdout=log, stderr=log)
         if result.returncode:
             log.flush()
             details = Path(log.name).read_text(errors="replace").strip().splitlines()[-2:]
-            raise ValueError(f"Download failed (curl {result.returncode}; {' '.join(details)})")
+            downloader = "aria2c" if cmd[0] == "timeout" else "curl"
+            raise ValueError(f"Download failed ({downloader} {result.returncode}; {' '.join(details)})")
     if not zipfile.is_zipfile(ipa):
         raise ValueError("Download did not produce an IPA ZIP")
     with ipa.open("rb") as handle:
@@ -150,7 +157,7 @@ def describe_frames(out):
 
 def observe(game, ipa, out, temp, result):
     emulator = ROOT / "emulator"
-    exe = str(emulator / "touchHLE")
+    exe = str(emulator / "HyperHLE")
     headless = temp / "headless"
     shutil.copytree(emulator, headless)
     env = dict(os.environ, ALSOFT_DRIVERS="null", LIBGL_ALWAYS_SOFTWARE="1",
@@ -160,7 +167,7 @@ def observe(game, ipa, out, temp, result):
     env.pop("GH_TOKEN", None)
     display = ["xvfb-run", "-a", "-s", "-screen 0 1280x960x24"]
     result["headless_exit"] = run_logged(
-        [*display, "timeout", "--kill-after=5s", "30s", str(headless / "touchHLE"),
+        [*display, "timeout", "--kill-after=5s", "30s", str(headless / "HyperHLE"),
          str(ipa), "--headless", "--no-error-popup", "--print-fps"],
         out / "headless.log", cwd=headless, env=env,
     )

@@ -663,63 +663,6 @@ impl Environment {
         }
         crate::mem::reset_null_write_probes();
 
-        // Certain apps need to launch in a non-portrait orientation, and this
-        // should be handled before creating the window because handling of
-        // window rotation after-the-fact is somewhat glitchy.
-        // This also ensures the splash screen is correctly oriented.
-        //
-        // Only force a non-portrait orientation when the app explicitly
-        // does NOT advertise portrait support. Storyboard apps (and any
-        // other modern UIKit binary) routinely declare every orientation
-        // they can run in via `UISupportedInterfaceOrientations`, and
-        // picking the first non-portrait entry would force them into
-        // landscape even when portrait is perfectly fine. Apple's own
-        // launch logic uses portrait by default whenever it's listed, so
-        // mirror that.
-        let portrait_supported = bundle
-            .supported_interface_orientations()
-            .contains(&"UIInterfaceOrientationPortrait");
-        if options.initial_orientation == window::DeviceOrientation::Portrait && !portrait_supported
-        {
-            if let Some(&non_portrait_orientation) = bundle
-                .supported_interface_orientations()
-                .iter()
-                .find(|&&o| o != "UIInterfaceOrientationPortrait")
-            {
-                // TODO: Overwriting the options might not be ideal; do we need
-                //       to distinguish this kind of orientation change from
-                //       others?
-                options.initial_orientation = match non_portrait_orientation {
-                    // UIInterfaceOrientation values are flipped relative to
-                    // (UI)DeviceOrientation values (content has to rotate in
-                    // the opposite direction to how the device rotates).
-                    "UIInterfaceOrientationLandscapeLeft" => {
-                        window::DeviceOrientation::LandscapeRight
-                    }
-                    "UIInterfaceOrientationLandscapeRight" => {
-                        window::DeviceOrientation::LandscapeLeft
-                    }
-                    // This appears to be an older way set the orientation.
-                    // From testing, it seems to correspond to left.
-                    "UIInterfaceOrientationLandscape" => window::DeviceOrientation::LandscapeLeft,
-
-                    // ДОБАВЛЯЕМ СЮДА ПРИВЯЗКУ К ОБЫЧНОМУ ПОРТРЕТУ:
-                    "UIInterfaceOrientationPortraitUpsideDown" => {
-                        window::DeviceOrientation::Portrait
-                    }
-
-                    other => {
-                        log!(
-                            "Warning: Unsupported startup orientation: {:?}; defaulting to Portrait.",
-                            other
-                        );
-                        window::DeviceOrientation::Portrait
-                    }
-                };
-                log!("App needs non-portrait user interface orientation {:?}, applying device orientation {:?}.", non_portrait_orientation, options.initial_orientation);
-            }
-        }
-
         let device_family_override = options.device_family;
         // `--device-family=auto`: when the user hasn't pinned a specific family,
         // probe the host display and pick the closest-matching emulated device.
@@ -801,6 +744,13 @@ impl Environment {
         log!("{:?} device family is chosen.", device_family);
         options.device_family = Some(device_family);
 
+        // Resolve the device-specific plist before creating the splash window
+        // or starting the guest. Preserve explicit emulator launch overrides.
+        if options.initial_orientation == window::DeviceOrientation::Portrait {
+            options.initial_orientation = bundle.initial_interface_orientation(device_family);
+        }
+        log_dbg!("Initial virtual device pose: {:?}", options.initial_orientation);
+
         // Read the executable before constructing the Mach-O image below;
         // this lets us reuse the bytes instead of reading the file twice.
         let executable_path = bundle.executable_path();
@@ -826,8 +776,8 @@ impl Environment {
                 None
             } else {
                 bundle
-                    .launch_image_path(&fs, device_family)
-                    .and_then(|path| {
+                    .launch_image_path(&fs, device_family, options.initial_orientation)
+                    .and_then(|(path, orientation_specific)| {
                         let res = fs
                             .read(path)
                             .map_err(|_| "Could not read launch image file".to_string())
@@ -838,7 +788,7 @@ impl Environment {
                         if let Err(ref e) = res {
                             log!("Warning: {}", e);
                         };
-                        res.ok()
+                        res.ok().map(|image| (image, orientation_specific))
                     })
             };
             Some(Box::new(window::Window::new(
