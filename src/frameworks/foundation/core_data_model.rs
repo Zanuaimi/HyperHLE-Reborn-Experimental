@@ -336,6 +336,17 @@ mod tests {
         bytes
     }
 
+    // The model TestApp's Core Data test merges from its main bundle.
+    #[test]
+    fn test_app_model_fixture_parses() {
+        let bytes = include_bytes!("../../../tests/TestApp.app/TestModel.mom");
+        let entities = parse(bytes).unwrap();
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0].name, "SaveData");
+        let names: Vec<_> = entities[0].attributes.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["guitarSkill", "bassSkill"]);
+    }
+
     #[test]
     fn compiled_model_resolves_entity_and_date_string_attributes() {
         let entities = parse(&archive(false)).unwrap();
