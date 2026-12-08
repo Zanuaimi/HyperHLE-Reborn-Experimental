@@ -3854,7 +3854,9 @@ impl Window {
         let image = self.splash_image.as_ref().unwrap();
         let (image_width, image_height) = image.dimensions();
 
-        // Turn the launch image only when its shape disagrees with the window.
+        // A launch image the bundle marked as orientation-specific is never
+        // turned. Otherwise, turn it only when its shape disagrees with the
+        // window.
         // A landscape image in a landscape window is already the right way up,
         // and turning it would show the splash a quarter turn away from the
         // app; a portrait image in a landscape window needs the quarter turn.
