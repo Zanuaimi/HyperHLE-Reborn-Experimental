@@ -1,8 +1,9 @@
 #!/bin/sh
 # Decide whether to publish a HyperHLE release and which vMAJOR.MINOR.PATCH tag
-# to use. A release is due every 6 commits on HEAD since the latest release
-# tag, or since the commit that introduced hyperhle release automation when no
-# tag exists yet.
+# to use. A release is published only on request (FORCE_HYPERHLE_RELEASE=true,
+# set by the manual "publish_hyperhle_release" run); pushes build nightlies
+# instead. The changelog runs from the latest release tag, or from the commit
+# that introduced hyperhle release automation when no tag exists yet.
 #
 # The second and third numbers count from 0 up to 12 and then carry into the
 # number before them: v1.0.12 is followed by v1.1.0, and v1.12.12 by v2.0.0.
@@ -11,7 +12,6 @@
 # after v1.0.121 is v1.1.0.
 set -eu
 
-RELEASE_EVERY=6
 # Highest value of the second and third numbers; the first is unbounded.
 VERSION_PART_MAX=12
 WORKFLOW_MARKER="dev-scripts/hyperhle-should-release.sh"
@@ -49,35 +49,20 @@ fi
 
 version="v${major}.${minor}.${patch}"
 
-if [ "${FORCE_HYPERHLE_RELEASE:-}" = "true" ]; then
+if [ "${FORCE_HYPERHLE_RELEASE:-}" = "true" ] &&
+    ! git rev-parse "refs/tags/${version}" >/dev/null 2>&1; then
     should_release=true
-elif [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
-    # Manual "Build HyperHLE" runs must never publish files to Releases;
-    # they only produce build artifacts.
-    should_release=false
-elif [ "$commits_since" -lt "$RELEASE_EVERY" ]; then
-    should_release=false
-elif git rev-parse "refs/tags/${version}" >/dev/null 2>&1; then
-    should_release=false
 else
-    should_release=true
+    should_release=false
 fi
 
+changelog_from=""
 if [ "$should_release" = true ]; then
-    if [ "${FORCE_HYPERHLE_RELEASE:-}" = "true" ]; then
-        # Manual release: publish script uses git log -n 6 (see changelog_limit).
-        changelog_from=""
-        changelog_limit=6
-    elif [ -n "$latest_tag" ]; then
+    if [ -n "$latest_tag" ]; then
         changelog_from="$latest_tag"
     elif [ -n "${baseline:-}" ]; then
         changelog_from="$baseline"
-    else
-        changelog_from=""
     fi
-else
-    changelog_from=""
-    changelog_limit=""
 fi
 
 if [ "${GITHUB_OUTPUT:-}" != "" ]; then
@@ -86,12 +71,10 @@ if [ "${GITHUB_OUTPUT:-}" != "" ]; then
         echo "version=${version}"
         echo "commits_since=${commits_since}"
         echo "changelog_from=${changelog_from}"
-        echo "changelog_limit=${changelog_limit:-}"
     } >>"$GITHUB_OUTPUT"
 else
     echo "should_release=${should_release}"
     echo "version=${version}"
     echo "commits_since=${commits_since}"
     echo "changelog_from=${changelog_from}"
-    echo "changelog_limit=${changelog_limit:-}"
 fi

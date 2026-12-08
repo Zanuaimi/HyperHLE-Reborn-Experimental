@@ -17,7 +17,7 @@ on:
         type: boolean
         default: false
       run_macos_tests:
-        description: Run the Rust unit tests and TestApp on macOS (test-macos). Advisory only, never blocks a release
+        description: Run the Rust unit tests and TestApp on macOS (test-macos). Advisory unless publishing a release, which always runs it and requires it to pass
         type: boolean
         default: false
   push:
@@ -233,14 +233,15 @@ jobs:
         run: ./dev-scripts/publish-nightly.sh macos-${{ matrix.arch }} HyperHLE_${{ matrix.target }}.dmg
 
   # Runs the Rust unit tests and the TestApp integration tests in parallel with
-  # the release builds. Opt-in via the `run_macos_tests` input and advisory:
-  # publishing does not wait for it. TestApp needs its own toolchain (LLVM 12 + common-3.0 SDK), which is
+  # the release builds. Opt-in via `run_macos_tests` and advisory, except for a
+  # stable release (`publish_hyperhle_release`): then it always runs and
+  # `publish-hyperhle-release` requires it to pass. TestApp needs its own toolchain (LLVM 12 + common-3.0 SDK), which is
   # why none of that lives in `build-osx` any more.
   test-macos:
-    # Opt-in (manual runs only) and advisory: a failure here does not fail the
-    # run, and `publish-hyperhle-release` does not depend on it.
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_macos_tests }}
-    continue-on-error: true
+    # Manual runs only. A failure is tolerated unless a release is being
+    # published; `continue-on-error` would otherwise report it as a success.
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_macos_tests || inputs.publish_hyperhle_release) }}
+    continue-on-error: ${{ !inputs.publish_hyperhle_release }}
     runs-on: macos-15-intel
     env:
       # See the comment in build-osx.
@@ -414,9 +415,15 @@ jobs:
           if-no-files-found: error
 
   build-android:
+    # Waits for check-hyperhle-release only to learn the version a release
+    # build will be tagged with, like build-ios and build-win.
+    needs: [check-hyperhle-release]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      HYPERHLE_VERSION: ${{ needs.check-hyperhle-release.outputs.should_release == 'true' && needs.check-hyperhle-release.outputs.version || '' }}
 
     steps:  
     - name: Checkout HyperHLE
@@ -918,7 +925,6 @@ jobs:
       should_release: ${{ steps.check.outputs.should_release }}
       version: ${{ steps.check.outputs.version }}
       changelog_from: ${{ steps.check.outputs.changelog_from }}
-      changelog_limit: ${{ steps.check.outputs.changelog_limit }}
     steps:
       - name: Checkout HyperHLE
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
@@ -932,11 +938,12 @@ jobs:
         run: ./dev-scripts/hyperhle-should-release.sh
 
   publish-hyperhle-release:
-    needs: [check-hyperhle-release, build-osx, build-linux, build-android, sign-android-release, build-win, build-ios]
+    needs: [check-hyperhle-release, test-macos, build-osx, build-linux, build-android, sign-android-release, build-win, build-ios]
     if: >-
       github.ref == 'refs/heads/trunk' &&
       needs.check-hyperhle-release.result == 'success' &&
       needs.check-hyperhle-release.outputs.should_release == 'true' &&
+      needs.test-macos.result == 'success' &&
       needs.build-osx.result == 'success' &&
       needs.build-linux.result == 'success' &&
       needs.build-android.result == 'success' &&
@@ -1011,7 +1018,6 @@ jobs:
           FORCE_HYPERHLE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_hyperhle_release && 'true' || '' }}
           VERSION: ${{ needs.check-hyperhle-release.outputs.version }}
           CHANGELOG_FROM: ${{ needs.check-hyperhle-release.outputs.changelog_from }}
-          CHANGELOG_LIMIT: ${{ needs.check-hyperhle-release.outputs.changelog_limit }}
         run: ./dev-scripts/package-hyperhle-release.sh "$VERSION" "$CHANGELOG_FROM"
       - name: Publish HyperHLE release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3

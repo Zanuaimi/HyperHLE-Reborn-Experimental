@@ -4,7 +4,6 @@ set -eu
 
 VERSION="$1"
 CHANGELOG_FROM="${2:-}"
-CHANGELOG_LIMIT="${CHANGELOG_LIMIT:-}"
 if [ -z "$VERSION" ]; then
     echo "Usage: $0 <version e.g. v1.0.0> [changelog_from_ref]" >&2
     exit 1
@@ -157,13 +156,8 @@ write_changelog() {
 
 {
     printf '%s\n\n' "HyperHLE ${VERSION}"
-    if [ "${FORCE_HYPERHLE_RELEASE:-}" = "true" ]; then
-        printf '%s\n\n' "_Manual release — changelog shows the latest 6 commits._"
-    fi
     printf '%s\n\n' "## Changelog"
-    if [ -n "$CHANGELOG_LIMIT" ]; then
-        write_changelog -n "$CHANGELOG_LIMIT" HEAD
-    elif [ -n "$CHANGELOG_FROM" ]; then
+    if [ -n "$CHANGELOG_FROM" ]; then
         write_changelog "${CHANGELOG_FROM}..HEAD"
     else
         printf '%s\n' "_No commit range available._"
