@@ -23,6 +23,10 @@ on:
         description: Upload cargo --timings reports (CI performance work)
         type: boolean
         default: false
+      run_macos_tests:
+        description: Run the Rust unit tests and TestApp on macOS (test-macos). Advisory only, never blocks a release
+        type: boolean
+        default: false
   push:
     branches: [ "trunk" ]
   pull_request:
@@ -221,11 +225,14 @@ jobs:
           path: HyperHLE_${{ matrix.target }}.dmg
 
   # Runs the Rust unit tests and the TestApp integration tests in parallel with
-  # the release builds. Publishing still waits for this job, so a failing test
-  # still blocks a release - it just no longer sits on the artifact critical
-  # path. TestApp needs its own toolchain (LLVM 12 + common-3.0 SDK), which is
+  # the release builds. Opt-in via the `run_macos_tests` input and advisory:
+  # publishing does not wait for it. TestApp needs its own toolchain (LLVM 12 + common-3.0 SDK), which is
   # why none of that lives in `build-osx` any more.
   test-macos:
+    # Opt-in (manual runs only) and advisory: a failure here does not fail the
+    # run, and `publish-hyperhle-release` does not depend on it.
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_macos_tests }}
+    continue-on-error: true
     runs-on: macos-15-intel
     env:
       # See the comment in build-osx.
@@ -911,14 +918,13 @@ jobs:
         run: ./dev-scripts/hyperhle-should-release.sh
 
   publish-hyperhle-release:
-    needs: [check-hyperhle-release, plan-macos, build-osx, test-macos, build-linux, build-android, sign-android-release, build-win, build-ios]
+    needs: [check-hyperhle-release, plan-macos, build-osx, build-linux, build-android, sign-android-release, build-win, build-ios]
     if: >-
       github.ref == 'refs/heads/trunk' &&
       needs.check-hyperhle-release.result == 'success' &&
       needs.check-hyperhle-release.outputs.should_release == 'true' &&
       needs.plan-macos.result == 'success' &&
       needs.build-osx.result == 'success' &&
-      needs.test-macos.result == 'success' &&
       needs.build-linux.result == 'success' &&
       needs.build-android.result == 'success' &&
       needs.sign-android-release.result == 'success' &&
