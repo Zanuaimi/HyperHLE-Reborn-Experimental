@@ -463,6 +463,18 @@ fn restore_anonymous_pages(mem: &Mem, addr: MutVoidPtr, len: GuestUSize) {
 #[cfg(not(unix))]
 fn restore_anonymous_pages(_mem: &Mem, _addr: MutVoidPtr, _len: GuestUSize) {}
 
+/// The host's page size, never below the guest's.
+fn host_page_size() -> GuestUSize {
+    #[cfg(unix)]
+    {
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if size > 0 {
+            return (size as GuestUSize).max(PAGE_SIZE);
+        }
+    }
+    PAGE_SIZE
+}
+
 /// Drop every aliased shared file mapping overlapping `[start, end)`.
 fn release_shared_pages(env: &mut Environment, start: GuestUSize, end: GuestUSize) {
     // Collect first: restoring needs `&mut env`, and the map is borrowed.
@@ -478,11 +490,23 @@ fn release_shared_pages(env: &mut Environment, start: GuestUSize, end: GuestUSiz
         .map(|(base, len)| (*base, *len))
         .collect();
     for (base, len) in overlapping {
-        env.libc_state.mmap.shared_files.remove(&base);
         let base = base.to_bits();
         let mapping_end = base.saturating_add(len);
-        let released_start = base.max(start);
-        let released_end = mapping_end.min(end);
+        // The host can only remap whole host pages, which are larger than the
+        // guest's 4 KiB pages on e.g. Apple Silicon. Restore the host pages
+        // fully inside the release and keep tracking the rest as file-backed,
+        // rather than dropping pages that are still aliased to the file.
+        // ponytail: a sub-host-page release leaves those pages file-backed.
+        let host_page = host_page_size();
+        let released_start = base.max(start).next_multiple_of(host_page);
+        let released_end = mapping_end.min(end) & !(host_page - 1);
+        if released_start >= released_end {
+            continue;
+        }
+        env.libc_state
+            .mmap
+            .shared_files
+            .remove(&MutVoidPtr::from_bits(base));
         restore_anonymous_pages(
             &env.mem,
             MutVoidPtr::from_bits(released_start),
@@ -1859,23 +1883,20 @@ mod shared_mapping_release_tests {
         let mut env = crate::environment::touch_test_environment();
         let base: MutVoidPtr = Ptr::from_bits(0x2000_0000);
         let mut allocations = HashMap::new();
+        // Remapping works in host pages, which can be larger than guest pages.
+        let unit = host_page_size();
         assert_eq!(
-            map_fixed_zeroed(&mut env.mem, &mut allocations, base, PAGE_SIZE * 3),
-            Ok((PAGE_SIZE * 3, true))
+            map_fixed_zeroed(&mut env.mem, &mut allocations, base, unit * 3),
+            Ok((unit * 3, true))
         );
-        env.mem
-            .bytes_at_mut(base.cast(), PAGE_SIZE * 3)
-            .fill(0xAB);
-        env.libc_state
-            .mmap
-            .shared_files
-            .insert(base, PAGE_SIZE * 3);
+        env.mem.bytes_at_mut(base.cast(), unit * 3).fill(0xAB);
+        env.libc_state.mmap.shared_files.insert(base, unit * 3);
 
-        let hole = base.to_bits() + PAGE_SIZE;
-        release_shared_pages(&mut env, hole, hole + PAGE_SIZE);
+        let hole = base.to_bits() + unit;
+        release_shared_pages(&mut env, hole, hole + unit);
 
-        let page = PAGE_SIZE as usize;
-        let bytes = env.mem.bytes_at(base.cast(), PAGE_SIZE * 3);
+        let page = unit as usize;
+        let bytes = env.mem.bytes_at(base.cast(), unit * 3);
         assert!(bytes[..page].iter().all(|&b| b == 0xAB));
         assert!(bytes[page..page * 2].iter().all(|&b| b == 0));
         assert!(bytes[page * 2..].iter().all(|&b| b == 0xAB));
