@@ -72,6 +72,8 @@ jobs:
           done
 
   build-osx:
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -224,6 +226,12 @@ jobs:
           name: ${{ matrix.artifact }}
           path: HyperHLE_${{ matrix.target }}.dmg
 
+      - name: Publish macOS nightly
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/trunk' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./dev-scripts/publish-nightly.sh macos-${{ matrix.arch }} HyperHLE_${{ matrix.target }}.dmg
+
   # Runs the Rust unit tests and the TestApp integration tests in parallel with
   # the release builds. Opt-in via the `run_macos_tests` input and advisory:
   # publishing does not wait for it. TestApp needs its own toolchain (LLVM 12 + common-3.0 SDK), which is
@@ -297,6 +305,8 @@ jobs:
         run: cargo test --target x86_64-apple-darwin
 
   build-linux:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     env:
       # GCC 15 defaults to C23; bundled SDL2 uses bool/true/false as identifiers.
@@ -381,6 +391,14 @@ jobs:
         with:
           name: HyperHLE_Linux_x86_64
           path: HyperHLE_linux_bundle/
+
+      - name: Publish Linux nightly
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/trunk' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf HyperHLE_linux_x86_64.tar.gz HyperHLE_linux_bundle
+          ./dev-scripts/publish-nightly.sh linux-x86_64 HyperHLE_linux_x86_64.tar.gz
 
       - name: Capture the SDL picker
         if: inputs.capture_interface
@@ -584,37 +602,15 @@ jobs:
         with:
           name: HyperHLE_Android_AArch64
           path: HyperHLE-Reborn.apk
-      - name: Publish trunk Android APK for in-app Software Update
+      - name: Publish Android nightly
         if: github.event_name == 'push' && github.ref == 'refs/heads/trunk'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          short_sha="$(git rev-parse --short=7 HEAD)"
-          notes_file="$(mktemp)"
-          {
-            printf 'HyperHLE trunk (%s)\n\n## Changelog\n\n' "$short_sha"
-            git log -n 6 --format='- `%h` **%an**: %s' HEAD
-          } > "$notes_file"
-          git tag -f trunk-latest HEAD
-          git push -f origin refs/tags/trunk-latest
-          if gh release view trunk-latest >/dev/null 2>&1; then
-            gh release edit trunk-latest \
-              --title "HyperHLE trunk ($short_sha)" \
-              --notes-file "$notes_file" \
-              --prerelease \
-              --latest=false
-            gh release upload trunk-latest HyperHLE-Reborn.apk --clobber
-          else
-            gh release create trunk-latest HyperHLE-Reborn.apk \
-              --target "$GITHUB_SHA" \
-              --title "HyperHLE trunk ($short_sha)" \
-              --notes-file "$notes_file" \
-              --prerelease \
-              --latest=false
-          fi
+        run: ./dev-scripts/publish-nightly.sh android HyperHLE-Reborn.apk
 
   build-ios:
+    permissions:
+      contents: write
     # The iOS app (platform/ios) and its packaging come from Applesauce
     # (https://github.com/johnny901901901/Applesauce). This builds the three
     # unsigned/fakesigned IPAs it ships and uploads each one on its own.
@@ -754,6 +750,15 @@ jobs:
           path: dist/HyperHLE-iOS-trollstore-permanent-jit.ipa
           archive: false
 
+      - name: Publish iOS nightly
+        if: ${{ matrix.sdk == 'iphoneos' && github.event_name == 'push' && github.ref == 'refs/heads/trunk' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for variant in unsigned trollstore trollstore-permanent-jit; do
+            ./dev-scripts/publish-nightly.sh "ios-$variant" "dist/HyperHLE-iOS-$variant.ipa"
+          done
+
       - name: Capture the native iOS host
         if: matrix.sdk == 'iphonesimulator'
         run: bash dev-scripts/interface/ios.sh ui-capture/ios
@@ -799,6 +804,8 @@ jobs:
           if-no-files-found: error
 
   build-win:
+    permissions:
+      contents: write
     # Like build-ios, this waits for check-hyperhle-release only to learn the
     # version a release build will be tagged with (for the installer), and
     # runs regardless.
@@ -894,6 +901,13 @@ jobs:
       with:
         path: HyperHLE_Windows_x86_64_Setup.exe
         archive: false
+
+    - name: Publish Windows nightly
+      if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/trunk' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: ./dev-scripts/publish-nightly.sh windows-x86_64 HyperHLE_Windows_x86_64_Setup.exe
 
   check-hyperhle-release:
     runs-on: ubuntu-latest
