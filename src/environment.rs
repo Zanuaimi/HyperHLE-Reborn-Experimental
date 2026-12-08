@@ -5707,6 +5707,7 @@ mod guest_symbol_lookup_tests {
             name: name.to_owned(),
             loaded_path: format!("/{name}"),
             linked_before_ios_4: false,
+            ios_sdk_major: None,
             dynamic_libraries: Vec::new(),
             run_paths: Vec::new(),
             slide: 0,

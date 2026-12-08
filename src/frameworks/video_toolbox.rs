@@ -70,10 +70,8 @@ fn VTDecompressionSessionDecodeFrameWithOutputHandler(
 }
 
 pub const FUNCTIONS: FunctionExports = &[
-    export_c_func!(VTDecompressionSessionDecodeFrame(_, _, _, _, _, _)),
-    export_c_func!(VTDecompressionSessionDecodeFrameWithOutputHandler(
-        _, _, _, _, _, _
-    )),
+    export_c_func!(VTDecompressionSessionDecodeFrame(_, _, _, _, _)),
+    export_c_func!(VTDecompressionSessionDecodeFrameWithOutputHandler(_, _, _, _, _)),
 ];
 
 pub const DYLIB: HostDylib = HostDylib {

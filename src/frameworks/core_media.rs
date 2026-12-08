@@ -722,13 +722,13 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CMVideoFormatDescriptionGetDimensions(_)),
     export_c_func!(CMSampleBufferGetFormatDescription(_)),
     export_c_func!(CMSampleBufferGetSampleTimingInfo(_, _, _)),
-    export_c_func!(CMSampleBufferCreateCopyWithNewTiming(_, _, _, _, _)),
+    export_c_func!(CMSampleBufferCreateCopyWithNewTiming(_, _, _, _)),
     export_c_func!(CMBlockBufferCreateWithMemoryBlock(
         _, _, _, _, _, _, _, _, _
     )),
     export_c_func!(CMFormatDescriptionGetMediaSubType(_)),
     export_c_func!(CMFormatDescriptionGetExtensions(_)),
-    export_c_func!(CMFormatDescriptionGetExtension(_, _, _)),
+    export_c_func!(CMFormatDescriptionGetExtension(_, _)),
     export_c_func!(CMFormatDescriptionEqual(_, _)),
     export_c_func!(CMAudioFormatDescriptionGetRichestDecodableFormat(_)),
     export_c_func!(CMVideoFormatDescriptionGetPresentationDimensions(

@@ -794,14 +794,6 @@ pub fn CGContextGetClipBoundingBox(env: &mut Environment, context: CGContextRef)
     }
 }
 
-/// `void CGContextEOClip(CGContextRef c)` — intersects the clip region with
-/// the current path using the even-odd rule. HyperHLE's context does not
-/// track a clip region (see `CGContextClip()`), so this is the same no-op.
-/// <https://developer.apple.com/documentation/coregraphics/1456173-cgcontexteoclip>
-fn CGContextEOClip(_env: &mut Environment, _context: CGContextRef) {
-    log_dbg!("CGContextEOClip: arbitrary path clipping is not implemented; ignoring.");
-}
-
 /// `void CGContextBeginTransparencyLayer(CGContextRef c, CFDictionaryRef auxInfo)`
 /// — starts a compositing group. The drawing target here is already an
 /// alpha-capable surface, so the layer is implemented as a saved graphics
@@ -850,10 +842,6 @@ fn CGContextResetClip(_env: &mut Environment, _context: CGContextRef) {
     log_dbg!("CGContextResetClip: stubbed");
 }
 
-/// `void CGContextClip(CGContextRef c)` — intersects the clipping region
-/// with the current path. The software rasteriser only implements the
-/// full-bounds clip (see [CGContextClipToRect]), so the path is ignored
-/// rather than losing the whole context.
 /// `void CGContextEOClip(CGContextRef c)` — like [CGContextClip] but using the
 /// even-odd winding rule. Since path clipping is not implemented, the winding
 /// rule makes no difference:
@@ -1660,7 +1648,6 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextDrawPath(_, _)),
     export_c_func!(CGContextFillPath(_)),
     export_c_func!(CGContextEOFillPath(_)),
-    export_c_func!(CGContextEOClip(_)),
     export_c_func!(CGContextBeginTransparencyLayer(_, _)),
     export_c_func!(CGContextBeginTransparencyLayerWithRect(_, _, _)),
     export_c_func!(CGContextEndTransparencyLayer(_)),
