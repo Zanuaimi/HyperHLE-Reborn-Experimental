@@ -4314,36 +4314,7 @@ unsafe fn present_renderbuffer(
 
     // Save these for when we need to draw the frame
     let viewport = env.window.as_mut().unwrap().viewport();
-    let device_family = env.window.as_mut().unwrap().device_family();
     let device_orientation = env.window.as_mut().unwrap().current_rotation();
-    // For iPad apps in a non-portrait orientation, the UIKit auto-rotation
-    // path (`UIWindow addSubview:` in ui_window.rs) applies a rotation
-    // transform to the rootViewController's view so that the app, which
-    // typically draws content "upright" inside the EAGL layer's portrait
-    // bounds, ends up rotated for landscape display when Core Animation
-    // composites it. touchHLE bypasses CA composition for EAGL apps that
-    // call `presentRenderbuffer:` directly, so we have to replicate that
-    // additional rotation here. Without it, iPad landscape games (e.g.
-    // Plants vs. Zombies HD) render upside-down. iPhone-only landscape
-    // games (e.g. Plants vs. Zombies, the iPhone version) typically rotate
-    // their drawing themselves, so we must NOT apply the extra rotation
-    // for them.
-    // By default, retain the legacy iPad/non-portrait heuristic. The opt-in
-    // `--rotation-fix` path trusts the measured `layer_rotation` instead and
-    // never adds a blind half turn: the layer tree already says which way the
-    // app turned its view, so a second guess can only be wrong.
-    //
-    // This is only a fallback: `layer_rotation` is the rotation Core Animation
-    // itself would apply, measured from the layer tree. An extra 180 degrees
-    // cannot stand in for it, because the tree can be rotated by a quarter turn
-    // (and the two answers differ by 90 degrees, not 0 or 180).
-    let rotation_compensation_trigger = !env.options.rotation_fix && device_family.is_ipad();
-    let needs_autorotation_compensation = rotation_compensation_trigger
-        && !matches!(
-            device_orientation,
-            crate::window::DeviceOrientation::Portrait
-        )
-        && options.layer_rotation == 0.0;
     // `TOUCHHLE_DISABLE_PRESENT_ROTATION` wins over everything so a
     // broken driver can be worked around without a rebuild.
     let mut window_rotation = if crate::env_flag_cached!("TOUCHHLE_DISABLE_PRESENT_ROTATION") {

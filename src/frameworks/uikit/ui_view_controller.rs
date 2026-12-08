@@ -433,13 +433,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     if new_view != nil {
         retain(env, new_view);
     }
-    // The window owns and sizes the controller's current view, so replacing
-    // the view (including replacing the placeholder after launch) has to swap
-    // it in the window's subviews and carry the rotation transform over.
-    // https://developer.apple.com/documentation/uikit/uiwindow/rootviewcontroller
-    if old_view != new_view {
-        super::ui_view::ui_window::replace_controller_root_view(env, this, old_view, new_view);
-    }
     if old_view != nil {
         release(env, old_view);
     }

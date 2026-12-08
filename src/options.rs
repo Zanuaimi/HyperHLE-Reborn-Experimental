@@ -479,9 +479,8 @@ pub struct Options {
     /// rotation turns the picture sideways; `--present-rotate=0` presents it
     /// as-is. `None` keeps the automatic behaviour.
     pub present_rotate: Option<u32>,
-    /// Trust the layer tree's measured autorotation instead of adding EAGL's
-    /// legacy 180-degree presentation compensation. Off by default to retain
-    /// the iPad/non-portrait heuristic; opt in with `--rotation-fix`.
+    /// Accepted for existing configurations; the EAGL presenter derives
+    /// orientation from the layer transform and the virtual display.
     pub rotation_fix: bool,
     /// Leave the root view in portrait coordinates for engines that rotate
     /// their OpenGL drawing and touch coordinates themselves.
