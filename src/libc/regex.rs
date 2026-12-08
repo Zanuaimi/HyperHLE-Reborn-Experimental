@@ -779,7 +779,7 @@ fn regcomp(env: &mut Environment, preg: MutPtr<u8>, pattern: ConstPtr<u8>, cflag
         store.map.insert(handle, Regex { node, icase, nsub });
         handle
     });
-    env.mem.bytes_at_mut(preg.cast(), REGEX_T_SIZE).fill(0);
+    env.mem.bytes_at_mut(preg, REGEX_T_SIZE).fill(0);
     env.mem.write((preg + OFF_MAGIC).cast::<u32>(), REGEX_MAGIC);
     env.mem.write((preg + OFF_NSUB).cast::<u64>(), nsub as u64);
     env.mem
@@ -862,7 +862,7 @@ fn regfree(env: &mut Environment, preg: MutPtr<u8>) {
     with_store(|store| {
         store.map.remove(&handle);
     });
-    env.mem.bytes_at_mut(preg.cast(), REGEX_T_SIZE).fill(0);
+    env.mem.bytes_at_mut(preg, REGEX_T_SIZE).fill(0);
 }
 
 fn error_message(errcode: i32) -> &'static str {
