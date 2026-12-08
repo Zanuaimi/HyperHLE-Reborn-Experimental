@@ -1682,6 +1682,9 @@ pub struct Window {
     gl_driver_description: String,
     host_framebuffer: u32,
     splash_image: Option<Image>,
+    /// Whether the selected launch image already targets the startup
+    /// orientation, so it must not be rotated again.
+    splash_image_is_orientation_specific: bool,
     device_family: DeviceFamily,
     device_orientation: DeviceOrientation,
     controller_ctx: sdl2::GameControllerSubsystem,
@@ -1771,7 +1774,7 @@ impl Window {
     pub fn new(
         title: &str,
         icon: Option<Image>,
-        launch_image: Option<Image>,
+        launch_image: Option<(Image, bool)>,
         options: &Options,
         is_app_picker: bool,
     ) -> Result<Window, String> {
@@ -1872,7 +1875,7 @@ impl Window {
     fn new_with_configured_driver(
         title: &str,
         icon: Option<Image>,
-        launch_image: Option<Image>,
+        launch_image: Option<(Image, bool)>,
         options: &Options,
     ) -> Result<Window, String> {
         let sdl_ctx = sdl2::init().map_err(|err| format!("SDL initialization failed: {}", err))?;
@@ -2079,7 +2082,9 @@ impl Window {
             size_for_orientation_from_size(portrait_screen_size, device_orientation, scale_hack),
         );
 
-        let splash_image = launch_image;
+        let (splash_image, splash_image_is_orientation_specific) = launch_image
+            .map(|(image, orientation_specific)| (Some(image), orientation_specific))
+            .unwrap_or((None, false));
 
         let mut window = Window {
             _sdl_ctx: sdl_ctx,
@@ -2126,6 +2131,7 @@ impl Window {
             gl_driver_description: String::new(),
             host_framebuffer: 0,
             splash_image,
+            splash_image_is_orientation_specific,
             device_family,
             device_orientation,
             controller_ctx,
@@ -3865,7 +3871,7 @@ impl Window {
                 self.device_orientation,
                 DeviceOrientation::PortraitUpsideDown
             );
-        let matrix = if already_upright {
+        let matrix = if self.splash_image_is_orientation_specific || already_upright {
             Matrix::y_flip()
         } else {
             self.rotation_matrix().multiply(&Matrix::y_flip())
