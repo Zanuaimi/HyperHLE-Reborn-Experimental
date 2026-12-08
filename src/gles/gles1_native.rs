@@ -15,9 +15,8 @@ use super::util::{
 };
 use super::GLESContext;
 use crate::window::{GLContext, GLVersion, Window};
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::marker::PhantomData;
-use std::sync::OnceLock;
 
 /// Hardcoded GPU identity strings matching the iPhone (2007) PowerVR MBX
 /// driver. The guest must never see the host desktop GPU, because games
@@ -62,20 +61,7 @@ pub struct GLES1NativeContext {
     /// system RAM at the end of a frame.
     discard_ext: bool,
     discard_ext_checked: bool,
-    /// Whether the host ES 1.1 driver advertises `GL_OES_matrix_palette`
-    /// (hardware vertex skinning). Checked together with `pvrtc_native` in
-    /// `make_current`, for the same reason: it needs a current context.
-    ///
-    /// Unlike PVRTC there is no software fallback here: palette skinning is a
-    /// pipeline feature, not a file format. So this flag exists to tell the
-    /// guest the truth, via `GLES::supports_matrix_palette`. When the host
-    /// lacks the extension (ANGLE's ES 1.1 front-end, the desktop GLES1
-    /// emulation layers, most mobile ES 1.1 drivers other than Adreno's),
-    /// the guest-visible extension string omits it and the game keeps using
-    /// its own skinning path, instead of submitting palette-skinned meshes
-    /// whose transforms are dropped and which therefore render black or
-    /// see-through.
-    palette_ext: bool,
+    matrix_palette: bool,
 }
 
 /// Texture parameters that only exist in OpenGL ES 2.0+ (or are otherwise
@@ -123,7 +109,7 @@ impl GLESContext for GLES1NativeContext {
             pvrtc_native_checked: false,
             discard_ext: false,
             discard_ext_checked: false,
-            palette_ext: false,
+            matrix_palette: false,
         })
     }
 
@@ -137,7 +123,7 @@ impl GLESContext for GLES1NativeContext {
                 pending_synthetic_error: std::cell::Cell::new(gles11::NO_ERROR),
                 pvrtc_native: self.pvrtc_native,
                 discard_ext: self.discard_ext,
-                palette_ext: self.palette_ext,
+                matrix_palette: self.matrix_palette,
             });
         }
 
@@ -158,7 +144,7 @@ impl GLESContext for GLES1NativeContext {
             self.pvrtc_native = has_extension("GL_IMG_texture_compression_pvrtc");
             self.discard_ext = has_extension("GL_EXT_discard_framebuffer");
             self.discard_ext_checked = true;
-            self.palette_ext = has_extension("GL_OES_matrix_palette");
+            self.matrix_palette = has_extension("GL_OES_matrix_palette") && palette_entry_points_loaded();
             self.pvrtc_native_checked = true;
             log!(
                 "GLES1Native: GL_IMG_texture_compression_pvrtc {} (PVRTC textures will \
@@ -177,12 +163,12 @@ impl GLESContext for GLES1NativeContext {
             log!(
                 "GLES1Native: GL_OES_matrix_palette {} (guest skinning will use \
                  {})",
-                if self.palette_ext {
+                if self.matrix_palette {
                     "advertised by host driver"
                 } else {
                     "NOT advertised by host driver"
                 },
-                if self.palette_ext {
+                if self.matrix_palette {
                     "the GPU palette path"
                 } else {
                     "the app's own skinning path, because the extension is \
@@ -195,7 +181,7 @@ impl GLESContext for GLES1NativeContext {
             pending_synthetic_error: std::cell::Cell::new(gles11::NO_ERROR),
             pvrtc_native: self.pvrtc_native,
             discard_ext: self.discard_ext,
-            palette_ext: self.palette_ext,
+            matrix_palette: self.matrix_palette,
         })
     }
 
@@ -210,7 +196,7 @@ impl GLESContext for GLES1NativeContext {
                 pending_synthetic_error: std::cell::Cell::new(gles11::NO_ERROR),
                 pvrtc_native: self.pvrtc_native,
                 discard_ext: self.discard_ext,
-                palette_ext: self.palette_ext,
+                matrix_palette: self.matrix_palette,
             });
         }
 
@@ -227,7 +213,7 @@ impl GLESContext for GLES1NativeContext {
             self.pvrtc_native = has_extension("GL_IMG_texture_compression_pvrtc");
             self.discard_ext = has_extension("GL_EXT_discard_framebuffer");
             self.discard_ext_checked = true;
-            self.palette_ext = has_extension("GL_OES_matrix_palette");
+            self.matrix_palette = has_extension("GL_OES_matrix_palette") && palette_entry_points_loaded();
             self.pvrtc_native_checked = true;
         }
         crate::gles::CurrentGLES::NativeES1(GLES1Native {
@@ -235,7 +221,7 @@ impl GLESContext for GLES1NativeContext {
             pending_synthetic_error: std::cell::Cell::new(gles11::NO_ERROR),
             pvrtc_native: self.pvrtc_native,
             discard_ext: self.discard_ext,
-            palette_ext: self.palette_ext,
+            matrix_palette: self.matrix_palette,
         })
     }
 }
@@ -286,6 +272,13 @@ fn log_matrix_palette_unsupported(profile: &'static str) {
     });
 }
 
+fn palette_entry_points_loaded() -> bool {
+    gles11::CurrentPaletteMatrixOES::is_loaded()
+        && gles11::LoadPaletteFromModelViewMatrixOES::is_loaded()
+        && gles11::MatrixIndexPointerOES::is_loaded()
+        && gles11::WeightPointerOES::is_loaded()
+}
+
 pub struct GLES1Native<'gl_ctx> {
     _gl_lifetime: PhantomData<&'gl_ctx ()>,
     /// Synthetic error queue for OpenGL ES 2.0 entry points that are not
@@ -307,10 +300,7 @@ pub struct GLES1Native<'gl_ctx> {
     /// Mirror of [`GLES1NativeContext::discard_ext`]; copied at make_current
     /// time so the per-call discard path doesn't have to re-query anything.
     discard_ext: bool,
-    /// Mirror of [`GLES1NativeContext::palette_ext`]; copied at make_current
-    /// time. Gates both the palette entry points below and
-    /// `GLES::supports_matrix_palette`.
-    palette_ext: bool,
+    matrix_palette: bool,
 }
 
 impl GLES for GLES1Native<'_> {
@@ -327,7 +317,7 @@ impl GLES for GLES1Native<'_> {
     }
 
     fn supports_matrix_palette(&self) -> bool {
-        self.palette_ext
+        self.matrix_palette
     }
 
     unsafe fn DiscardFramebufferEXT(
@@ -453,28 +443,7 @@ impl GLES for GLES1Native<'_> {
             gles11::VERSION => return POWERVR_VERSION.as_ptr() as *const GLubyte,
             _ => {}
         }
-        if name != gles11::EXTENSIONS {
-            return gles11::GetString(name);
-        }
-
-        static FILTERED_EXTS: OnceLock<Option<CString>> = OnceLock::new();
-        FILTERED_EXTS
-            .get_or_init(|| {
-                let original = c_string_from_gl(gles11::GetString(name));
-                if original.is_empty() {
-                    return None;
-                }
-                let filtered = original
-                    .split_whitespace()
-                    .filter(|extension| *extension != "GL_OES_matrix_palette")
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                CString::new(filtered).ok()
-            })
-            .as_ref()
-            .map_or(std::ptr::null(), |extensions| {
-                extensions.as_ptr() as *const GLubyte
-            })
+        gles11::GetString(name)
     }
 
     // Other state manipulation
@@ -735,7 +704,7 @@ impl GLES for GLES1Native<'_> {
     // nothing to forward to; see `supports_matrix_palette` for why the guest
     // must be told so rather than having these calls silently accepted.
     unsafe fn CurrentPaletteMatrixOES(&mut self, matrixpaletteindex: GLuint) {
-        if self.palette_ext {
+        if self.matrix_palette {
             gles11::CurrentPaletteMatrixOES(matrixpaletteindex);
         } else {
             log_matrix_palette_unsupported(self.diagnostic_profile());
@@ -743,7 +712,7 @@ impl GLES for GLES1Native<'_> {
     }
 
     unsafe fn LoadPaletteFromModelViewMatrixOES(&mut self) {
-        if self.palette_ext {
+        if self.matrix_palette {
             gles11::LoadPaletteFromModelViewMatrixOES();
         } else {
             log_matrix_palette_unsupported(self.diagnostic_profile());
@@ -757,7 +726,7 @@ impl GLES for GLES1Native<'_> {
         stride: GLsizei,
         pointer: *const GLvoid,
     ) {
-        if self.palette_ext {
+        if self.matrix_palette {
             gles11::MatrixIndexPointerOES(size, type_, stride, pointer);
         } else {
             log_matrix_palette_unsupported(self.diagnostic_profile());
@@ -771,7 +740,7 @@ impl GLES for GLES1Native<'_> {
         stride: GLsizei,
         pointer: *const GLvoid,
     ) {
-        if self.palette_ext {
+        if self.matrix_palette {
             gles11::WeightPointerOES(size, type_, stride, pointer);
         } else {
             log_matrix_palette_unsupported(self.diagnostic_profile());

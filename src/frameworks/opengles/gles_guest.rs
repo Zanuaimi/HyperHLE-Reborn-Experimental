@@ -830,10 +830,8 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
     //     resulting frames look torn / overlapped on screen.
     //
     // We therefore branch on the *currently-bound context's* API instead of
-    // hard-coding the ES 1.1 strings. The cache is keyed by
-    // `(api, matrix_palette, name)` because the profiles share the same
-    // `name` enum values, and because the ES 1.1 extension list depends on
-    // whether the active backend can honour `GL_OES_matrix_palette`.
+    // hard-coding the ES 1.1 strings. Different ES 1.1 backends may also
+    // expose different extensions.
     let Some(context) = *env
         .framework_state
         .opengles
@@ -843,14 +841,12 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
     };
     let api = env.objc.borrow::<EAGLContextHostObject>(context).api;
     let is_es2 = api >= 2;
-    let matrix_palette = with_ctx_and_mem(env, |gles, _mem| gles.supports_matrix_palette());
+    let matrix_palette = !is_es2
+        && name == gles11::EXTENSIONS
+        && with_ctx_and_mem(env, |gles, _mem| gles.supports_matrix_palette());
+    let cache_key = (api, name, matrix_palette);
 
-    if let Some(&str) = env
-        .framework_state
-        .opengles
-        .strings_cache
-        .get(&(api, matrix_palette, name))
-    {
+    if let Some(&str) = env.framework_state.opengles.strings_cache.get(&cache_key) {
         return str;
     }
 
@@ -874,14 +870,6 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
             gles11::VENDOR => b"Imagination Technologies",
             gles11::RENDERER => b"PowerVR MBXLite with VGPLite",
             gles11::VERSION => b"OpenGL ES-CM 1.1 (76)",
-            // GL_OES_matrix_palette is *not* in this base list: the real
-            // PowerVR SGX in the iPhone 3GS exposes it, but whether we can
-            // honour it depends on the active backend (see the
-            // `palette_suffix` splice below). Games such as LEGO
-            // Ninjago: Rise of the Snakes feature-test this string and use the
-            // palette path for skinned character meshes, so advertising an
-            // extension we drop on the floor leaves every skinned mesh
-            // mis-transformed.
             gles11::EXTENSIONS => b"GL_APPLE_texture_max_level GL_EXT_discard_framebuffer GL_EXT_texture_filter_anisotropic GL_EXT_texture_lod_bias GL_IMG_read_format GL_IMG_texture_compression_pvrtc GL_IMG_texture_format_BGRA8888 GL_OES_blend_subtract GL_OES_compressed_paletted_texture GL_OES_depth24 GL_OES_draw_texture GL_OES_framebuffer_object GL_OES_mapbuffer GL_OES_point_size_array GL_OES_point_sprite GL_OES_read_format GL_OES_rgb8_rgba8 GL_OES_texture_mirrored_repeat GL_OES_vertex_array_object ",
             _ => b"Unknown",
         }
@@ -918,26 +906,25 @@ fn glGetString(env: &mut Environment, name: GLenum) -> ConstPtr<GLubyte> {
     } else {
         b""
     };
-    let palette_suffix: &[u8] =
-        if !is_es2 && name == gles11::EXTENSIONS && matrix_palette {
-            b"GL_OES_matrix_palette "
-        } else {
-            b""
-        };
     if s == b"Unknown" {
         with_ctx_mem_and_shadow(env, |_gles, _mem, shadow| {
             shadow.record_error(gles11::INVALID_ENUM)
         });
         return Ptr::null();
     }
+    let palette_prefix: &[u8] = if matrix_palette {
+        b"GL_OES_matrix_palette "
+    } else {
+        b""
+    };
     let new_str = env
         .mem
-        .alloc_and_write_cstr(&[npot_prefix, s, palette_suffix].concat())
+        .alloc_and_write_cstr(&[npot_prefix, palette_prefix, s].concat())
         .cast_const();
     env.framework_state
         .opengles
         .strings_cache
-        .insert((api, matrix_palette, name), new_str);
+        .insert(cache_key, new_str);
     new_str
 }
 

@@ -4313,7 +4313,7 @@ unsafe fn present_renderbuffer(
     let trace_gl_errors = options.trace_gl_errors;
 
     // Save these for when we need to draw the frame
-    let viewport = env.window.as_mut().unwrap().viewport();
+    let viewport = env.window.as_mut().unwrap().gl_viewport();
     let device_orientation = env.window.as_mut().unwrap().current_rotation();
     // `TOUCHHLE_DISABLE_PRESENT_ROTATION` wins over everything so a
     // broken driver can be worked around without a rebuild.
