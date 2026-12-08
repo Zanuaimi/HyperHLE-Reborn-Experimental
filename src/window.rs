@@ -4157,9 +4157,9 @@ impl Window {
 
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-        // Fit the actual drawable in windowed mode too: the compositor may
-        // resize the window or give it more pixels than its logical size.
-        geometry::fit_viewport((app_width, app_height), drawable_size)
+            // Fit the actual drawable in windowed mode too: the compositor may
+            // resize the window or give it more pixels than its logical size.
+            geometry::fit_viewport((app_width, app_height), drawable_size)
         }
     }
 
