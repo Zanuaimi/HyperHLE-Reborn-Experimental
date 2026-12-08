@@ -47,6 +47,7 @@ pub mod notify;
 pub mod posix_io;
 pub mod pthread;
 pub mod pwd;
+pub mod regex;
 pub mod resolv;
 pub mod sched;
 pub mod semaphore;
@@ -58,9 +59,11 @@ pub mod stdlib;
 pub mod string;
 pub mod sys;
 pub mod sysctl;
+pub mod syslog;
 pub mod time;
 pub mod tlv;
 pub mod unistd;
+pub mod utime;
 pub mod uuid;
 pub mod wchar;
 
@@ -145,6 +148,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         pthread::rwlock::FUNCTIONS,
         pthread::thread::FUNCTIONS,
         pwd::FUNCTIONS,
+        regex::FUNCTIONS,
         resolv::FUNCTIONS,
         sched::FUNCTIONS,
         semaphore::FUNCTIONS,
@@ -165,9 +169,11 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         sys::wait::FUNCTIONS,
         sys::xattr::FUNCTIONS,
         sysctl::FUNCTIONS,
+        syslog::FUNCTIONS,
         time::FUNCTIONS,
         tlv::FUNCTIONS,
         unistd::FUNCTIONS,
+        utime::FUNCTIONS,
         uuid::FUNCTIONS,
         wchar::FUNCTIONS,
     ],

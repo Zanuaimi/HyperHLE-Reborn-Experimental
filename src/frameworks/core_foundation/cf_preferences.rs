@@ -321,6 +321,12 @@ fn CFPreferencesSetMultiple(
     }
 }
 
+/// `CFPreferencesSynchronize(applicationID, userName, hostName) -> Boolean`
+///
+/// Apple docs: For the specified domain, writes all pending changes to
+/// permanent storage and reads the latest preference data from permanent
+/// storage.  We route to `NSUserDefaults synchronize` which already does
+/// this for the current app.
 fn CFPreferencesSynchronize(
     env: &mut Environment,
     app_id: CFStringRef,
