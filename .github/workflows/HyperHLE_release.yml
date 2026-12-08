@@ -27,6 +27,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Baked into the binary so the in-app updater knows which channel it came from.
+  # Only a manual run that publishes a release is stable; `inputs` is empty on
+  # push and pull_request, which makes `&&` fall through to nightly.
+  HYPERHLE_RELEASE_CHANNEL: ${{ inputs.publish_hyperhle_release && 'stable' || 'nightly' }}
 
 permissions:
   contents: read

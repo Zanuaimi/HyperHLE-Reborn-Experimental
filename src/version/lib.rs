@@ -16,6 +16,17 @@ pub const GITHUB_SERVER_URL: Option<&str> = option_env!("GITHUB_SERVER_URL");
 pub const GITHUB_RUN_ID: Option<&str> = option_env!("GITHUB_RUN_ID");
 pub const GITHUB_REF_NAME: Option<&str> = option_env!("GITHUB_REF_NAME");
 pub const GITHUB_EVENT_NAME: Option<&str> = option_env!("GITHUB_EVENT_NAME");
+pub const GITHUB_RUN_NUMBER: Option<&str> = option_env!("GITHUB_RUN_NUMBER");
+
+/// Update channel this build was published to: `"nightly"` or `"stable"`.
+/// Set by the release workflow; `None` for local builds.
+pub const RELEASE_CHANNEL: Option<&str> = option_env!("HYPERHLE_RELEASE_CHANNEL");
+
+/// Run number of the workflow run that built this binary, which orders nightly
+/// builds. `None` outside GitHub Actions.
+pub fn run_number() -> Option<u64> {
+    GITHUB_RUN_NUMBER?.parse().ok()
+}
 
 pub fn branding() -> &'static str {
     if GITHUB_RUN_ID.is_none() {
