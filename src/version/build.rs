@@ -6,6 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn rerun_if_env_changed(name: &str) {
+    println!("cargo:rerun-if-env-changed={name}");
+}
+
 fn rerun_if_changed(path: &Path) {
     println!("cargo:rerun-if-changed={}", path.to_str().unwrap());
 }
@@ -19,6 +23,8 @@ pub fn main() {
     // title, etc). Always include the short commit hash so the exact build
     // is identifiable, e.g. "v1.0.35 (a1b2c3d)".
     let toml_version = std::env::var("CARGO_PKG_VERSION").unwrap();
+    rerun_if_env_changed("HYPERHLE_VERSION");
+    rerun_if_env_changed("HYPERHLE_RELEASE_CHANNEL");
 
     rerun_if_changed(&workspace_root.join(".git/HEAD"));
     rerun_if_changed(&workspace_root.join(".git/refs"));
@@ -48,15 +54,29 @@ pub fn main() {
     let commit_hash_for_label = commit_hash.as_deref().unwrap_or("git rev. unknown");
     std::fs::write(out_dir.join("commit_hash.txt"), commit_hash_for_label).unwrap();
 
-    // Sanity check: warn if the Cargo.toml version doesn't match the latest tag.
-    if let Some(tag) = git_output(&["describe", "--tags", "--abbrev=0"]) {
-        if tag
-            .strip_prefix('v')
-            .is_some_and(|v| !v.starts_with(&toml_version))
-        {
-            println!("cargo:warning=Cargo.toml version (v{toml_version}) is not a prefix of latest tag ({tag})!");
-        }
-    }
+    // Release versions come from tags, not Cargo.toml (which stays at 0.3.0):
+    // the version CI is about to tag, else the latest vMAJOR.MINOR.PATCH tag,
+    // else Cargo.toml. Android derives its versionCode from this, so a nightly
+    // shares the code of the stable it follows and the next stable is higher.
+    let is_release_tag =
+        |t: &str| t.strip_prefix('v').is_some_and(|v| {
+            v.split('.').count() == 3 && v.split('.').all(|p| p.parse::<u32>().is_ok())
+        });
+    let base_version = std::env::var("HYPERHLE_VERSION")
+        .ok()
+        .filter(|v| is_release_tag(v))
+        .or_else(|| {
+            git_output(&["tag", "-l", "v[0-9]*", "--sort=-v:refname"])?
+                .lines()
+                .find(|t| is_release_tag(t))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| format!("v{toml_version}"));
+    let channel = match std::env::var("HYPERHLE_RELEASE_CHANNEL").as_deref() {
+        Ok("nightly") => " nightly",
+        _ => "",
+    };
+    let toml_version = format!("{}{channel}", &base_version[1..]);
 
     let version = match &commit_hash {
         Some(hash) => {

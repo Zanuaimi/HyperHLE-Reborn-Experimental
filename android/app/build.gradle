@@ -66,8 +66,9 @@ def getTouchHLEVersionCode() {
         def part = i < parts.size() ? parts[i].replaceAll('[^0-9].*', '') : '0'
         code = code * 100 + (part.isEmpty() ? 0 : part as int)
     }
-    def runNumber = System.getenv('GITHUB_RUN_NUMBER')
-    return runNumber == null ? code : Math.max(code, 1000) + (runNumber as int)
+    // Nightlies share the code of the stable they follow (see build.rs), and
+    // Android installs an equal code over the other channel's APK.
+    return code
 }
 
 
