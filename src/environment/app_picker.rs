@@ -578,6 +578,7 @@ struct AppPickerDelegateHostObject {
     software_update_back: bool,
     software_update_action: bool,
     software_update_learn_more: bool,
+    software_update_channel: bool,
     scale_hack_default: bool,
     scale_hack1: bool,
     scale_hack2: bool,
@@ -2139,6 +2140,10 @@ const CLASSES: ClassExports = objc_classes! {
 - (())softwareUpdateAction {
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).software_update_action = true;
 }
+- (())softwareUpdateChannel {
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).software_update_channel = true;
+}
+
 - (())softwareUpdateLearnMore {
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).software_update_learn_more = true;
 }

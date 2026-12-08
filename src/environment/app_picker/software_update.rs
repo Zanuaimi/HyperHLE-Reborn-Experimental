@@ -4,10 +4,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 //! iOS 6-style "Software Update" screen inside Settings (Android).
-//! Checks the `trunk` branch of `Zanuaimi/HyperHLE-Reborn-Experimental` for a newer commit,
-//! displays the update card with release notes and a glossy progress bar,
-//! downloads the trunk APK (or extracts it from the Android release archive),
-//! and launches the Android package installer.
+//! Checks one GitHub release of `Zanuaimi/HyperHLE-Reborn-Experimental` for the selected
+//! channel (nightly: `trunk-latest`, stable: latest release), displays the update card with
+//! release notes and a glossy progress bar, downloads the APK (or extracts it from the Android
+//! release archive), and launches the Android package installer.
 
 use super::classic;
 use super::{
@@ -17,7 +17,9 @@ use super::{
 use crate::frameworks::core_graphics::{CGFloat, CGRect, CGSize};
 use crate::frameworks::foundation::ns_run_loop::run_run_loop_single_iteration;
 use crate::frameworks::foundation::ns_string;
-use crate::frameworks::uikit::ui_font::{UITextAlignmentCenter, UITextAlignmentLeft};
+use crate::frameworks::uikit::ui_font::{
+    UITextAlignmentCenter, UITextAlignmentLeft, UITextAlignmentRight,
+};
 use crate::frameworks::uikit::ui_view::ui_control::ui_button::UIButtonTypeCustom;
 use crate::frameworks::uikit::ui_view::ui_control::{
     UIControlEventTouchUpInside, UIControlStateNormal,
@@ -40,8 +42,154 @@ const CARD_SIDE_PADDING: CGFloat = 12.0;
 const ICON_BADGE_SIZE: CGFloat = 60.0;
 const HEADER_TEXT_X: CGFloat = 84.0;
 const LEARN_MORE_ROW_HEIGHT: CGFloat = 42.0;
+const CHANNEL_ROW_HEIGHT: CGFloat = 42.0;
+const CHANNEL_FILE: &str = "HyperHLE_update_channel.txt";
 const ACTION_BUTTON_HEIGHT: CGFloat = 44.0;
 const SLIDE_DURATION: Duration = Duration::from_millis(260);
+
+/// Pure update rules (no UI, no network) so they can be unit tested.
+mod rules {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Channel {
+        Nightly,
+        Stable,
+    }
+
+    impl Channel {
+        pub fn parse(s: &str) -> Option<Self> {
+            match s.trim() {
+                "nightly" => Some(Self::Nightly),
+                "stable" => Some(Self::Stable),
+                _ => None,
+            }
+        }
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Nightly => "nightly",
+                Self::Stable => "stable",
+            }
+        }
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Nightly => "Nightly",
+                Self::Stable => "Stable",
+            }
+        }
+        pub fn other(self) -> Self {
+            match self {
+                Self::Nightly => Self::Stable,
+                Self::Stable => Self::Nightly,
+            }
+        }
+    }
+
+    /// Selected channel: a valid saved override wins, then the baked channel,
+    /// then stable (local builds).
+    pub fn effective_channel(saved: Option<&str>, baked: Option<&str>) -> Channel {
+        saved
+            .and_then(Channel::parse)
+            .or_else(|| baked.and_then(Channel::parse))
+            .unwrap_or(Channel::Stable)
+    }
+
+    /// Run number from `HyperHLE-<platform>-nightly-r<run>-<sha>.<ext>`.
+    pub fn nightly_run(asset_name: &str) -> Option<u64> {
+        let rest = asset_name.split("-nightly-r").nth(1)?;
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    }
+
+    /// `v1.5.4` or `1.5.4`, optionally followed by text after a space.
+    pub fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
+        let first = s.split_whitespace().next()?;
+        let mut parts = first.trim_start_matches('v').split('.');
+        let v = (
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        );
+        parts.next().is_none().then_some(v)
+    }
+
+    /// Should the nightly asset with `remote_run` be offered?
+    /// A stable install can always switch to nightly.
+    pub fn nightly_offered(
+        installed: Option<Channel>,
+        local_run: Option<u64>,
+        remote_run: u64,
+    ) -> bool {
+        installed != Some(Channel::Nightly) || local_run.map_or(true, |l| remote_run > l)
+    }
+
+    /// Should stable `remote_tag` be offered? Switching from nightly (or an
+    /// unknown local build) always offers it; stable-on-stable needs a newer version.
+    pub fn stable_offered(
+        installed: Option<Channel>,
+        local_version: &str,
+        remote_tag: &str,
+    ) -> bool {
+        if installed != Some(Channel::Stable) {
+            return true;
+        }
+        match (parse_version(local_version), parse_version(remote_tag)) {
+            (Some(l), Some(r)) => r > l,
+            _ => true,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn channel_selection() {
+            assert_eq!(effective_channel(None, Some("nightly")), Channel::Nightly);
+            assert_eq!(effective_channel(Some("stable"), Some("nightly")), Channel::Stable);
+            assert_eq!(effective_channel(Some("bogus"), Some("nightly")), Channel::Nightly);
+            assert_eq!(effective_channel(None, None), Channel::Stable);
+        }
+
+        #[test]
+        fn asset_and_version_parsing() {
+            assert_eq!(nightly_run("HyperHLE-android-nightly-r123-ab12cd3.apk"), Some(123));
+            assert_eq!(nightly_run("HyperHLE_Android_AArch64.zip"), None);
+            assert_eq!(parse_version("v1.5.4 nightly (f2a6a09)"), Some((1, 5, 4)));
+            assert_eq!(parse_version("1.5.10"), Some((1, 5, 10)));
+            assert_eq!(parse_version("trunk-latest"), None);
+            assert_eq!(parse_version("v1.5"), None);
+        }
+
+        #[test]
+        fn offers() {
+            let (n, s) = (Some(Channel::Nightly), Some(Channel::Stable));
+            assert!(nightly_offered(n, Some(5), 6));
+            assert!(!nightly_offered(n, Some(6), 6));
+            assert!(nightly_offered(s, Some(99), 1));
+            assert!(stable_offered(n, "v1.5.4 nightly", "v1.5.4"));
+            assert!(stable_offered(s, "v1.5.4", "v1.5.5"));
+            assert!(!stable_offered(s, "v1.5.4", "v1.5.4"));
+            assert!(!stable_offered(s, "v1.5.4", "v1.5.3"));
+        }
+    }
+}
+
+use rules::Channel;
+
+fn channel_file() -> PathBuf {
+    paths::user_data_base_path().join(CHANNEL_FILE)
+}
+
+fn selected_channel() -> Channel {
+    let saved = std::fs::read_to_string(channel_file()).ok();
+    rules::effective_channel(saved.as_deref(), touchHLE_version::RELEASE_CHANNEL)
+}
+
+fn channel_note(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Nightly => "This update downloads the latest nightly build for Android.",
+        Channel::Stable => "This update downloads the latest stable release for Android.",
+    }
+}
 
 #[derive(Clone, Debug)]
 struct UpdateInfo {
@@ -60,7 +208,7 @@ enum CheckOutcome {
 }
 
 enum WorkerMessage {
-    Checked(Result<CheckOutcome, String>),
+    Checked(Channel, Result<CheckOutcome, String>),
     DownloadProgress {
         downloaded: u64,
         total: Option<u64>,
@@ -192,7 +340,9 @@ pub(super) fn run_software_update(
     let card_y: CGFloat = 14.0;
     let notes_height: CGFloat = 132.0;
     let divider_y = 82.0 + notes_height + 10.0;
-    let card_height = divider_y + 1.0 + LEARN_MORE_ROW_HEIGHT;
+    let channel_y = divider_y + 1.0 + LEARN_MORE_ROW_HEIGHT;
+    let card_height = channel_y + 1.0 + CHANNEL_ROW_HEIGHT;
+    let mut channel = selected_channel();
 
     let card_outline = new_view(
         env,
@@ -406,12 +556,55 @@ pub(super) fn run_software_update(
                            forControlEvents:UIControlEventTouchUpInside];
     () = msg![env; card addSubview:learn_more_btn];
 
+    // Channel row below "Learn More": tap to switch between Nightly and Stable.
+    let channel_divider = new_view(env, rect(0.0, channel_y, card_width, 1.0), divider_color);
+    () = msg![env; card addSubview:channel_divider];
+    let channel_title = new_label(
+        env,
+        rect(CARD_SIDE_PADDING, channel_y + 1.0, 120.0, CHANNEL_ROW_HEIGHT),
+        "Channel",
+        16.0,
+        true,
+        black,
+    );
+    () = msg![env; channel_title setTextAlignment:UITextAlignmentLeft];
+    () = msg![env; card addSubview:channel_title];
+    let channel_value = new_label(
+        env,
+        rect(card_width - 150.0, channel_y + 1.0, 118.0, CHANNEL_ROW_HEIGHT),
+        channel.label(),
+        16.0,
+        false,
+        grey_sub,
+    );
+    () = msg![env; channel_value setTextAlignment:UITextAlignmentRight];
+    () = msg![env; card addSubview:channel_value];
+    let channel_chevron = new_label(
+        env,
+        rect(card_width - 28.0, channel_y + 1.0, 16.0, CHANNEL_ROW_HEIGHT),
+        "›",
+        22.0,
+        true,
+        grey_sub,
+    );
+    () = msg![env; channel_chevron setTextAlignment:UITextAlignmentCenter];
+    () = msg![env; card addSubview:channel_chevron];
+    let channel_btn: id = msg_class![env; UIButton buttonWithType:UIButtonTypeCustom];
+    () = msg![env; channel_btn setFrame:(rect(0.0, channel_y + 1.0, card_width, CHANNEL_ROW_HEIGHT))];
+    let channel_sel = env
+        .objc
+        .lookup_selector_or_register("softwareUpdateChannel", &mut env.mem);
+    () = msg![env; channel_btn addTarget:delegate
+                                  action:channel_sel
+                        forControlEvents:UIControlEventTouchUpInside];
+    () = msg![env; card addSubview:channel_btn];
+
     // Note below the card ("This update requires a network connection to download.").
     let note_y = card_y + card_height + 12.0;
     let note_label = new_label(
         env,
         rect(22.0, note_y, width - 44.0, 36.0),
-        "This update downloads the latest trunk build for Android.",
+        channel_note(channel),
         13.5,
         false,
         header_color,
@@ -473,7 +666,7 @@ pub(super) fn run_software_update(
     clear_update_flags(env, delegate);
 
     let (tx, rx): (mpsc::Sender<WorkerMessage>, Receiver<WorkerMessage>) = mpsc::channel();
-    spawn_update_check(tx.clone());
+    spawn_update_check(tx.clone(), channel);
 
     let mut phase = ScreenPhase::Checking;
     let mut update_info: Option<UpdateInfo> = None;
@@ -486,7 +679,8 @@ pub(super) fn run_software_update(
 
         while let Ok(message) = rx.try_recv() {
             match message {
-                WorkerMessage::Checked(Ok(CheckOutcome::UpToDate { current_build })) => {
+                WorkerMessage::Checked(c, _) if c != channel => {} // stale check
+                WorkerMessage::Checked(_, Ok(CheckOutcome::UpToDate { current_build })) => {
                     phase = ScreenPhase::UpToDate;
                     set_label_str(
                         env,
@@ -496,7 +690,7 @@ pub(super) fn run_software_update(
                     () = msg![env; center_status_label setHidden:false];
                     () = msg![env; scroll setHidden:true];
                 }
-                WorkerMessage::Checked(Ok(CheckOutcome::Available(info))) => {
+                WorkerMessage::Checked(_, Ok(CheckOutcome::Available(info))) => {
                     phase = ScreenPhase::ReadyToDownload;
                     set_label_str(env, title_label, &info.title);
                     set_label_str(env, subtitle_label, &info.subtitle);
@@ -506,11 +700,7 @@ pub(super) fn run_software_update(
                         .unwrap_or_else(|| "Android APK".to_string());
                     set_label_str(env, size_label, &size_str);
                     set_label_str(env, notes_label, &info.notes);
-                    set_label_str(
-                        env,
-                        note_label,
-                        "This update downloads the latest trunk build for Android.",
-                    );
+                    set_label_str(env, note_label, channel_note(channel));
                     () = msg![env; size_label setHidden:false];
                     () = msg![env; progress_track_view setHidden:true];
                     () = msg![env; progress_fill_view setHidden:true];
@@ -526,7 +716,7 @@ pub(super) fn run_software_update(
                     () = msg![env; scroll setHidden:false];
                     update_info = Some(info);
                 }
-                WorkerMessage::Checked(Err(error)) => {
+                WorkerMessage::Checked(_, Err(error)) => {
                     phase = ScreenPhase::Error;
                     set_label_str(
                         env,
@@ -590,18 +780,33 @@ pub(super) fn run_software_update(
             }
         }
 
-        let (back, action, learn_more) = {
+        let (back, action, learn_more, switch_channel) = {
             let host = env.objc.borrow_mut::<AppPickerDelegateHostObject>(delegate);
             (
                 std::mem::take(&mut host.software_update_back),
                 std::mem::take(&mut host.software_update_action),
                 std::mem::take(&mut host.software_update_learn_more),
+                std::mem::take(&mut host.software_update_channel),
             )
         };
 
         if back {
             cancel_flag.store(true, Ordering::Release);
             break;
+        }
+
+        if switch_channel && phase != ScreenPhase::Downloading {
+            channel = channel.other();
+            let _ = std::fs::write(channel_file(), channel.as_str());
+            set_label_str(env, channel_value, channel.label());
+            set_label_str(env, note_label, channel_note(channel));
+            update_info = None;
+            downloaded_apk = None;
+            phase = ScreenPhase::Checking;
+            set_label_str(env, center_status_label, "Checking for Update...");
+            () = msg![env; center_status_label setHidden:false];
+            () = msg![env; scroll setHidden:true];
+            spawn_update_check(tx.clone(), channel);
         }
 
         if learn_more {
@@ -656,7 +861,7 @@ pub(super) fn run_software_update(
                 ScreenPhase::Error => {
                     phase = ScreenPhase::Checking;
                     set_label_str(env, center_status_label, "Checking for Update...");
-                    spawn_update_check(tx.clone());
+                    spawn_update_check(tx.clone(), channel);
                 }
                 ScreenPhase::Checking | ScreenPhase::UpToDate | ScreenPhase::Downloading => {}
             }
@@ -678,6 +883,7 @@ fn clear_update_flags(env: &mut Environment, delegate: id) {
     host.software_update_back = false;
     host.software_update_action = false;
     host.software_update_learn_more = false;
+    host.software_update_channel = false;
     host.icon_tapped = nil;
     host.icon_touch_down = nil;
     host.icon_touch_cancelled = false;
@@ -718,10 +924,10 @@ fn launch_android_apk_installer(env: &mut Environment, apk_path: &Path) {
     }
 }
 
-fn spawn_update_check(sender: mpsc::Sender<WorkerMessage>) {
+fn spawn_update_check(sender: mpsc::Sender<WorkerMessage>, channel: Channel) {
     std::thread::spawn(move || {
-        let result = check_for_trunk_update();
-        let _ = sender.send(WorkerMessage::Checked(result));
+        let result = check_for_update(channel);
+        let _ = sender.send(WorkerMessage::Checked(channel, result));
     });
 }
 
@@ -781,81 +987,57 @@ fn fetch_github_json(url: &str) -> Result<Value, String> {
     serde_json::from_slice(&body).map_err(|e| format!("Invalid JSON from GitHub: {e}"))
 }
 
-fn normalized_local_commit() -> &'static str {
-    let raw = crate::COMMIT_HASH.trim();
-    raw.strip_suffix("-dirty").unwrap_or(raw)
-}
-
-fn check_for_trunk_update() -> Result<CheckOutcome, String> {
+/// One request per check: the nightly release or the latest stable release.
+fn check_for_update(channel: Channel) -> Result<CheckOutcome, String> {
     let repo = touchHLE_version::GITHUB_REPOSITORY.unwrap_or(DEFAULT_GITHUB_REPO);
-    let commits_url = format!("https://api.github.com/repos/{repo}/commits?sha=trunk&per_page=6");
-    let commits_json = fetch_github_json(&commits_url)?;
-    let commits = commits_json
-        .as_array()
-        .filter(|list| !list.is_empty())
-        .ok_or_else(|| "No commits found on the trunk branch.".to_string())?;
-
-    let head = &commits[0];
-    let full_sha = head
-        .get("sha")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Missing commit SHA on trunk.".to_string())?;
-    let short_sha: String = full_sha.chars().take(7).collect();
-
-    let local_sha = normalized_local_commit();
-    if local_sha != "git rev. unknown"
-        && !local_sha.is_empty()
-        && (full_sha.starts_with(local_sha) || local_sha.starts_with(&short_sha))
-    {
-        return Ok(CheckOutcome::UpToDate {
-            current_build: format!("{} ({})", crate::DISPLAY_NAME, short_sha),
-        });
-    }
-
-    // Build a readable changelog from the recent trunk commits.
-    let mut notes = String::from(
-        "This update from the trunk branch contains the latest improvements and bug fixes:\n",
-    );
-    for commit_entry in commits.iter().take(5) {
-        let sha = commit_entry
-            .get("sha")
-            .and_then(Value::as_str)
-            .map(|s| s.chars().take(7).collect::<String>())
-            .unwrap_or_default();
-        let subject = commit_entry
-            .get("commit")
-            .and_then(|c| c.get("message"))
-            .and_then(Value::as_str)
-            .and_then(|m| m.lines().next())
-            .unwrap_or("Update")
-            .trim();
-        if !sha.is_empty() && !subject.is_empty() {
-            notes.push_str(&format!("\n• {sha}: {subject}"));
+    let url = match channel {
+        Channel::Nightly => {
+            format!("https://api.github.com/repos/{repo}/releases/tags/trunk-latest")
         }
+        Channel::Stable => format!("https://api.github.com/repos/{repo}/releases/latest"),
+    };
+    let release = fetch_github_json(&url)?;
+    let (asset_name, download_url, size_bytes) = find_android_asset(&release)
+        .ok_or_else(|| format!("No Android package found in the {} release.", channel.label()))?;
+
+    let installed = touchHLE_version::RELEASE_CHANNEL.and_then(Channel::parse);
+    let current_build = format!("{} {}", crate::DISPLAY_NAME, crate::VERSION.trim());
+    let (title, notes, offered, learn_more_url) = match channel {
+        Channel::Nightly => {
+            let run = rules::nightly_run(&asset_name)
+                .ok_or_else(|| "Nightly asset has no run number.".to_string())?;
+            let date = release["assets"]
+                .as_array()
+                .and_then(|a| a.iter().find(|x| x["name"] == asset_name.as_str()))
+                .and_then(|x| x["updated_at"].as_str())
+                .map(|d| d.replace('T', " ").chars().take(16).collect::<String>() + " UTC")
+                .unwrap_or_default();
+            (
+                format!("{} nightly r{run}", crate::DISPLAY_NAME),
+                format!("Nightly build, {date}"),
+                rules::nightly_offered(installed, touchHLE_version::run_number(), run),
+                format!("https://github.com/{repo}/releases/tag/trunk-latest"),
+            )
+        }
+        Channel::Stable => {
+            let tag = release["tag_name"].as_str().unwrap_or("").to_string();
+            (
+                format!("{} {tag}", crate::DISPLAY_NAME),
+                release["body"].as_str().unwrap_or("").trim().to_string(),
+                rules::stable_offered(installed, crate::VERSION, &tag),
+                release["html_url"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("https://github.com/{repo}/releases")),
+            )
+        }
+    };
+    if !offered {
+        return Ok(CheckOutcome::UpToDate { current_build });
     }
-
-    // Look for the rolling `trunk-latest` Android APK release first, then fall
-    // back to `releases/latest` (which packages `HyperHLE_Android_AArch64.zip`).
-    let trunk_release_url =
-        format!("https://api.github.com/repos/{repo}/releases/tags/trunk-latest");
-    let latest_release_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-
-    let release_json = fetch_github_json(&trunk_release_url)
-        .or_else(|_| fetch_github_json(&latest_release_url))?;
-
-    let (asset_name, download_url, size_bytes) = find_android_asset(&release_json)
-        .ok_or_else(|| "No Android APK package found in the trunk release.".to_string())?;
-
-    let learn_more_url = format!("https://github.com/{repo}/commits/trunk");
-
     Ok(CheckOutcome::Available(UpdateInfo {
-        title: format!(
-            "{} {} ({})",
-            crate::DISPLAY_NAME,
-            env!("CARGO_PKG_VERSION"),
-            short_sha
-        ),
-        subtitle: format!("{} · trunk", crate::DISPLAY_NAME),
+        title,
+        subtitle: format!("{} · {}", crate::DISPLAY_NAME, channel.label()),
         size_bytes,
         notes,
         download_url,
