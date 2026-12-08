@@ -4,10 +4,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 //! iOS 6-style "Software Update" screen inside Settings (Android).
-//! Checks one GitHub release of `Zanuaimi/HyperHLE-Reborn-Experimental` for the selected
-//! channel (nightly: `trunk-latest`, stable: latest release), displays the update card with
-//! release notes and a glossy progress bar, downloads the APK (or extracts it from the Android
-//! release archive), and launches the Android package installer.
+//! Checks one GitHub release of `Zanuaimi/HyperHLE-Reborn-Experimental` for
+//! the selected channel (nightly: `trunk-latest`, stable: latest release),
+//! displays the update card with release notes and a glossy progress bar,
+//! downloads the APK (or extracts it from the Android release archive), and
+//! launches the Android package installer.
 
 use super::classic;
 use super::{
@@ -118,11 +119,12 @@ mod rules {
         local_run: Option<u64>,
         remote_run: u64,
     ) -> bool {
-        installed != Some(Channel::Nightly) || local_run.map_or(true, |l| remote_run > l)
+        installed != Some(Channel::Nightly) || local_run.is_none_or(|l| remote_run > l)
     }
 
     /// Should stable `remote_tag` be offered? Switching from nightly (or an
-    /// unknown local build) always offers it; stable-on-stable needs a newer version.
+    /// unknown local build) always offers it; stable-on-stable needs a newer
+    /// version.
     pub fn stable_offered(
         installed: Option<Channel>,
         local_version: &str,
@@ -590,7 +592,8 @@ pub(super) fn run_software_update(
     () = msg![env; channel_chevron setTextAlignment:UITextAlignmentCenter];
     () = msg![env; card addSubview:channel_chevron];
     let channel_btn: id = msg_class![env; UIButton buttonWithType:UIButtonTypeCustom];
-    () = msg![env; channel_btn setFrame:(rect(0.0, channel_y + 1.0, card_width, CHANNEL_ROW_HEIGHT))];
+    let channel_btn_frame = rect(0.0, channel_y + 1.0, card_width, CHANNEL_ROW_HEIGHT);
+    () = msg![env; channel_btn setFrame:channel_btn_frame];
     let channel_sel = env
         .objc
         .lookup_selector_or_register("softwareUpdateChannel", &mut env.mem);
