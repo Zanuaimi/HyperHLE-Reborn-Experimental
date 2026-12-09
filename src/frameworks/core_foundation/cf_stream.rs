@@ -555,7 +555,8 @@ fn CFStreamCreatePairWithSocketToHost(
     // the ObjC runtime to hit the phantom-object fallback path and produce
     // "SUPER HACK! Faking borrow_mut" warnings. A stub stream that
     // immediately reports "at end" (for reads) or "closed" (for writes)
-    // after open is a safer contract.
+    // after open is a safer contract. Opening fails (see connect_failed), as
+    // for an unreachable host, so apps take their offline path.
     if !read_stream.is_null() {
         let rs = alloc_read_stream(env);
         env.objc.borrow_mut::<CFReadStreamHostObject>(rs).connect_failed = true;
@@ -969,17 +970,20 @@ fn CFStreamCreatePairWithSocketToCFHost(
     };
 
     log!(
-        "CFStreamCreatePairWithSocketToCFHost: host={} port={} — stubbed, returning dummy streams",
+        "CFStreamCreatePairWithSocketToCFHost: host={} port={} — no network, \
+         returning streams that fail to open",
         host_str,
         port
     );
 
     if !read_stream.is_null() {
         let rs = alloc_read_stream(env);
+        env.objc.borrow_mut::<CFReadStreamHostObject>(rs).connect_failed = true;
         env.mem.write(read_stream, rs);
     }
     if !write_stream.is_null() {
         let ws = alloc_write_stream(env);
+        env.objc.borrow_mut::<CFWriteStreamHostObject>(ws).connect_failed = true;
         env.mem.write(write_stream, ws);
     }
 }

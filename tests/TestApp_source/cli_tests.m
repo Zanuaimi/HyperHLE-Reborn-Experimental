@@ -12,6 +12,7 @@
 #include <CoreFoundation/CFDictionary.h>
 #include <CoreFoundation/CFNumber.h>
 #include <CoreFoundation/CFRunLoop.h>
+#include <CoreFoundation/CFStream.h>
 #include <CoreFoundation/CFString.h>
 #include <CoreFoundation/CFURL.h>
 #include <CoreFoundation/CFURLAccess.h>
@@ -527,6 +528,27 @@ int test_NSManagedObject_attribute_accessors(void) {
     return -5;
   if (![[object guitarSkill] isEqual:@"42"])
     return -6;
+  return 0;
+}
+
+// A socket stream pair HyperHLE cannot connect must fail to open rather than
+// report success and stay silent, so apps can take their offline path.
+// https://developer.apple.com/documentation/corefoundation/1408240-cfreadstreamopen
+int test_CFStream_socket_pair_open_fails(void) {
+  CFReadStreamRef read = NULL;
+  CFWriteStreamRef write = NULL;
+  CFStreamCreatePairWithSocketToHost(NULL, CFSTR("hyperhle-test.invalid"), 80,
+                                     &read, &write);
+  if (!read || !write)
+    return -1;
+  if (CFReadStreamOpen(read))
+    return -2;
+  if (CFReadStreamGetStatus(read) != kCFStreamStatusError)
+    return -3;
+  if (CFWriteStreamOpen(write))
+    return -4;
+  CFRelease(read);
+  CFRelease(write);
   return 0;
 }
 
@@ -8099,6 +8121,7 @@ struct {
     FUNC_DEF(test_core_surface_buffer),
     FUNC_DEF(test_view_backing_layer),
     FUNC_DEF(test_UIImage_imageNamed_missing_returns_nil),
+    FUNC_DEF(test_CFStream_socket_pair_open_fails),
     FUNC_DEF(test_NSManagedObject_attribute_accessors),
     FUNC_DEF(test_objc_dynamic_class_pair),
     FUNC_DEF(test_UIViewController_nib_name_selection),
