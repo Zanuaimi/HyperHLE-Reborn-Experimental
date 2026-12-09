@@ -776,6 +776,22 @@ fn apply_stored_relationships(
 }
 
 fn load_registered(env: &mut Environment, context: id) -> Result<(), String> {
+    // A coordinator with no store yet (the model alone, as in TestApp's
+    // test_NSManagedObject_attribute_accessors) has nothing to reload: fetches
+    // see only the objects registered in memory, as with an in-memory store.
+    let psc = env
+        .objc
+        .borrow::<NSManagedObjectContextHostObject>(context)
+        .persistent_store_coordinator;
+    if psc != nil {
+        let stores = env
+            .objc
+            .borrow::<NSPersistentStoreCoordinatorHostObject>(psc)
+            .persistent_stores;
+        if items(env, stores).is_empty() {
+            return Ok(());
+        }
+    }
     let store = store_for_context(env, context)?;
     let records = env
         .objc
