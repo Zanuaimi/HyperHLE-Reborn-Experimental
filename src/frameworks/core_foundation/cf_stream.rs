@@ -283,6 +283,9 @@ pub const CONSTANTS: ConstantExports = &[
 
 #[derive(Default)]
 struct CFReadStreamHostObject {
+    /// Socket-pair streams HyperHLE cannot connect: opening fails with
+    /// kCFStreamStatusError instead of pretending to be open.
+    connect_failed: bool,
     status: CFStreamStatus,
     offset: usize,
     data: Vec<u8>,
@@ -292,6 +295,7 @@ impl HostObject for CFReadStreamHostObject {}
 
 #[derive(Default)]
 struct CFWriteStreamHostObject {
+    connect_failed: bool,
     status: CFStreamStatus,
     data: Vec<u8>,
     file_path: Option<String>,
@@ -360,6 +364,7 @@ fn alloc_read_stream(env: &mut Environment) -> CFReadStreamRef {
     env.objc.alloc_object(
         class,
         Box::new(CFReadStreamHostObject {
+            connect_failed: false,
             status: kCFStreamStatusNotOpen,
             offset: 0,
             data: Vec::new(),
@@ -376,6 +381,7 @@ fn alloc_write_stream(env: &mut Environment) -> CFWriteStreamRef {
     env.objc.alloc_object(
         class,
         Box::new(CFWriteStreamHostObject {
+            connect_failed: false,
             status: kCFStreamStatusNotOpen,
             data: Vec::new(),
             file_path: None,
@@ -552,10 +558,12 @@ fn CFStreamCreatePairWithSocketToHost(
     // after open is a safer contract.
     if !read_stream.is_null() {
         let rs = alloc_read_stream(env);
+        env.objc.borrow_mut::<CFReadStreamHostObject>(rs).connect_failed = true;
         env.mem.write(read_stream, rs);
     }
     if !write_stream.is_null() {
         let ws = alloc_write_stream(env);
+        env.objc.borrow_mut::<CFWriteStreamHostObject>(ws).connect_failed = true;
         env.mem.write(write_stream, ws);
     }
 }
@@ -599,6 +607,12 @@ fn CFReadStreamOpen(env: &mut Environment, stream: CFReadStreamRef) -> bool {
         return false;
     }
     let host = env.objc.borrow_mut::<CFReadStreamHostObject>(stream);
+    if host.connect_failed {
+        // https://developer.apple.com/documentation/corefoundation/1408240-cfreadstreamopen
+        // CFReadStreamOpen returns false when the stream could not be opened.
+        host.status = kCFStreamStatusError;
+        return false;
+    }
     host.status = kCFStreamStatusOpen;
     host.offset = 0;
     true
@@ -649,6 +663,16 @@ fn CFWriteStreamOpen(env: &mut Environment, stream: CFWriteStreamRef) -> bool {
         return false;
     }
 
+    if env
+        .objc
+        .borrow::<CFWriteStreamHostObject>(stream)
+        .connect_failed
+    {
+        env.objc
+            .borrow_mut::<CFWriteStreamHostObject>(stream)
+            .status = kCFStreamStatusError;
+        return false;
+    }
     let (path, append) = {
         let host = env.objc.borrow::<CFWriteStreamHostObject>(stream);
         (host.file_path.clone(), host.append)
