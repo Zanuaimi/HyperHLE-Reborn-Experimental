@@ -626,6 +626,9 @@ struct AppPickerDelegateHostObject {
     corruption_cooldown: Option<CooldownPreset>,
     /// `Some(..)` only when the user just flipped the "Fix text" switch.
     fix_text: Option<bool>,
+    /// `Some(..)` only when the user just flipped the "Legacy GLES buffers"
+    /// switch.
+    legacy_gles_buffers: Option<bool>,
     memory_limit_tag: Option<i32>,
     memory_limit_toggle: bool,
     memory_limit_scroll_to: Option<CGFloat>,
@@ -826,6 +829,11 @@ struct PickerSettings {
     gles2_mode: Gles2Mode,
     fix_text: Option<bool>,
     no_gles3: Option<bool>,
+    /// `--legacy-gles-buffers`: use the lenient pre-rework emulation of
+    /// OpenGL ES buffer objects, for games whose streaming loaders assume a
+    /// buffer mapping cannot fail. `None` keeps the default storage policy,
+    /// `Some(..)` is an explicit choice from Settings > Graphics.
+    legacy_gles_buffers: Option<bool>,
     /// `None` is "Default" (the Device model decides, unless an options file
     /// sets the cap).
     /// `Some(..)` is an explicit "RAM Limiter" choice, in MiB.
@@ -1187,6 +1195,9 @@ impl PickerSettings {
                 }
                 "fix_text" => set_bool_override(value, &mut settings.fix_text),
                 "no_gles3" => set_bool_override(value, &mut settings.no_gles3),
+                "legacy_gles_buffers" => {
+                    set_bool_override(value, &mut settings.legacy_gles_buffers)
+                }
                 "corruption_mode" => {
                     if let Some(mode) = CorruptionMode::from_short_name(value) {
                         settings.corruption_mode = mode;
@@ -1299,6 +1310,7 @@ impl PickerSettings {
             ignore_main_runloop_stop: options.ignore_main_runloop_stop.then_some(true),
             fix_text: options.fix_text.then_some(true),
             no_gles3: options.no_gles3.then_some(true),
+            legacy_gles_buffers: options.legacy_gles_buffers.then_some(true),
             corruption_mode: CorruptionMode::Off,
             corruption_startup_delay: StartupDelayPreset::default(),
             corruption_cooldown: CooldownPreset::default(),
@@ -1367,6 +1379,7 @@ impl PickerSettings {
              ignore_main_runloop_stop={}\n\
              fix_text={}\n\
              no_gles3={}\n\
+             legacy_gles_buffers={}\n\
              corruption_mode={}\n\
              corruption_startup_delay={}\n\
              corruption_cooldown={}\n\
@@ -1429,6 +1442,7 @@ impl PickerSettings {
             optional_bool(self.ignore_main_runloop_stop),
             optional_bool(self.fix_text),
             optional_bool(self.no_gles3),
+            optional_bool(self.legacy_gles_buffers),
             self.corruption_mode.short_name(),
             self.corruption_startup_delay.short_name(),
             self.corruption_cooldown.short_name(),
@@ -2315,6 +2329,10 @@ const CLASSES: ClassExports = objc_classes! {
 - (())moviePlayerFix:(id)switch { // UISwitch*
     let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).fix_movie_player = Some(switch_state);
+}
+- (())legacyGlesBuffers:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).legacy_gles_buffers = Some(switch_state);
 }
 - (())fixText:(id)switch {
     let switch_state: bool = msg![env; switch isSelected];
@@ -3753,6 +3771,8 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             picker_settings.fix_movie_player = Some(fix_movie_player);
         } else if let Some(fix_text) = std::mem::take(&mut host_obj.fix_text) {
             picker_settings.fix_text = Some(fix_text);
+        } else if let Some(legacy) = std::mem::take(&mut host_obj.legacy_gles_buffers) {
+            picker_settings.legacy_gles_buffers = Some(legacy);
         } else if let Some(manual_ui_rotation) = std::mem::take(&mut host_obj.manual_ui_rotation) {
             picker_settings.manual_ui_rotation = Some(manual_ui_rotation);
         } else if let Some(preserve_dyld_stubs) = std::mem::take(&mut host_obj.preserve_dyld_stubs) {
@@ -4039,6 +4059,11 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
     option_args.extend(
         quick_options_no_gles3_argument(picker_settings.no_gles3).map(str::to_string),
     );
+    // An untouched switch leaves any per-app `--legacy-gles-buffers` in the
+    // options files in charge.
+    if let Some(enabled) = picker_settings.legacy_gles_buffers {
+        option_args.push(quick_options_legacy_gles_buffers_argument(enabled).to_string());
+    }
     if let Some(enabled) = picker_settings.manual_ui_rotation {
         option_args.push(quick_options_manual_ui_rotation_argument(enabled).to_string());
     }
@@ -7325,6 +7350,13 @@ fn setup_settings(
             &[("Off", "gles3Default"), ("No GLES3", "gles3Disabled"), ("GLES3", "gles3Enabled")],
         ),
         SettingsRow::Toggle(
+            "Legacy GLES buffers",
+            "Uses the older, more forgiving way of handling OpenGL ES buffers. glMapBufferOES accepts every access mode, re-maps a buffer that is still mapped, and falls back to a CPU copy when the driver refuses a mapping. Try it if a game that streams geometry (e.g. Gameloft's Gangstar Vegas story mode) shows a black screen.",
+            "legacyGlesBuffers:",
+            picker_settings.legacy_gles_buffers.unwrap_or(false),
+            true,
+        ),
+        SettingsRow::Toggle(
             "Fix text",
             "Switches to the newer way of drawing text. Can fix missing or invisible words in menus of some Unity games, but may make text disappear in others.",
             "fixText:",
@@ -9524,6 +9556,14 @@ fn quick_options_no_gles3_argument(no_gles3: Option<bool>) -> Option<&'static st
     no_gles3.map(|no| if no { "--no-gles3" } else { "--gles3" })
 }
 
+fn quick_options_legacy_gles_buffers_argument(enabled: bool) -> &'static str {
+    if enabled {
+        "--legacy-gles-buffers"
+    } else {
+        "--no-legacy-gles-buffers"
+    }
+}
+
 fn quick_options_fix_movie_player_argument(enabled: bool) -> &'static str {
     if enabled {
         "--fix-movie-player"
@@ -9947,6 +9987,38 @@ mod quick_options_no_gles3_tests {
         set_bool_override(optional_bool(setting), &mut setting);
         assert_eq!(setting, None);
 
+        set_bool_override("true", &mut setting);
+        assert_eq!(setting, Some(true));
+        set_bool_override("false", &mut setting);
+        assert_eq!(setting, Some(false));
+    }
+}
+
+#[cfg(test)]
+mod quick_options_legacy_gles_buffers_tests {
+    use super::*;
+
+    #[test]
+    fn switch_emits_explicit_arguments_both_ways() {
+        assert_eq!(
+            quick_options_legacy_gles_buffers_argument(true),
+            "--legacy-gles-buffers"
+        );
+        assert_eq!(
+            quick_options_legacy_gles_buffers_argument(false),
+            "--no-legacy-gles-buffers"
+        );
+    }
+
+    #[test]
+    fn the_saved_file_round_trips_all_three_states() {
+        assert_eq!(optional_bool(None), "default");
+        assert_eq!(optional_bool(Some(true)), "true");
+        assert_eq!(optional_bool(Some(false)), "false");
+
+        let mut setting = None;
+        set_bool_override(optional_bool(setting), &mut setting);
+        assert_eq!(setting, None);
         set_bool_override("true", &mut setting);
         assert_eq!(setting, Some(true));
         set_bool_override("false", &mut setting);

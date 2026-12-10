@@ -693,6 +693,10 @@ fn run_session<T: Iterator<Item = String>>(
     // may have cached them before these options were applied. Refresh caches so
     // consumers see the final app-specific settings.
     crate::env_flags::invalidate_caches();
+    // The GLES buffer layer has no `Options` access of its own, so publish
+    // the switch here. Re-applied on every launch because this process can
+    // return to the picker and start another app with a different setting.
+    crate::frameworks::opengles::set_legacy_gles_buffers(options.legacy_gles_buffers);
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Environment::new(bundle, fs, options.clone(), app_args.unwrap_or_default())

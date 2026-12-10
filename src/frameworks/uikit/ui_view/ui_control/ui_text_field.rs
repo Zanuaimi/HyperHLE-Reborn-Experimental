@@ -857,23 +857,26 @@ fn editing_change(old: &str, new: &str) -> (NSRange, String) {
 }
 
 pub fn handle_text(env: &mut Environment, text_field: id, text: String) {
-    // Android's IME sends the "done"/return action as text ending in a newline
-    // rather than as a separate return event. For an alert that is waiting for
-    // input, that means "the user finished typing": insert whatever came
-    // before the newline and confirm the alert.
+    // Some keyboards commit the text and the Return key in the same event.
     let (text, confirm) = match text.split_once('\n') {
-        Some((head, _)) if ui_alert_view::is_active_text_field(env, text_field) => {
-            (head.to_string(), true)
+        Some((head, _))
+            if text == "\n" || ui_alert_view::is_active_text_field(env, text_field) =>
+        {
+            (head.to_owned(), true)
         }
         _ => (text, false),
     };
-    // An empty replacement is a no-op keystroke. Appending it would post an
-    // editing change for a change that never happened, which apps driving
-    // their input loop from `UITextFieldTextDidChange` would act on.
-    if text.is_empty() {
-        if confirm { let _ = ui_alert_view::handle_return(env, text_field); }
-        return;
+    retain(env, text_field);
+    if !text.is_empty() {
+        insert_text(env, text_field, text);
     }
+    if confirm {
+        handle_return(env, text_field);
+    }
+    release(env, text_field);
+}
+
+fn insert_text(env: &mut Environment, text_field: id, text: String) {
     let txt = ns_string::from_rust_string(env, text);
     let text_label = env
         .objc
@@ -916,9 +919,6 @@ pub fn handle_text(env: &mut Environment, text_field: id, text: String) {
         release(env, new_text);
     }
     release(env, txt);
-    if confirm {
-        let _ = ui_alert_view::handle_return(env, text_field);
-    }
 }
 
 pub fn handle_backspace(env: &mut Environment, text_field: id) {
@@ -965,37 +965,30 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
 }
 
 pub fn handle_return(env: &mut Environment, text_field: id) {
-    // Delegate/action handlers may remove the sender from its view hierarchy.
+    // A delegate can validate the input or dismiss its alert during Return.
     retain(env, text_field);
-    // An alert that is waiting for text has no buttons to tap: its return key
-    // stands in for the default button. See ui_alert_view::handle_return.
-    if ui_alert_view::handle_return(env, text_field) {
-        release(env, text_field);
-        return;
-    }
     let delegate: id = env
         .objc
         .borrow::<UITextFieldHostObject>(text_field)
         .delegate;
-    if delegate != nil {
-        let isa: u32 = env.mem.read(delegate.cast());
-        if isa != 0 {
-            let sel: SEL = env
-                .objc
-                .register_host_selector("textFieldShouldReturn:".to_string(), &mut env.mem);
-            if msg![env; delegate respondsToSelector:sel] {
-                let should_return: bool = msg![env; delegate textFieldShouldReturn:text_field];
-                if !should_return {
-                    release(env, text_field);
-                    return;
-                }
-            }
+    let mut should_return = true;
+    if delegate != nil && env.mem.read(delegate.cast::<u32>()) != 0 {
+        let sel: SEL = env
+            .objc
+            .register_host_selector("textFieldShouldReturn:".to_string(), &mut env.mem);
+        if msg![env; delegate respondsToSelector:sel] {
+            should_return = msg![env; delegate textFieldShouldReturn:text_field];
         }
     }
-    // A Return key is also a target-action event. Nib-backed forms often
-    // connect this event without installing a text-field delegate.
-    // https://developer.apple.com/documentation/uikit/uicontrol/event/editingdidendonexit
-    super::send_actions(env, text_field, nil, super::UIControlEventEditingDidEndOnExit);
+    if should_return {
+        // A Return key is also a target-action event. Nib-backed forms often
+        // connect this event without installing a text-field delegate.
+        // https://developer.apple.com/documentation/uikit/uicontrol/event/editingdidendonexit
+        super::send_actions(env, text_field, nil, super::UIControlEventEditingDidEndOnExit);
+        // An alert that is waiting for text has no buttons to tap: Return
+        // activates its default button once the field has accepted it.
+        ui_alert_view::handle_return(env, text_field);
+    }
     release(env, text_field);
 }
 
