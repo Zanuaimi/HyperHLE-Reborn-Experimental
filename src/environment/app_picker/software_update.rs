@@ -603,6 +603,58 @@ pub(super) fn run_software_update(
                         forControlEvents:UIControlEventTouchUpInside];
     () = msg![env; card addSubview:channel_btn];
 
+    // Standalone channel row, shown instead of the card while checking, up to
+    // date, or after an error, so the channel can still be changed.
+    let solo_y = status_offset
+        + SETTINGS_NAV_BAR_HEIGHT
+        + (height - SETTINGS_NAV_BAR_HEIGHT) * 0.36
+        + 72.0
+        + 16.0;
+    let solo = new_view(
+        env,
+        rect(SETTINGS_GROUP_INSET, solo_y, card_width, CHANNEL_ROW_HEIGHT),
+        cell_fill,
+    );
+    let solo_layer: id = msg![env; solo layer];
+    () = msg![env; solo_layer setCornerRadius:(10.0 as CGFloat)];
+    let solo_title = new_label(
+        env,
+        rect(CARD_SIDE_PADDING, 0.0, 120.0, CHANNEL_ROW_HEIGHT),
+        "Channel",
+        16.0,
+        true,
+        black,
+    );
+    () = msg![env; solo_title setTextAlignment:UITextAlignmentLeft];
+    () = msg![env; solo addSubview:solo_title];
+    let solo_value = new_label(
+        env,
+        rect(card_width - 150.0, 0.0, 118.0, CHANNEL_ROW_HEIGHT),
+        channel.label(),
+        16.0,
+        false,
+        grey_sub,
+    );
+    () = msg![env; solo_value setTextAlignment:UITextAlignmentRight];
+    () = msg![env; solo addSubview:solo_value];
+    let solo_chevron = new_label(
+        env,
+        rect(card_width - 28.0, 0.0, 16.0, CHANNEL_ROW_HEIGHT),
+        "›",
+        22.0,
+        true,
+        grey_sub,
+    );
+    () = msg![env; solo_chevron setTextAlignment:UITextAlignmentCenter];
+    () = msg![env; solo addSubview:solo_chevron];
+    let solo_btn: id = msg_class![env; UIButton buttonWithType:UIButtonTypeCustom];
+    () = msg![env; solo_btn setFrame:(rect(0.0, 0.0, card_width, CHANNEL_ROW_HEIGHT))];
+    () = msg![env; solo_btn addTarget:delegate
+                               action:channel_sel
+                     forControlEvents:UIControlEventTouchUpInside];
+    () = msg![env; solo addSubview:solo_btn];
+    () = msg![env; root_view addSubview:solo];
+
     // Note below the card ("This update requires a network connection to download.").
     let note_y = card_y + card_height + 12.0;
     let note_label = new_label(
@@ -678,6 +730,11 @@ pub(super) fn run_software_update(
     let mut cancel_flag = Arc::new(AtomicBool::new(false));
 
     loop {
+        let solo_hidden = !matches!(
+            phase,
+            ScreenPhase::Checking | ScreenPhase::UpToDate | ScreenPhase::Error
+        );
+        () = msg![env; solo setHidden:solo_hidden];
         run_run_loop_single_iteration(env, run_loop);
 
         while let Ok(message) = rx.try_recv() {
@@ -803,6 +860,7 @@ pub(super) fn run_software_update(
             channel = channel.other();
             let _ = std::fs::write(channel_file(), channel.as_str());
             set_label_str(env, channel_value, channel.label());
+            set_label_str(env, solo_value, channel.label());
             set_label_str(env, note_label, channel_note(channel));
             update_info = None;
             downloaded_apk = None;
