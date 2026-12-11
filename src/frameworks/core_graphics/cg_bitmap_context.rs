@@ -84,6 +84,9 @@ pub fn CGBitmapContextCreate(
         };
         let total_size = bytes_per_row.checked_mul(height).unwrap();
         let data = env.mem.alloc(total_size);
+        if data.is_null() {
+            return crate::objc::nil;
+        }
         env.mem.bytes_at_mut(data.cast(), total_size).fill(0);
         (data, true, bytes_per_row)
     } else {
@@ -115,6 +118,8 @@ pub fn CGBitmapContextCreate(
         line_width: 1.0,
         line_cap: 0,
         line_join: 0,
+        dash_phase: 0.0,
+        dash_lengths: Default::default(),
         miter_limit: 10.0,
         flatness: 0.0,
         blend_mode: 0,
@@ -123,6 +128,7 @@ pub fn CGBitmapContextCreate(
         font: crate::mem::Ptr::null(),
         font_size: 17.0,
         state_stack: Vec::new(),
+        clip: None,
         path_elements: Vec::new(),
         // Apple defaults: rendering intent unspecified = `kCGRenderingIntentDefault` (0).
         rendering_intent: 0,
@@ -219,6 +225,8 @@ pub fn CGBitmapContextCreateImage(env: &mut Environment, context: CGContextRef) 
     let image = Image::from_pixel_vec(normalized_pixels, (bitmap_data.width, bitmap_data.height));
     if is_rgb555(&bitmap_data) {
         cg_image::from_rgb555_image(env, image)
+    } else if bitmap_data.color_space == kCGColorSpaceGenericGray && a_offset.is_none() {
+        cg_image::from_grayscale_image(env, image)
     } else {
         cg_image::from_image(env, image)
     }
@@ -360,46 +368,24 @@ fn decode_component(encoded: f32, alpha: f32, premultiplied: bool) -> f32 {
     gamma_decode(straight.clamp(0.0, 1.0)) * alpha
 }
 
-// ИСПРАВЛЕНИЕ: Убраны все `unreachable!()` и `unimplemented!()`
-// Теперь, если игра передает нестандартный формат, мы безопасно откатываемся на
-// RGBA
 fn pixel_offsets(data: &CGBitmapContextData) -> (usize, usize, usize, Option<usize>) {
-    let (r, g, b, a) = big_endian_pixel_offsets(data);
-    // The alpha info names the components in the order of a big-endian pixel
-    // word. A little-endian word stores them the other way round in memory:
-    // kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little (what
-    // iOS apps use as "32-bit host order") is BGRA, not ARGB.
-    let last = match (data.byte_order, bytes_per_pixel(data)) {
-        (kCGImageByteOrder32Little, 4) => 3,
-        (kCGImageByteOrder16Little, 2) => 1,
-        _ => return (r, g, b, a),
-    };
-    (last - r, last - g, last - b, a.map(|a| last - a))
-}
-
-fn big_endian_pixel_offsets(data: &CGBitmapContextData) -> (usize, usize, usize, Option<usize>) {
-    if data.color_space == kCGColorSpaceGenericGray {
-        match data.alpha_info {
-            kCGImageAlphaNone => (0, 0, 0, None),
-            kCGImageAlphaPremultipliedLast | kCGImageAlphaLast => (0, 0, 0, Some(1)),
-            kCGImageAlphaPremultipliedFirst | kCGImageAlphaFirst => (1, 1, 1, Some(0)),
-            kCGImageAlphaNoneSkipLast => (0, 0, 0, None),
-            kCGImageAlphaNoneSkipFirst => (1, 1, 1, None),
-            kCGImageAlphaOnly => (0, 0, 0, Some(0)),
-            _ => (0, 0, 0, None), // Безопасный фоллбэк для Gray
-        }
-    } else {
-        // Для kCGColorSpaceGenericRGB и вообще любых неизвестных Color Space
-        match data.alpha_info {
-            kCGImageAlphaNone => (0, 1, 2, None),
-            kCGImageAlphaPremultipliedLast | kCGImageAlphaLast => (0, 1, 2, Some(3)),
-            kCGImageAlphaPremultipliedFirst | kCGImageAlphaFirst => (1, 2, 3, Some(0)),
-            kCGImageAlphaNoneSkipLast => (0, 1, 2, None),
-            kCGImageAlphaNoneSkipFirst => (1, 2, 3, None),
-            kCGImageAlphaOnly => (0, 0, 0, Some(0)),
-            _ => (0, 1, 2, Some(3)), // Безопасный фоллбэк для RGBA
-        }
+    let bpp = bytes_per_pixel(data);
+    if data.color_space != kCGColorSpaceGenericGray {
+        return cg_image::rgb_pixel_offsets(data.alpha_info, data.byte_order, bpp as usize);
     }
+    let (gray, alpha) = match data.alpha_info {
+        kCGImageAlphaPremultipliedLast | kCGImageAlphaLast => (0, Some(1)),
+        kCGImageAlphaPremultipliedFirst | kCGImageAlphaFirst => (1, Some(0)),
+        kCGImageAlphaNoneSkipFirst => (1, None),
+        kCGImageAlphaOnly => (0, Some(0)),
+        _ => (0, None),
+    };
+    let (gray, alpha) = if data.byte_order == kCGImageByteOrder16Little && bpp == 2 {
+        (1 - gray, alpha.map(|a| 1 - a))
+    } else {
+        (gray, alpha)
+    };
+    (gray, gray, gray, alpha)
 }
 
 fn get_pixel(
@@ -442,6 +428,7 @@ fn put_pixel(
     pixel: (CGFloat, CGFloat, CGFloat, CGFloat),
     blend: bool,
     blend_mode: i32,
+    coverage: u8,
 ) {
     let (x, y) = coords;
     if x < 0 || y < 0 {
@@ -461,6 +448,18 @@ fn put_pixel(
         super::bitmap_blend::composite(bg_pixel, pixel, blend_mode)
     } else {
         pixel
+    };
+    // Clip coverage lerps the blended result towards the background.
+    let (r, g, b, a) = if coverage != 255 {
+        let fg = f32::from(coverage) / 255.0;
+        (
+            r * fg + bg_pixel.0 * (1.0 - fg),
+            g * fg + bg_pixel.1 * (1.0 - fg),
+            b * fg + bg_pixel.2 * (1.0 - fg),
+            a * fg + bg_pixel.3 * (1.0 - fg),
+        )
+    } else {
+        (r, g, b, a)
     };
     let a = a.clamp(0.0, 1.0);
     let factor = if matches!(data.alpha_info, kCGImageAlphaLast | kCGImageAlphaFirst) { 1.0 } else { a };
@@ -494,6 +493,7 @@ pub struct CGBitmapContextDrawer<'a> {
     blend_mode: i32,
     transform: CGAffineTransform,
     pixels: &'a mut [u8],
+    clip: Option<std::rc::Rc<super::cg_context::ClipMask>>,
 }
 impl CGBitmapContextDrawer<'_> {
     pub fn new<'a>(
@@ -507,6 +507,7 @@ impl CGBitmapContextDrawer<'_> {
             alpha,
             blend_mode,
             transform,
+            ref clip,
             ..
         } = objc.borrow(context);
         let pixels = get_pixels(&bitmap_info, mem);
@@ -518,6 +519,7 @@ impl CGBitmapContextDrawer<'_> {
             blend_mode,
             transform,
             pixels,
+            clip: clip.clone(),
         }
     }
 
@@ -560,13 +562,24 @@ impl CGBitmapContextDrawer<'_> {
         color: (CGFloat, CGFloat, CGFloat, CGFloat),
         blend: bool,
     ) {
+        let coverage = self.clip.as_ref().map_or(255, |clip| clip.coverage_at(coords));
+        if coverage == 0 {
+            return;
+        }
         // Apple's global alpha multiplies the paint/image alpha. Apply it
         // once here for every primitive. ClearRect bypasses painting state.
         // https://developer.apple.com/library/archive/documentation/GraphicsImaging/Conceptual/drawingwithquartz2d/dq_color/dq_color.html
         let (r, g, b, a) = color;
         let alpha = if blend { self.alpha } else { 1.0 };
-        put_pixel(&self.bitmap_info, self.pixels, coords,
-            (r * alpha, g * alpha, b * alpha, a * alpha), blend, self.blend_mode)
+        put_pixel(
+            &self.bitmap_info,
+            self.pixels,
+            coords,
+            (r * alpha, g * alpha, b * alpha, a * alpha),
+            blend,
+            self.blend_mode,
+            coverage,
+        )
     }
 
     /// Convert a straight sRGB source into the representation used by this
@@ -639,22 +652,24 @@ pub(super) fn draw_image(
     context: CGContextRef,
     rect: CGRect,
     image: CGImageRef,
+    top_left_origin: bool,
 ) {
-    draw_image_region(env, context, rect, image, None);
+    draw_image_impl(env, context, rect, image, None, top_left_origin);
 }
 
 /// Blits `rect` of `image`, optionally restricted to the `source` region of
-/// the image (in image pixels). Used by nine-patch drawing, which needs to
-/// draw individual slices; there is no general clip support in the bitmap
-/// context, so the region is applied while sampling instead.
-pub(crate) fn draw_image_region(
+/// the image (in image pixels), applied while sampling. Used by nine-patch
+/// drawing, which draws individual slices.
+pub(super) fn draw_image_impl(
     env: &mut Environment,
     context: CGContextRef,
     rect: CGRect,
     image: CGImageRef,
     source: Option<CGRect>,
+    top_left_origin: bool,
 ) {
     let image = cg_image::borrow_image(&env.objc, image);
+    let alpha = env.objc.borrow::<CGContextHostObject>(context).alpha;
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
 
     let (image_width, image_height) = image.dimensions();
@@ -667,11 +682,14 @@ pub(crate) fn draw_image_region(
         ),
         None => (0.0, 0.0, image_width as f32, image_height as f32),
     };
-    let mut visited = 0usize;
-    let mut src_nonzero = 0usize;
+    let destination_is_premultiplied = matches!(
+        drawer.bitmap_info.alpha_info,
+        kCGImageAlphaPremultipliedFirst | kCGImageAlphaPremultipliedLast
+    );
     for ((x, y), (texel_x, texel_y)) in drawer.iter_transformed_pixels(rect) {
         let texel_x = src_x + src_width * texel_x;
-        let texel_y = src_y + src_height * (1.0 - texel_y);
+        let texel_y = if top_left_origin { texel_y } else { 1.0 - texel_y };
+        let texel_y = src_y + src_height * texel_y;
         if texel_x < src_x
             || texel_x >= src_x + src_width
             || texel_y < src_y
@@ -679,42 +697,22 @@ pub(crate) fn draw_image_region(
         {
             continue;
         }
-        let texel_x = texel_x as i32;
-        let texel_y = texel_y as i32;
-        if texel_x >= 0 && texel_x < image_width as i32 && texel_y >= 0 && texel_y < image_height as i32 {
-            let at = (texel_y as usize * image_width as usize + texel_x as usize) * 4;
-            let rgba = &image.pixels()[at..at + 4];
-            let a = rgba[3] as f32 / 255.0;
-            let color = (decode_component(rgba[0] as f32 / 255.0, a, true),
-                         decode_component(rgba[1] as f32 / 255.0, a, true),
-                         decode_component(rgba[2] as f32 / 255.0, a, true), a);
-            visited += 1;
-            if color.3 > 0.0 {
-                src_nonzero += 1;
-            }
-            drawer.put_pixel((x, y), color, true)
+        let Some([r, g, b, a]) = image.get_pixel((texel_x as u32, texel_y as u32)) else {
+            continue;
+        };
+        if a == 0 || alpha == 0.0 {
+            continue;
         }
-    }
-    {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n < 12 {
-            log!(
-                "DRAW-DIAG #{n} ctx={}x{} bpc={} bpr={} alpha={:#x} order={:#x} ctm={:?} rect={:?} image={}x{} visited={} src_alpha_nonzero={}",
-                drawer.bitmap_info.width,
-                drawer.bitmap_info.height,
-                drawer.bitmap_info.bits_per_component,
-                drawer.bitmap_info.bytes_per_row,
-                drawer.bitmap_info.alpha_info,
-                drawer.bitmap_info.byte_order,
-                drawer.transform,
-                rect,
-                image_width,
-                image_height,
-                visited,
-                src_nonzero
-            );
-        }
+        let source_alpha = f32::from(a) / 255.0;
+        // Images store alpha-weighted components. The drawer's native color
+        // representation depends on the destination's alpha format.
+        let component_scale = if destination_is_premultiplied {
+            alpha / 255.0
+        } else {
+            1.0 / f32::from(a)
+        };
+        let convert = |component| gamma_decode((f32::from(component) * component_scale).min(1.0));
+        drawer.put_pixel((x, y), (convert(r), convert(g), convert(b), source_alpha * alpha), true);
     }
 }
 

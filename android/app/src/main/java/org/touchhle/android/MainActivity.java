@@ -11,10 +11,14 @@ package org.touchhle.android;
 import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.Intent;
+import android.content.res.Configuration;
+import android.content.res.Resources;
 import android.net.wifi.WifiManager;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.LocaleList;
 import android.provider.OpenableColumns;
 import android.util.Log;
 
@@ -30,6 +34,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 
 import org.json.JSONException;
 import org.json.JSONObject;
+import java.util.Locale;
 
 /**
  * A wrapper class over SDLActivity
@@ -706,6 +711,39 @@ public class MainActivity extends SDLActivity {
             "SDL2",
             "touchHLE"
         };
+    }
+
+    private static native void setSystemUiArabic(boolean arabic);
+
+    private static boolean isSystemLanguageArabic() {
+        try {
+            Configuration config = Resources.getSystem().getConfiguration();
+            Locale primary;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                LocaleList locales = config.getLocales();
+                primary = locales.isEmpty() ? null : locales.get(0);
+            } else {
+                primary = config.locale;
+            }
+            return primary != null && "ar".equals(primary.getLanguage());
+        } catch (RuntimeException error) {
+            Log.w(TAG, "Couldn't read the Android system language", error);
+            return false;
+        }
+    }
+
+    @Override
+    protected String[] getArguments() {
+        setSystemUiArabic(isSystemLanguageArabic());
+        return super.getArguments();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        if (!mBrokenLibraries) {
+            setSystemUiArabic(isSystemLanguageArabic());
+        }
     }
 
     @Override

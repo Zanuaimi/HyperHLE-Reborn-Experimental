@@ -76,3 +76,6 @@ xcuserdata/
 *-diag-results/
 build.log
 PLAN-*.md
+
+# sccache directory used by CI
+/.sccache/

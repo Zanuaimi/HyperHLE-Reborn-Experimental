@@ -14,8 +14,10 @@
 #include <CoreFoundation/CFRunLoop.h>
 #include <CoreFoundation/CFStream.h>
 #include <CoreFoundation/CFString.h>
+#include <CoreFoundation/CFTimeZone.h>
 #include <CoreFoundation/CFURL.h>
 #include <CoreFoundation/CFURLAccess.h>
+#include <CoreFoundation/CFUUID.h>
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -29,6 +31,7 @@
 #include <mach/kern_return.h>
 #include <mach/mach_time.h>
 #include <mach/thread_info.h>
+#include <malloc/malloc.h>
 #include <math.h>
 #include <pthread.h>
 #include <semaphore.h>
@@ -75,6 +78,115 @@ int test_CFBitVector_operations(void);
 
 extern NSString *const NSDefaultRunLoopMode;
 
+@interface NSURL (AVPlayerItemStatusTest)
++ (instancetype)fileURLWithPath:(NSString *)path;
+@end
+
+@interface AVPlayerItem : NSObject
+- (instancetype)initWithURL:(NSURL *)url;
+- (NSInteger)status;
+- (void)addObserver:(id)observer
+         forKeyPath:(NSString *)keyPath
+            options:(NSUInteger)options
+            context:(void *)context;
+- (void)removeObserver:(id)observer forKeyPath:(NSString *)keyPath;
+@end
+
+@interface AVPlayer : NSObject
+- (instancetype)initWithPlayerItem:(AVPlayerItem *)item;
+- (void)replaceCurrentItemWithPlayerItem:(AVPlayerItem *)item;
+@end
+
+@interface PlayerItemStatusObserver : NSObject {
+@public
+  NSUInteger changes;
+  NSInteger lastStatus;
+  BOOL matchingChangeValue;
+}
+@end
+
+@implementation PlayerItemStatusObserver
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                     ofObject:(AVPlayerItem *)item
+                       change:(NSDictionary *)change
+                      context:(void *)context {
+  changes++;
+  lastStatus = [item status];
+  matchingChangeValue = [[change objectForKey:@"new"]
+      isEqual:[NSNumber numberWithInt:lastStatus]];
+}
+@end
+
+// https://developer.apple.com/documentation/avfoundation/avplayeritem/status-swift.property
+int test_AVPlayerItem_preparation(void) {
+  // Two mono 16-bit PCM frames at 8 kHz.
+  static const uint8_t wav[] = {
+      'R', 'I', 'F', 'F', 40, 0, 0, 0, 'W', 'A', 'V', 'E',
+      'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0,
+      0x40, 0x1f, 0, 0, 0x80, 0x3e, 0, 0, 2, 0, 16, 0,
+      'd', 'a', 't', 'a', 4, 0, 0, 0, 0, 0, 0, 0,
+  };
+  char path[1024];
+  const char *tmpdir = getenv("TMPDIR");
+  if (!tmpdir)
+    return -1;
+  const int length = snprintf(path, sizeof(path), "%s/player-item-status.wav", tmpdir);
+  if (length < 0 || (size_t)length >= sizeof(path))
+    return -1;
+  FILE *file = fopen(path, "wb");
+  if (!file)
+    return -2;
+  const size_t written = fwrite(wav, 1, sizeof(wav), file);
+  const int close_result = fclose(file);
+  if (written != sizeof(wav) || close_result != 0) {
+    unlink(path);
+    return -3;
+  }
+
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSString *filename = [NSString stringWithUTF8String:path];
+  NSURL *url = [NSURL fileURLWithPath:filename];
+  AVPlayerItem *item = [[AVPlayerItem alloc] initWithURL:url];
+  PlayerItemStatusObserver *observer = [PlayerItemStatusObserver new];
+  const NSUInteger initialAndNew = (1 << 2) | (1 << 0);
+  [item addObserver:observer forKeyPath:@"status" options:initialAndNew context:NULL];
+  AVPlayer *player = [[AVPlayer alloc] initWithPlayerItem:item];
+  int result = 0;
+  if ([item status] != 0 || observer->changes != 1 ||
+      observer->lastStatus != 0 || !observer->matchingChangeValue)
+    result = -4;
+  [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
+                       beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+  if (!result && ([item status] != 1 || observer->changes != 2 ||
+                  observer->lastStatus != 1 || !observer->matchingChangeValue))
+    result = -5;
+
+  [item removeObserver:observer forKeyPath:@"status"];
+  NSURL *missingURL = [NSURL fileURLWithPath:
+      [NSString stringWithFormat:@"%@-missing", filename]];
+  AVPlayerItem *missing = [[AVPlayerItem alloc] initWithURL:missingURL];
+  observer->changes = 0;
+  [missing addObserver:observer forKeyPath:@"status" options:initialAndNew context:NULL];
+  [player replaceCurrentItemWithPlayerItem:missing];
+  if (!result && ([missing status] != 0 || observer->changes != 1 ||
+                  observer->lastStatus != 0 || !observer->matchingChangeValue))
+    result = -6;
+  [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
+                       beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+  if (!result && ([missing status] != 2 || observer->changes != 2 ||
+                  observer->lastStatus != 2 || !observer->matchingChangeValue))
+    result = -7;
+
+  [missing removeObserver:observer forKeyPath:@"status"];
+  [player release];
+  [missing release];
+  [item release];
+  [observer release];
+  [pool drain];
+  unlink(path);
+  return result;
+}
+
 @interface ApplicationStorageProbe : UIApplication {
 @public
   void *engine;
@@ -105,6 +217,91 @@ int test_UIApplication_subclass_storage(void) {
     result = -3;
   [neighbour release];
   [app release];
+  return result;
+}
+
+@interface UITextField : UIControl
+- (void)setDelegate:(id)delegate;
+- (void)insertText:(NSString *)text;
+- (NSString *)text;
+- (void)setText:(NSString *)text;
+- (void)selectAll:(id)sender;
+- (BOOL)isEditing;
+@end
+
+// A field's value is still readable if an editing-ended callback replaces it.
+static int test_UITextField_text_snapshot_and_selection(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  UITextField *field = [[UITextField alloc] initWithFrame:(CGRect){{0, 0}, {160, 22}}];
+  [field insertText:@"first"];
+  NSString *snapshot = [field text];
+  [field selectAll:nil];
+  [field insertText:@"second"];
+  int result = [snapshot isEqual:@"first"] && [[field text] isEqual:@"second"] ? 0 : -1;
+  [field release];
+  [pool drain];
+  return result;
+}
+
+@interface UIAlertView : UIView
+- (instancetype)initWithTitle:(NSString *)title
+                      message:(NSString *)message
+                     delegate:(id)delegate
+            cancelButtonTitle:(NSString *)cancelTitle
+            otherButtonTitles:(NSString *)otherTitle, ...;
+- (void)show;
+- (BOOL)isVisible;
+@end
+
+@interface TextAlertDelegate : NSObject {
+@public
+  BOOL allowReturn;
+  NSUInteger returnCount;
+  NSInteger clickedIndex;
+}
+@end
+
+@implementation TextAlertDelegate
+- (BOOL)textFieldShouldReturn:(UITextField *)field {
+  returnCount++;
+  return allowReturn && [[field text] isEqualToString:@"Profile"];
+}
+- (void)alertView:(UIAlertView *)alert clickedButtonAtIndex:(NSInteger)index {
+  clickedIndex = index;
+}
+@end
+
+// https://developer.apple.com/documentation/uikit/uitextfielddelegate/textfieldshouldreturn(_:)
+int test_UITextField_return_in_alert(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  TextAlertDelegate *delegate = [TextAlertDelegate new];
+  delegate->clickedIndex = -1;
+  UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"Enter name"
+                                                 message:@""
+                                                delegate:delegate
+                                       cancelButtonTitle:@"Cancel"
+                                       otherButtonTitles:@"Save", nil];
+  UITextField *field = [[UITextField alloc]
+      initWithFrame:(CGRect){{0, 0}, {200, 30}}];
+  [field setDelegate:delegate];
+  [alert addSubview:field];
+  [alert show];
+  [field insertText:@"Profile\n"];
+  int result = 0;
+  if (delegate->returnCount != 1 || delegate->clickedIndex != -1 ||
+      ![alert isVisible] || ![field isEditing] ||
+      ![[field text] isEqualToString:@"Profile"])
+    result = -1;
+  delegate->allowReturn = YES;
+  [field insertText:@"\n"];
+  if (result == 0 &&
+      (delegate->returnCount != 2 || delegate->clickedIndex != 1 ||
+       [alert isVisible] || [field isEditing]))
+    result = -2;
+  [alert release];
+  [field release];
+  [delegate release];
+  [pool drain];
   return result;
 }
 
@@ -470,6 +667,133 @@ int test_dlopen_handle_lifetime_and_constants(void) {
   if (dlerror() == NULL || dlerror() != NULL)
     return -10;
   return dlclose(mainOnly);
+}
+
+// Darwin's CRT registers another handler while probing __cxa_finalize.
+// https://github.com/apple-oss-distributions/gcc/blob/24a5ff4087d09b1170bc4653c85bf2d8361b2320/gcc/config/darwin-crt3.c
+struct ExitHandlerProbe {
+  int (*registerHandler)(void (*)(void *), void *, void *);
+  int sequence;
+};
+
+static void exit_probe_first(void *arg) {
+  struct ExitHandlerProbe *probe = arg;
+  probe->sequence = probe->sequence * 10 + 1;
+}
+
+static void exit_probe_second(void *arg) {
+  struct ExitHandlerProbe *probe = arg;
+  probe->sequence = probe->sequence * 10 + 2;
+  if (probe->registerHandler(exit_probe_first, probe, probe) != 0)
+    probe->sequence = -1;
+}
+
+static int test_cxa_finalize_callbacks(void) {
+  void *libsystem = dlopen("/usr/lib/libSystem.B.dylib", RTLD_NOLOAD);
+  if (!libsystem)
+    return -1;
+  struct ExitHandlerProbe probe = {dlsym(libsystem, "__cxa_atexit"), 0};
+  void (*finalize)(void *) = dlsym(libsystem, "__cxa_finalize");
+  if (!probe.registerHandler || !finalize) {
+    dlclose(libsystem);
+    return -2;
+  }
+  int otherDSO;
+  int registered = probe.registerHandler(exit_probe_first, &probe, &otherDSO) |
+                   probe.registerHandler(exit_probe_second, &probe, &probe);
+  finalize(&probe);
+  int firstPass = probe.sequence;
+  finalize(&probe);
+  finalize(&otherDSO);
+  dlclose(libsystem);
+  return registered == 0 && firstPass == 21 && probe.sequence == 211 ? 0 : -3;
+}
+
+// https://developer.apple.com/documentation/foundation/netservice/errorcode-swift.type.property
+extern NSString *const NSNetServicesErrorCode;
+extern NSString *const NSNetServicesErrorDomain;
+
+@interface NSNetService : NSObject
+- (instancetype)initWithDomain:(NSString *)domain
+                          type:(NSString *)type
+                          name:(NSString *)name
+                          port:(int)port;
+- (NSString *)name;
+- (NSInteger)port;
+@end
+
+@interface NSNetServiceBrowser : NSObject
+- (void)setDelegate:(id)delegate;
+- (void)searchForServicesOfType:(NSString *)type inDomain:(NSString *)domain;
+@end
+
+@interface NetServiceErrorProbe : NSObject {
+@public
+  BOOL receivedError;
+}
+@end
+
+@implementation NetServiceErrorProbe
+- (void)netServiceBrowser:(NSNetServiceBrowser *)browser
+             didNotSearch:(NSDictionary *)error {
+  receivedError = [error count] == 2 &&
+                  [[error objectForKey:NSNetServicesErrorCode]
+                      isEqual:[NSNumber numberWithInt:-72004]] &&
+                  [[error objectForKey:NSNetServicesErrorDomain]
+                      isEqual:[NSNumber numberWithInt:10]];
+}
+@end
+
+// https://developer.apple.com/documentation/foundation/netservicebrowserdelegate/netservicebrowser(_:didnotsearch:)
+static int test_NSNetServices_error_keys(void) {
+  NSNetService *service = [[NSNetService alloc] initWithDomain:@"local."
+                                                         type:@"_test._tcp."
+                                                         name:@"TestApp"
+                                                         port:1234];
+  BOOL initialized = [[service name] isEqualToString:@"TestApp"] &&
+                     [service port] == 1234;
+  [service release];
+
+  NSNetServiceBrowser *browser = [[NSNetServiceBrowser alloc] init];
+  NetServiceErrorProbe *probe = [[NetServiceErrorProbe alloc] init];
+  [browser setDelegate:probe];
+  [browser searchForServicesOfType:@"" inDomain:@"local."];
+  BOOL receivedError = probe->receivedError;
+  [browser release];
+  [probe release];
+  return initialized && receivedError ? 0 : -1;
+}
+
+@interface NSObject (ClassObjectCopyingTest)
++ (id)copy;
++ (id)copyWithZone:(void *)zone;
++ (id)mutableCopy;
++ (id)mutableCopyWithZone:(void *)zone;
+@end
+
+@interface NSMutableDictionary : NSDictionary
+- (void)setObject:(id)object forKey:(id)key;
+@end
+
+// https://github.com/apple-oss-distributions/objc4/blob/fb265098298302243cd7eeaa1f63f0ba7786dd9a/runtime/NSObject.mm
+static int test_dictionary_class_keys(void) {
+  Class key = [NetServiceErrorProbe class];
+  if ([NetServiceErrorProbe copy] != key ||
+      [NetServiceErrorProbe copyWithZone:NULL] != key ||
+      [NetServiceErrorProbe mutableCopy] != key ||
+      [NetServiceErrorProbe mutableCopyWithZone:NULL] != key ||
+      [(id)key autorelease] != key)
+    return -1;
+
+  Class other = [NSString class];
+  NSMutableDictionary *dictionary = [[NSMutableDictionary alloc] init];
+  [dictionary setObject:@"first" forKey:(id)key];
+  [dictionary setObject:@"second" forKey:(id)other];
+  BOOL found = [dictionary count] == 2 &&
+               [[dictionary objectForKey:(id)key] isEqual:@"first"] &&
+               [[dictionary objectForKey:(id)other] isEqual:@"second"];
+  [dictionary release];
+  return found ? 0 : -2;
 }
 
 // A UIView subclass opts in to EAGL by overriding the backing-layer class.
@@ -907,6 +1231,32 @@ int test_NSBundle_subbundleCacheRetainsAutoreleasedBundle(void) {
   if (![[cached bundleIdentifier] isEqualToString:identifier])
     return -4;
   if ([cached pathForResource:@"marker" ofType:@"txt"] == nil)
+    return -5;
+  return 0;
+}
+
+// Test directory-scoped lookups with two resources that share a filename.
+int test_NSBundle_resource_subdirectory(void) {
+  NSBundle *mainBundle = [NSBundle mainBundle];
+  NSBundle *bundle = [NSBundle
+      bundleWithPath:[mainBundle pathForResource:@"TestResources" ofType:@"bundle"]];
+  NSString *scene = [bundle pathForResource:@"transition"
+                                    ofType:@"txt"
+                               inDirectory:@"Scene"];
+  if (![scene hasSuffix:@"/Scene/transition.txt"])
+    return -1;
+  NSString *cutscene = [bundle pathForResource:@"Cutscene/transition"
+                                       ofType:@"txt"];
+  if (![cutscene hasSuffix:@"/Cutscene/transition.txt"])
+    return -2;
+
+  if ([bundle pathForResource:@"transition"
+                       ofType:@"txt"
+                  inDirectory:@"Missing"] != nil)
+    return -3;
+  if ([bundle pathForResource:@"Missing/transition" ofType:@"txt"] != nil)
+    return -4;
+  if ([bundle pathForResource:@"transition" ofType:@"txt"] != nil)
     return -5;
   return 0;
 }
@@ -3104,19 +3454,26 @@ int test_pthread_mutex_recursive_trylock() {
   return 0;
 }
 
-int second_thread_thread_size_res = -1;
+static int second_thread_stack_res = -1;
+
+static int check_thread_stack(size_t expected_size) {
+  pthread_t thread = pthread_self();
+  size_t size = pthread_get_stacksize_np(thread);
+  uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(thread);
+  uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
+  return size == expected_size && top % getpagesize() == 0 &&
+                 frame >= top - size && frame < top
+             ? 0
+             : -1;
+}
 
 void *second_thread(void *arg) {
-  size_t stack_size = pthread_get_stacksize_np(pthread_self());
-  if (stack_size == 512 * 1024) {
-    second_thread_thread_size_res = 0;
-  }
+  second_thread_stack_res = check_thread_stack(512 * 1024);
   return NULL;
 }
 
 int test_pthread_get_stacksize_np() {
-  size_t stack_size = pthread_get_stacksize_np(pthread_self());
-  if (stack_size != 1024 * 1024 - getpagesize()) {
+  if (check_thread_stack(1024 * 1024 - getpagesize()) != 0) {
     return -1;
   }
 
@@ -3125,7 +3482,7 @@ int test_pthread_get_stacksize_np() {
     return -2;
   if (pthread_join(p, NULL) != 0)
     return -3;
-  if (second_thread_thread_size_res != 0)
+  if (second_thread_stack_res != 0)
     return -4;
 
   return 0;
@@ -4056,6 +4413,53 @@ int test_CGImage_JPEG() {
   CFRelease(rawData);
   CFRelease(imageRef);
   CFRelease(dataProvider);
+  return 0;
+}
+
+int test_CGImage_grayscale_PNG() {
+  // An 8-bit grayscale PNG with two rows of two distinct samples.
+  static const unsigned char png[] = {
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00,
+      0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02,
+      0x00, 0x00, 0x00, 0x02, 0x08, 0x00, 0x00, 0x00, 0x00, 0x57,
+      0xdd, 0x52, 0xf8, 0x00, 0x00, 0x00, 0x0e, 0x49, 0x44, 0x41,
+      0x54, 0x78, 0x9c, 0x63, 0x60, 0x70, 0x60, 0x68, 0xf8, 0x0f,
+      0x00, 0x03, 0x05, 0x01, 0xc0, 0x4e, 0x33, 0x5b, 0xe9, 0x00,
+      0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60,
+      0x82,
+  };
+  CFDataRef data = CFDataCreate(NULL, png, sizeof(png));
+  CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+  CGImageRef image = CGImageCreateWithPNGDataProvider(provider, NULL, false, 0);
+  CFRelease(provider);
+  CFRelease(data);
+  if (!image)
+    return -1;
+
+  // Check the source layout and that a cropped image keeps it.
+  CGImageRef cropped = CGImageCreateWithImageInRect(image, CGRectMake(1, 0, 1, 2));
+  CGImageRef images[] = {image, cropped};
+  for (int i = 0; i < 2; ++i) {
+    CGImageRef current = images[i];
+    if (!current || CGImageGetBitsPerPixel(current) != 8 ||
+        CGImageGetAlphaInfo(current) != kCGImageAlphaNone ||
+        CGColorSpaceGetNumberOfComponents(CGImageGetColorSpace(current)) != 1)
+      return -2;
+    size_t row = CGImageGetBytesPerRow(current);
+    CFDataRef raw = CGDataProviderCopyData(CGImageGetDataProvider(current));
+    if (!raw || row < 2 - i || CFDataGetLength(raw) < 2 * row)
+      return -3;
+    const unsigned char *samples = CFDataGetBytePtr(raw);
+    bool valid = i == 0
+                     ? samples[0] == 0 && samples[1] == 64 &&
+                           samples[row] == 128 && samples[row + 1] == 255
+                     : samples[0] == 64 && samples[row] == 255;
+    CFRelease(raw);
+    if (!valid)
+      return -4;
+  }
+  CGImageRelease(cropped);
+  CGImageRelease(image);
   return 0;
 }
 
@@ -7702,6 +8106,293 @@ int test_NSNotificationCenter_addObserver_nilName_removeObserver() {
   return 0;
 }
 
+// https://developer.apple.com/documentation/corefoundation/kcftimezonesystemtimezonedidchangenotification
+static int test_CFTimeZone_notification_name(void) {
+  CFStringRef name = kCFTimeZoneSystemTimeZoneDidChangeNotification;
+  return name && CFEqual(name, CFSTR("kCFTimeZoneSystemTimeZoneDidChangeNotification"))
+             ? 0
+             : -1;
+}
+
+// https://developer.apple.com/documentation/corefoundation/cfuuidcreatestring(_:_:)
+static int test_CFUUIDCreateString_ownership(void) {
+  NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+  CFUUIDRef uuid = CFUUIDCreate(kCFAllocatorDefault);
+  CFStringRef text = CFUUIDCreateString(kCFAllocatorDefault, uuid);
+  CFRelease(uuid);
+  [pool drain];
+  int result = text && CFStringGetLength(text) == 36 ? 0 : -1;
+  if (text)
+    CFRelease(text);
+  return result;
+}
+
+// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/posix_memalign.3.html
+static int test_aligned_heap_allocations(void) {
+  const size_t alignment = 16 * 1024;
+  const size_t size = 837;
+  void *memory = NULL;
+  if (posix_memalign(&memory, alignment, size) || !memory)
+    return -1;
+  if ((uintptr_t)memory % alignment || malloc_size(memory) < size) {
+    free(memory);
+    return -2;
+  }
+  memset(memory, 0xa5, size);
+  free(memory);
+
+  malloc_zone_t *zone = malloc_default_zone();
+  memory = malloc_zone_memalign(zone, alignment, size);
+  if (!memory)
+    return -3;
+  if ((uintptr_t)memory % alignment || malloc_size(memory) < size) {
+    malloc_zone_free(zone, memory);
+    return -4;
+  }
+  memset(memory, 0x5a, size);
+  malloc_zone_free(zone, memory);
+  return 0;
+}
+
+@interface LayerTextProbe : UILabel {
+@public
+  unsigned drawings;
+}
+@end
+
+@implementation LayerTextProbe
+- (void)drawRect:(CGRect)rect {
+  ++drawings;
+  [super drawRect:rect];
+}
+@end
+
+// https://developer.apple.com/documentation/quartzcore/calayerdelegate/draw(_:in:)
+static int test_label_layer_draws_text(void) {
+  LayerTextProbe *label = [[LayerTextProbe alloc]
+      initWithFrame:(CGRect){{0, 0}, {100, 30}}];
+  [label setText:@"Draw text"];
+  [label setTextColor:[UIColor blackColor]];
+  [[label layer] displayIfNeeded];
+  int result = label->drawings == 1 ? 0 : -1;
+  unsigned char pixels[100 * 30 * 4] = {0};
+  CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+  CGContextRef context = CGBitmapContextCreate(
+      pixels, 100, 30, 8, 100 * 4, space, kCGImageAlphaPremultipliedLast);
+  [[label layer] renderInContext:context];
+  CGContextRelease(context);
+  CGColorSpaceRelease(space);
+  [label release];
+  if (result != 0)
+    return result;
+  size_t painted = 0;
+  for (size_t i = 3; i < sizeof pixels; i += 4)
+    painted += pixels[i] != 0;
+  if (painted == 0 || painted == 100 * 30) {
+    fprintf(stderr, "Unexpected label pixel coverage: %zu of 3000\n", painted);
+    return -2;
+  }
+  return 0;
+}
+
+// A snapshot stays in the receiver's coordinate space and preserves the row
+// order of image contents when rendered through a UIKit image context.
+static int test_layer_snapshot_coordinates(void) {
+  NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+  CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+  unsigned char rows[] = {255, 0, 0, 255, 0, 0, 255, 255};
+  CGContextRef strip = CGBitmapContextCreate(
+      rows, 1, 2, 8, 4, space, kCGImageAlphaPremultipliedLast);
+  CGImageRef image = CGBitmapContextCreateImage(strip);
+  CGContextRelease(strip);
+
+  CGRect bounds = {{0, 0}, {8, 8}};
+  UIView *view = [[UIView alloc] initWithFrame:(CGRect){{42, 60}, {8, 8}}];
+  CALayer *tile = [[CALayer alloc] init];
+  [tile setFrame:(CGRect){{1, 2}, {4, 4}}];
+  [tile setContents:(id)image];
+  [[view layer] addSublayer:tile];
+
+  UIGraphicsBeginImageContextWithOptions(bounds.size, NO, 2);
+  [[view layer] renderInContext:UIGraphicsGetCurrentContext()];
+  UIImage *snapshot = UIGraphicsGetImageFromCurrentImageContext();
+  UIGraphicsEndImageContext();
+  UIGraphicsBeginImageContextWithOptions(bounds.size, YES, 2);
+  [snapshot drawInRect:bounds];
+  UIImage *redrawn = UIGraphicsGetImageFromCurrentImageContext();
+  UIGraphicsEndImageContext();
+  CGImageRelease(image);
+  [tile release];
+  [view release];
+  int result = 0;
+  CGImageRef snapshotImage = [redrawn CGImage];
+  CGSize snapshotSize = [snapshot size];
+  if (snapshotSize.width != 8 || snapshotSize.height != 8 ||
+      CGImageGetWidth(snapshotImage) != 16 || CGImageGetHeight(snapshotImage) != 16) {
+    result = -1;
+  } else {
+    // Normalize every platform's image format into known RGBA bytes.
+    unsigned char pixels[16 * 16 * 4] = {0};
+    CGContextRef target = CGBitmapContextCreate(
+        pixels, 16, 16, 8, 16 * 4, space, kCGImageAlphaPremultipliedLast);
+    CGContextDrawImage(target, (CGRect){{0, 0}, {16, 16}}, snapshotImage);
+    CGContextRelease(target);
+    unsigned char *top = &pixels[(5 * 16 + 4) * 4];
+    unsigned char *bottom = &pixels[(10 * 16 + 4) * 4];
+    if (top[0] < 220 || top[2] > 35 || bottom[2] < 220 || bottom[0] > 35)
+      result = -2;
+  }
+  CGColorSpaceRelease(space);
+  [pool drain];
+  return result;
+}
+
+@interface ButtonFactoryProbe : UIButton
+- (int)probe;
+@end
+
+@implementation ButtonFactoryProbe
+- (int)probe {
+  return 42;
+}
+@end
+
+// https://developer.apple.com/documentation/uikit/uibutton/init(type:)
+static int test_button_factory_uses_receiver(void) {
+  NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+  ButtonFactoryProbe *button =
+      [ButtonFactoryProbe buttonWithType:UIButtonTypeCustom];
+  int result = [button isKindOfClass:[ButtonFactoryProbe class]] &&
+                       [button probe] == 42
+                   ? 0
+                   : -1;
+  [pool drain];
+  return result;
+}
+
+// https://developer.apple.com/documentation/quartzcore/cakeyframeanimation
+static int test_keyframe_animation_inherits_timing(void) {
+  NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+  CAKeyframeAnimation *animation =
+      [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+  [animation setBeginTime:2.5];
+  [animation setRepeatCount:3];
+  NSMutableArray *values = [NSMutableArray array];
+  [values addObject:[NSNumber numberWithInt:0]];
+  [animation setValues:values];
+  [values addObject:[NSNumber numberWithInt:1]];
+  int result = [animation beginTime] == 2.5 && [animation repeatCount] == 3 &&
+                       [[animation values] count] == 1
+                   ? 0
+                   : -1;
+  [pool drain];
+  return result;
+}
+
+// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/open.2.html
+static int test_sandbox_file_permissions(void) {
+  char directory[1024], file[1024];
+  const char *tmp = getenv("TMPDIR");
+  if (!tmp || snprintf(directory, sizeof directory, "%s/modes-%d", tmp, getpid()) >= sizeof directory ||
+      snprintf(file, sizeof file, "%s/data", directory) >= sizeof file)
+    return -1;
+  mode_t old_mask = umask(0027);
+  int result = 0, fd = -1;
+  struct stat info;
+  if (mkdir(directory, 0777) != 0 || lstat(directory, &info) != 0 ||
+      (info.st_mode & 0777) != 0750 || info.st_uid != geteuid())
+    result = -2;
+  else if ((fd = open(file, O_RDWR | O_CREAT | O_EXCL, 0666)) < 0 ||
+           fstat(fd, &info) != 0 || (info.st_mode & 0777) != 0640 ||
+           info.st_uid != geteuid() || info.st_nlink != 1)
+    result = -3;
+  else if (chmod(file, 0600) != 0 || fstat(fd, &info) != 0 ||
+           (info.st_mode & 0777) != 0600)
+    result = -4;
+  else if (fchmod(fd, 0400) != 0 || lstat(file, &info) != 0 ||
+           (info.st_mode & 0777) != 0400)
+    result = -5;
+  if (fd >= 0)
+    close(fd);
+  unlink(file);
+  rmdir(directory);
+  umask(old_mask);
+  return result;
+}
+
+// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/dup.2.html
+static int test_stdio_descriptor_redirection(void) {
+  int ends[2];
+  if (pipe(ends) != 0)
+    return -1;
+  int saved = dup(STDERR_FILENO);
+  int flags = fcntl(ends[1], F_GETFL);
+  int result = 0;
+  struct stat info;
+  struct timeval timeout = {0};
+  fd_set writable;
+  FD_ZERO(&writable);
+  FD_SET(STDERR_FILENO, &writable);
+  if (saved < 0 || dup2(ends[1], STDERR_FILENO) != STDERR_FILENO)
+    result = -2;
+  else if (flags < 0 || fstat(STDERR_FILENO, &info) != 0 ||
+           !S_ISFIFO(info.st_mode) || isatty(STDERR_FILENO) ||
+           select(STDERR_FILENO + 1, NULL, &writable, NULL, &timeout) != 1 ||
+           !FD_ISSET(STDERR_FILENO, &writable))
+    result = -3;
+  else if (fcntl(ends[1], F_SETFL, flags | O_NONBLOCK) != 0 ||
+           !(fcntl(STDERR_FILENO, F_GETFL) & O_NONBLOCK) ||
+           fcntl(ends[1], F_SETFD, FD_CLOEXEC) != 0 ||
+           fcntl(STDERR_FILENO, F_GETFD) != 0)
+    result = -4;
+  else if (fprintf(stderr, "%s:%d", "pipe", 42) != 7 ||
+           fwrite("!", 1, 1, stderr) != 1 || fflush(stderr) != 0)
+    result = -5;
+
+  if (saved >= 0) {
+    if (dup2(saved, STDERR_FILENO) != STDERR_FILENO)
+      result = -6;
+    close(saved);
+  }
+  close(ends[1]);
+  char buffer[8];
+  if (result == 0 &&
+      (read(ends[0], buffer, sizeof buffer) != sizeof buffer ||
+       memcmp(buffer, "pipe:42!", sizeof buffer) != 0 ||
+       read(ends[0], buffer, 1) != 0))
+    result = -7;
+  close(ends[0]);
+  return result;
+}
+
+static void *write_after_yield(void *argument) {
+  int fd = *(int *)argument;
+  usleep(10000);
+  write(fd, "x", 1);
+  close(fd);
+  return NULL;
+}
+
+static int test_pipe_blocking_read(void) {
+  int ends[2];
+  if (pipe(ends) != 0)
+    return -1;
+  pthread_t writer;
+  if (pthread_create(&writer, NULL, write_after_yield, &ends[1]) != 0) {
+    close(ends[0]);
+    close(ends[1]);
+    return -2;
+  }
+  char byte;
+  int result = read(ends[0], &byte, 1) == 1 && byte == 'x' &&
+                       read(ends[0], &byte, 1) == 0
+                   ? 0
+                   : -3;
+  pthread_join(writer, NULL);
+  close(ends[0]);
+  return result;
+}
+
 // clang-format off
 // The tests re-ported from the post-merge commits of PR #259 sit after the
 // FUNC_DEF table, so they have to be declared before it, like they were
@@ -8011,6 +8702,8 @@ struct {
     FUNC_DEF(test_strcspn),
     FUNC_DEF(test_mbstowcs),
     FUNC_DEF(test_UIApplication_subclass_storage),
+    FUNC_DEF(test_AVPlayerItem_preparation),
+    FUNC_DEF(test_UITextField_return_in_alert),
     FUNC_DEF(test_c_locale_codecs_and_collation),
     FUNC_DEF(test_time_format_buffer_limits),
     FUNC_DEF(test_wide_numeric_prefixes),
@@ -8055,6 +8748,17 @@ struct {
     FUNC_DEF(test_CFURL),
     FUNC_DEF(test_CFHost_result_ownership),
     FUNC_DEF(test_CFBitVector_operations),
+    FUNC_DEF(test_UITextField_text_snapshot_and_selection),
+    FUNC_DEF(test_CFTimeZone_notification_name),
+    FUNC_DEF(test_NSNetServices_error_keys),
+    FUNC_DEF(test_dictionary_class_keys),
+    FUNC_DEF(test_cxa_finalize_callbacks),
+    FUNC_DEF(test_CFUUIDCreateString_ownership),
+    FUNC_DEF(test_aligned_heap_allocations),
+    FUNC_DEF(test_label_layer_draws_text),
+    FUNC_DEF(test_layer_snapshot_coordinates),
+    FUNC_DEF(test_button_factory_uses_receiver),
+    FUNC_DEF(test_keyframe_animation_inherits_timing),
     FUNC_DEF(test_CFNumberCompare_simple),
     FUNC_DEF(test_CFNumber_type_queries),
     FUNC_DEF(test_ObjC_exception_catch_rethrow_cleanup),
@@ -8064,6 +8768,7 @@ struct {
     FUNC_DEF(test_CGGeometry),
     FUNC_DEF(test_CFURLHasDirectoryPath),
     FUNC_DEF(test_CGImage_JPEG),
+    FUNC_DEF(test_CGImage_grayscale_PNG),
     FUNC_DEF(test_NSRange_functions),
     FUNC_DEF(test_timegm_utc_conversion),
     FUNC_DEF(test_NSMutableString_deleteCharactersInRange),
@@ -8115,6 +8820,7 @@ struct {
     FUNC_DEF(test_NSLock_deadlines),
     FUNC_DEF(test_UIApplication_canOpenURL_own_registered_scheme),
     FUNC_DEF(test_NSBundle_subbundleCacheRetainsAutoreleasedBundle),
+    FUNC_DEF(test_NSBundle_resource_subdirectory),
     FUNC_DEF(test_dlsym_executable_exports),
     FUNC_DEF(test_dladdr_image_and_symbols),
     FUNC_DEF(test_dlopen_handle_lifetime_and_constants),
@@ -8134,6 +8840,9 @@ struct {
     FUNC_DEF(test_CFRunLoopContainsTimer),
     FUNC_DEF(test_CFURLCreatePropertyFromResource),
     FUNC_DEF(test_stat_inode_identifies_file),
+    FUNC_DEF(test_sandbox_file_permissions),
+    FUNC_DEF(test_stdio_descriptor_redirection),
+    FUNC_DEF(test_pipe_blocking_read),
     FUNC_DEF(test_access_mode_bits_and_TMPDIR),
     FUNC_DEF(test_random_device_filesystem),
     FUNC_DEF(test_NSPredicate_predicateWithBlock),

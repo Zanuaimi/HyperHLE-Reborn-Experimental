@@ -134,8 +134,55 @@ fn getsectiondata(
     };
     let address = section.addr;
     let section_size = section.size;
-    env.mem.write(size, section_size);
+    if !size.is_null() {
+        env.mem.write(size, section_size);
+    }
     Ptr::from_bits(address)
+}
+
+/// Returns the named segment's loaded address and, if `size_out` is non-null,
+/// its size. Apple's implementation leaves `size` untouched when absent.
+/// https://github.com/apple-oss-distributions/cctools/blob/cctools-973.0.1/libmacho/getsecbyname.c
+fn getsegmentdata(
+    env: &mut Environment,
+    header: ConstVoidPtr,
+    segment_name: ConstPtr<u8>,
+    size_out: MutPtr<u32>,
+) -> MutPtr<u8> {
+    if segment_name.is_null() {
+        return Ptr::null();
+    }
+    let Some(slide) = env.bins.iter().find(|image| image.text_base == header.to_bits()).map(|image| image.slide) else {
+        return Ptr::null();
+    };
+    let wanted = env.mem.cstr_at(segment_name);
+    let wanted = wanted[..wanted.len().min(NAME_FIELD_LEN as usize)].to_vec();
+    let base = header.to_bits();
+    let read_u32 = |env: &Environment, addr: u32| env.mem.read(ConstPtr::<u32>::from_bits(addr));
+    let mut cmd = base + SIZEOF_MACH_HEADER;
+    let end = cmd.saturating_add(read_u32(env, base + MACH_HEADER_SIZEOFCMDS_OFFSET));
+    for _ in 0..read_u32(env, base + MACH_HEADER_NCMDS_OFFSET) {
+        if end.saturating_sub(cmd) < 8 {
+            break;
+        }
+        let cmdsize = read_u32(env, cmd + 4);
+        if cmdsize < 8 || cmdsize > end - cmd {
+            break;
+        }
+        if read_u32(env, cmd) == LC_SEGMENT && cmdsize >= SIZEOF_SEGMENT_COMMAND {
+            let name = env.mem.bytes_at(ConstPtr::<u8>::from_bits(cmd + 8), NAME_FIELD_LEN);
+            let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+            if name == wanted.as_slice() {
+                if !size_out.is_null() {
+                    let size = read_u32(env, cmd + 28);
+                    env.mem.write(size_out, size);
+                }
+                return Ptr::from_bits(read_u32(env, cmd + 24).wrapping_add(slide));
+            }
+        }
+        cmd += cmdsize;
+    }
+    Ptr::null()
 }
 
 // --- dyld API functions ---
@@ -1134,6 +1181,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(get_end()),
     export_c_func!(get_etext()),
     export_c_func!(getsectiondata(_, _, _, _)),
+    export_c_func!(getsegmentdata(_, _, _)),
     export_c_func!(host_info(_, _, _, _)),
     export_c_func!(_NSGetMachExecuteHeader()),
     export_c_func!(getsectbynamefromheader(_, _, _)),

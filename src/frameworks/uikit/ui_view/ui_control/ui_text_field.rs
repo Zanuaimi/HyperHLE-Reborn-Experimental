@@ -5,12 +5,12 @@
  */
 //! `UITextField`.
 
-use super::{send_actions, UIControlEventEditingChanged};
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::get_static_str;
 use crate::frameworks::foundation::{ns_string, NSInteger, NSRange, NSUInteger};
 use crate::frameworks::uikit::ui_font::{UITextAlignment, UITextAlignmentLeft};
+use crate::frameworks::uikit::ui_keyboard::post_visibility_notification;
 use crate::frameworks::uikit::ui_view::ui_alert_view;
 use crate::frameworks::uikit::ui_view::ui_window::{
     UIKeyboardDidHideNotification, UIKeyboardDidShowNotification, UIKeyboardWillHideNotification,
@@ -18,7 +18,7 @@ use crate::frameworks::uikit::ui_view::ui_window::{
 };
 use crate::impl_HostObject_with_superclass;
 use crate::objc::{
-    id, msg, msg_class, msg_super, nil, objc_classes, release, retain, todo_objc_setter,
+    autorelease, id, msg, msg_class, msg_super, nil, objc_classes, release, retain, todo_objc_setter,
     ClassExports, NSZonePtr, SEL,
 };
 use crate::Environment;
@@ -55,6 +55,7 @@ struct UITextFieldHostObject {
     superclass: super::UIControlHostObject,
     delegate: id,
     editing: bool,
+    selected_all: bool,
     text_label: id,
     placeholder_label: id,
     background_view: id,
@@ -93,6 +94,7 @@ impl Default for UITextFieldHostObject {
             superclass: Default::default(),
             delegate: nil,
             editing: false,
+            selected_all: false,
             text_label: nil,
             placeholder_label: nil,
             background_view: nil,
@@ -197,6 +199,7 @@ fn layout_text_label(env: &mut Environment, text_field: id) {
     if label != nil {
         let bounds: CGRect = msg![env; text_field bounds];
         () = msg![env; label setFrame:bounds];
+        () = msg![env; text_field setNeedsLayout];
     }
 }
 
@@ -410,11 +413,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)text {
     let text_label = env.objc.borrow::<UITextFieldHostObject>(this).text_label;
-    msg![env; text_label text]
+    let text: id = msg![env; text_label text];
+    // A delegate can read the submitted text, then end editing. An
+    // editing-ended callback may replace the field's text before it returns.
+    retain(env, text);
+    autorelease(env, text)
 }
 
 - (())setText:(id)text {
-    let text_label = env.objc.borrow::<UITextFieldHostObject>(this).text_label;
+    let host = env.objc.borrow_mut::<UITextFieldHostObject>(this);
+    host.selected_all = false;
+    let text_label = host.text_label;
     let _: () = msg![env; text_label setText:text];
     () = msg![env; this layoutIfNeeded];
 }
@@ -630,6 +639,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     handle_text(env, this, text);
 }
 
+- (())selectAll:(id)_sender {
+    env.objc.borrow_mut::<UITextFieldHostObject>(this).selected_all = true;
+}
+
 - (())deleteBackward {
     // UIKeyInput is dynamically dispatched, including when an engine keeps its
     // visible text outside the UITextField and overrides deletion on an empty field.
@@ -672,16 +685,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 
     let center: id = msg_class![env; NSNotificationCenter defaultCenter];
-    let name = ns_string::get_static_str(env, UIKeyboardWillShowNotification);
-    let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
+    let previous = env.framework_state.uikit.ui_responder.first_responder;
+    if previous != nil && previous != this {
+        let resigned: bool = msg![env; previous resignFirstResponder];
+        if !resigned {
+            return false;
+        }
+    }
+    post_visibility_notification(env, UIKeyboardWillShowNotification, this);
 
     env.framework_state.uikit.ui_responder.first_responder = this;
     crate::frameworks::uikit::ui_keyboard::start_text_input(env);
 
-    let name = ns_string::get_static_str(env, UIKeyboardDidShowNotification);
-    let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
+    post_visibility_notification(env, UIKeyboardDidShowNotification, this);
 
     env.objc.borrow_mut::<UITextFieldHostObject>(this).editing = true;
+    () = msg![env; this setNeedsLayout];
     () = msg![env; this layoutIfNeeded];
 
         super::send_actions(env, this, nil, super::UIControlEventEditingDidBegin);
@@ -715,17 +734,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     // ask the same field to end editing again; it must see the committed state
     // rather than recursively beginning another keyboard dismissal.
     env.objc.borrow_mut::<UITextFieldHostObject>(this).editing = false;
+    () = msg![env; this setNeedsLayout];
     () = msg![env; this layoutIfNeeded];
     env.framework_state.uikit.ui_responder.first_responder = nil;
 
     let center: id = msg_class![env; NSNotificationCenter defaultCenter];
-    let name = ns_string::get_static_str(env, UIKeyboardWillHideNotification);
-    let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
+    post_visibility_notification(env, UIKeyboardWillHideNotification, this);
 
     crate::frameworks::uikit::ui_keyboard::stop_text_input(env);
 
-    let name = ns_string::get_static_str(env, UIKeyboardDidHideNotification);
-    let _: () = msg![env; center postNotificationName:name object:this userInfo:nil];
+    post_visibility_notification(env, UIKeyboardDidHideNotification, this);
 
         super::send_actions(env, this, nil, super::UIControlEventEditingDidEnd);
 
@@ -857,23 +875,26 @@ fn editing_change(old: &str, new: &str) -> (NSRange, String) {
 }
 
 pub fn handle_text(env: &mut Environment, text_field: id, text: String) {
-    // Android's IME sends the "done"/return action as text ending in a newline
-    // rather than as a separate return event. For an alert that is waiting for
-    // input, that means "the user finished typing": insert whatever came
-    // before the newline and confirm the alert.
+    // Some keyboards commit the text and the Return key in the same event.
     let (text, confirm) = match text.split_once('\n') {
-        Some((head, _)) if ui_alert_view::is_active_text_field(env, text_field) => {
-            (head.to_string(), true)
+        Some((head, _))
+            if text == "\n" || ui_alert_view::is_active_text_field(env, text_field) =>
+        {
+            (head.to_owned(), true)
         }
         _ => (text, false),
     };
-    // An empty replacement is a no-op keystroke. Appending it would post an
-    // editing change for a change that never happened, which apps driving
-    // their input loop from `UITextFieldTextDidChange` would act on.
-    if text.is_empty() {
-        if confirm { let _ = ui_alert_view::handle_return(env, text_field); }
-        return;
+    retain(env, text_field);
+    if !text.is_empty() {
+        insert_text(env, text_field, text);
     }
+    if confirm {
+        handle_return(env, text_field);
+    }
+    release(env, text_field);
+}
+
+fn insert_text(env: &mut Environment, text_field: id, text: String) {
     let txt = ns_string::from_rust_string(env, text);
     let text_label = env
         .objc
@@ -885,9 +906,11 @@ pub fn handle_text(env: &mut Environment, text_field: id, text: String) {
     }
 
     let len: NSUInteger = msg![env; curr_text length];
-    let range = NSRange {
-        location: len,
-        length: 0,
+    let selected = env.objc.borrow::<UITextFieldHostObject>(text_field).selected_all;
+    let range = if selected {
+        NSRange { location: 0, length: len }
+    } else {
+        NSRange { location: len, length: 0 }
     };
     let delegate: id = env
         .objc
@@ -909,16 +932,17 @@ pub fn handle_text(env: &mut Environment, text_field: id, text: String) {
     }
 
     if should {
-        let new_text: id = msg![env; curr_text stringByAppendingString:txt];
+        let new_text: id = if selected {
+            retain(env, txt)
+        } else {
+            msg![env; curr_text stringByAppendingString:txt]
+        };
         let _: () = msg![env; text_field setText:new_text];
         post_text_change(env, text_field);
         let _: () = msg![env; text_field setNeedsDisplay];
         release(env, new_text);
     }
     release(env, txt);
-    if confirm {
-        let _ = ui_alert_view::handle_return(env, text_field);
-    }
 }
 
 pub fn handle_backspace(env: &mut Environment, text_field: id) {
@@ -932,10 +956,14 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
         return;
     }
 
-    let range = NSRange {
-        location: len - 1,
-        length: 1,
+    let selected = env.objc.borrow::<UITextFieldHostObject>(text_field).selected_all;
+    let count = if selected {
+        len
+    } else {
+        ns_string::to_rust_string(env, curr_text)
+            .chars().next_back().map_or(1, |ch| ch.len_utf16() as NSUInteger)
     };
+    let range = NSRange { location: len - count, length: count };
     let empty = ns_string::get_static_str(env, "");
     let delegate: id = env
         .objc
@@ -957,7 +985,9 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
     }
 
     if should {
-        let new_text: id = msg![env; curr_text substringToIndex:(len - 1)];
+        let new_text: id = msg![env; curr_text substringToIndex:(range.location)];
+        // See `handle_text` above: go through `setText:` so that the
+        // `UITextFieldTextDidChangeNotification` observer is notified.
         let _: () = msg![env; text_field setText:new_text];
         post_text_change(env, text_field);
         let _: () = msg![env; text_field setNeedsDisplay];
@@ -965,37 +995,29 @@ pub fn handle_backspace(env: &mut Environment, text_field: id) {
 }
 
 pub fn handle_return(env: &mut Environment, text_field: id) {
-    // Delegate/action handlers may remove the sender from its view hierarchy.
+    // A delegate can validate the input or dismiss its alert during Return.
     retain(env, text_field);
-    // An alert that is waiting for text has no buttons to tap: its return key
-    // stands in for the default button. See ui_alert_view::handle_return.
-    if ui_alert_view::handle_return(env, text_field) {
-        release(env, text_field);
-        return;
-    }
     let delegate: id = env
         .objc
         .borrow::<UITextFieldHostObject>(text_field)
         .delegate;
-    if delegate != nil {
-        let isa: u32 = env.mem.read(delegate.cast());
-        if isa != 0 {
-            let sel: SEL = env
-                .objc
-                .register_host_selector("textFieldShouldReturn:".to_string(), &mut env.mem);
-            if msg![env; delegate respondsToSelector:sel] {
-                let should_return: bool = msg![env; delegate textFieldShouldReturn:text_field];
-                if !should_return {
-                    release(env, text_field);
-                    return;
-                }
-            }
+    let mut should_return = true;
+    if delegate != nil && env.mem.read(delegate.cast::<u32>()) != 0 {
+        let sel = env
+            .objc
+            .register_host_selector("textFieldShouldReturn:".to_string(), &mut env.mem);
+        if msg![env; delegate respondsToSelector:sel] {
+            should_return = msg![env; delegate textFieldShouldReturn:text_field];
         }
     }
-    // A Return key is also a target-action event. Nib-backed forms often
-    // connect this event without installing a text-field delegate.
-    // https://developer.apple.com/documentation/uikit/uicontrol/event/editingdidendonexit
-    super::send_actions(env, text_field, nil, super::UIControlEventEditingDidEndOnExit);
+    if should_return {
+        // A Return key is also a target-action event. Nib-backed forms often
+        // connect it without installing a text-field delegate.
+        // https://developer.apple.com/documentation/uikit/uicontrol/event/editingdidendonexit
+        super::send_actions(env, text_field, nil, super::UIControlEventEditingDidEndOnExit);
+        // A text alert's default button stands in for the Return key.
+        ui_alert_view::handle_return(env, text_field);
+    }
     release(env, text_field);
 }
 

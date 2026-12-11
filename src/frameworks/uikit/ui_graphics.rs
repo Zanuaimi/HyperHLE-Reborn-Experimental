@@ -11,16 +11,22 @@ use crate::frameworks::core_graphics::cg_bitmap_context::{
 };
 use crate::frameworks::core_graphics::cg_context::{
     CGContextClearRect, CGContextClipToRect, CGContextFillRect, CGContextRef, CGContextRelease,
-    CGContextRestoreGState, CGContextRetain, CGContextSaveGState, CGContextSetBlendMode,
+    CGContextRestoreGState, CGContextRetain, CGContextSaveGState, CGContextScaleCTM,
+    CGContextSetBlendMode, CGContextTranslateCTM,
+};
+use crate::frameworks::core_graphics::cg_image::{
+    kCGImageAlphaNoneSkipFirst, kCGImageAlphaPremultipliedFirst, kCGImageByteOrder32Little,
+    CGImageRelease,
 };
 use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::mem::{MutVoidPtr, Ptr};
 use crate::objc::{id, msg_class, nil};
-use crate::Environment;
+use crate::{Environment, ThreadId};
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct State {
-    pub(super) context_stack: Vec<CGContextRef>,
+    context_stacks: HashMap<ThreadId, Vec<(CGContextRef, Option<CGFloat>)>>,
     /// Page size while a PDF context is open; `None` otherwise.
     pub(super) pdf_bounds: Option<CGRect>,
 }
@@ -38,89 +44,95 @@ const MAX_IMAGE_BYTES: f64 = 256.0 * 1024.0 * 1024.0;
 // MARK: - Context stack
 
 pub fn UIGraphicsPushContext(env: &mut Environment, context: CGContextRef) {
+    push_context(env, context, None);
+}
+
+fn push_context(env: &mut Environment, context: CGContextRef, image_scale: Option<CGFloat>) {
     CGContextRetain(env, context);
     env.framework_state
         .uikit
         .ui_graphics
-        .context_stack
-        .push(context);
+        .context_stacks
+        .entry(env.current_thread)
+        .or_default()
+        .push((context, image_scale));
 }
 
 pub fn UIGraphicsPopContext(env: &mut Environment) {
-    if let Some(context) = env.framework_state.uikit.ui_graphics.context_stack.pop() {
+    let stacks = &mut env.framework_state.uikit.ui_graphics.context_stacks;
+    let Some(stack) = stacks.get_mut(&env.current_thread) else {
+        return;
+    };
+    let entry = stack.pop();
+    if stack.is_empty() {
+        stacks.remove(&env.current_thread);
+    }
+    if let Some((context, _)) = entry {
         CGContextRelease(env, context);
-    } else {
-        log!("Warning: UIGraphicsPopContext called on empty stack");
     }
 }
 
-pub fn UIGraphicsGetCurrentContext(env: &mut Environment) -> CGContextRef {
+fn current_context(env: &Environment) -> Option<(CGContextRef, Option<CGFloat>)> {
     env.framework_state
         .uikit
         .ui_graphics
-        .context_stack
+        .context_stacks
+        .get(&env.current_thread)?
         .last()
         .copied()
-        .unwrap_or(nil)
+}
+
+pub fn UIGraphicsGetCurrentContext(env: &mut Environment) -> CGContextRef {
+    current_context(env).map_or(nil, |(context, _)| context)
 }
 
 // MARK: - Image context
 
-/// Begin an offscreen bitmap context sized `size` at `scale`.
-/// A `scale` of 0.0 means the main screen scale, which is 1.0 here.
-/// `opaque` is ignored: the bitmap always has an alpha channel.
+/// https://developer.apple.com/documentation/uikit/uigraphicsbeginimagecontextwithoptions(_:_:_:)
 fn UIGraphicsBeginImageContextWithOptions(
     env: &mut Environment,
     size: CGSize,
-    _opaque: bool,
+    opaque: bool,
     scale: CGFloat,
 ) {
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
+    let scale = if scale == 0.0 {
+        super::ui_screen::screen_scale(env)
     } else {
-        1.0
+        scale
     };
-    let w = (size.width as f64 * scale as f64).ceil();
-    let h = (size.height as f64 * scale as f64).ceil();
-
-    // `!(x >= 1.0)` also rejects NaN. The byte cap keeps `width * 4` and
-    // `bytes_per_row * height` far below u32::MAX, so no overflow is possible.
+    let (w, h) = (f64::from(size.width) * f64::from(scale), f64::from(size.height) * f64::from(scale));
+    // `!(x >= 1.0)` also rejects NaN. Caps a garbage guest size.
     if !(w >= 1.0 && h >= 1.0) || w * h * 4.0 > MAX_IMAGE_BYTES {
-        log!(
-            "Warning: UIGraphicsBeginImageContextWithOptions: unusable size ({}, {}), skipping",
-            w,
-            h
-        );
+        log!("Warning: UIGraphicsBeginImageContextWithOptions: unusable size, skipping");
         return;
     }
-    let (width, height) = (w as u32, h as u32);
-    let bytes_per_row = width * 4;
-
-    // NULL data lets CGBitmapContextCreate allocate the buffer and own it, so
-    // it is freed together with the context. Passing a buffer of our own
-    // would leak it, because CG only frees buffers it allocated itself.
-    let data: MutVoidPtr = Ptr::null();
-
-    // kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big = 0x00020008
-    let context = CGBitmapContextCreate(
-        env,
-        data,
-        width as _,
-        height as _,
-        8,
-        bytes_per_row as _,
-        nil, // device RGB
-        0x0002_0008,
-    );
-
-    if context.is_null() {
-        log!("Warning: UIGraphicsBeginImageContextWithOptions: failed to create context");
-        return;
+    let width = (size.width * scale).ceil() as u32;
+    let height = (size.height * scale).ceil() as u32;
+    let alpha = if opaque {
+        kCGImageAlphaNoneSkipFirst
+    } else {
+        kCGImageAlphaPremultipliedFirst
+    };
+    let context = match width.checked_mul(4) {
+        Some(stride) if width > 0 && height > 0 && stride.checked_mul(height).is_some() => {
+            CGBitmapContextCreate(
+                env,
+                MutVoidPtr::null(),
+                width,
+                height,
+                8,
+                stride,
+                nil,
+                kCGImageByteOrder32Little | alpha,
+            )
+        }
+        _ => nil,
+    };
+    if !context.is_null() {
+        CGContextTranslateCTM(env, context, 0.0, height as CGFloat);
+        CGContextScaleCTM(env, context, scale, -scale);
     }
-
-    UIGraphicsPushContext(env, context);
-    // CGBitmapContextCreate returns a +1 ref; the push retained it, so drop
-    // the creation ref. The stack now holds the only reference.
+    push_context(env, context, Some(scale));
     CGContextRelease(env, context);
 }
 
@@ -128,36 +140,25 @@ fn UIGraphicsBeginImageContext(env: &mut Environment, size: CGSize) {
     UIGraphicsBeginImageContextWithOptions(env, size, false, 1.0);
 }
 
-/// Snapshot the current image context as an autoreleased UIImage. This does
-/// not pop the context: `UIGraphicsEndImageContext` does that.
+/// Snapshot the current image context as a UIImage.
 fn UIGraphicsGetImageFromCurrentImageContext(env: &mut Environment) -> id {
-    let context = UIGraphicsGetCurrentContext(env);
+    let Some((context, Some(scale))) = current_context(env) else {
+        return nil;
+    };
     if context.is_null() {
-        log!("Warning: UIGraphicsGetImageFromCurrentImageContext: no current context");
         return nil;
     }
     let cg_image = CGBitmapContextCreateImage(env, context);
-    if cg_image.is_null() {
-        log!("Warning: UIGraphicsGetImageFromCurrentImageContext: failed to create CGImage");
-        return nil;
-    }
-    let ui_image: id = msg_class![env; UIImage imageWithCGImage:cg_image];
-    crate::frameworks::core_graphics::cg_image::CGImageRelease(env, cg_image);
+    let ui_image: id =
+        msg_class![env; UIImage imageWithCGImage:cg_image scale:scale orientation:0i32];
+    CGImageRelease(env, cg_image);
     ui_image
 }
 
 fn UIGraphicsEndImageContext(env: &mut Environment) {
-    if env
-        .framework_state
-        .uikit
-        .ui_graphics
-        .context_stack
-        .is_empty()
-    {
-        log!("Warning: UIGraphicsEndImageContext called on empty stack");
-        return;
+    if matches!(current_context(env), Some((_, Some(_)))) {
+        UIGraphicsPopContext(env);
     }
-    UIGraphicsPopContext(env);
 }
 
 // MARK: - PDF context (stubs: no PDF is ever produced)

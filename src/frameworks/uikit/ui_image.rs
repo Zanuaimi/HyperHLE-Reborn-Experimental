@@ -4,7 +4,7 @@
 
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::core_graphics::cg_context::{
-    draw_image_region, CGContextDrawImage, CGContextRef,
+    draw_image_from_top_left, draw_image_region, CGContextRef,
 };
 use crate::frameworks::core_graphics::cg_image::{
     self, CGImageGetHeight, CGImageGetWidth, CGImageRef, CGImageRelease, CGImageRetain,
@@ -417,7 +417,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         env.objc.borrow_mut::<UIImageHostObject>(this).cg_image = get_dummy_cg_image(env);
         return this;
     };
-    let Ok(image) = Image::from_bytes(&bytes) else {
+    let Ok(image) = Image::from_bytes_with_channels(&bytes) else {
         log!(
             "UIImage: could not decode image file {:?} ({} bytes); \
              substituting a blank image",
@@ -440,7 +440,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     } else {
         1.0
     };
-    let cg = cg_image::from_image(env, image);
+    let cg = cg_image::from_decoded_image(env, image);
     let host = env.objc.borrow_mut::<UIImageHostObject>(this);
     host.cg_image = cg;
     host.scale = scale;
@@ -465,7 +465,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         return this;
     }
     let slice = ns_data::to_rust_slice(env, data);
-    let Ok(image) = Image::from_bytes(slice) else {
+    let Ok(image) = Image::from_bytes_with_channels(slice) else {
         log!(
             "UIImage: could not decode {} bytes of image data; \
              substituting a blank image",
@@ -477,7 +477,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         host.scale = normalized_scale;
         return this;
     };
-    let cg = cg_image::from_image(env, image);
+    let cg = cg_image::from_decoded_image(env, image);
     let host = env.objc.borrow_mut::<UIImageHostObject>(this);
     host.cg_image = cg;
     host.scale = normalized_scale;
@@ -592,7 +592,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             height: CGImageGetHeight(env, image) as CGFloat / scale,
         }
     };
-    CGContextDrawImage(env, context, rect, image);
+    draw_image_from_top_left(env, context, rect, image);
 }
 
 - (())drawInRect:(CGRect)rect {
@@ -614,7 +614,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if draw_nine_patch(env, context, image, rect, scale, left, top, right, bottom) {
         return;
     }
-    CGContextDrawImage(env, context, rect, image);
+    draw_image_from_top_left(env, context, rect, image);
 }
 
 // `blendMode` and `alpha` arguments are accepted and validated, but applying
@@ -641,7 +641,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if draw_nine_patch(env, context, image, rect, scale, left, top, right, bottom) {
         return;
     }
-    CGContextDrawImage(env, context, rect, image);
+    draw_image_from_top_left(env, context, rect, image);
 }
 
 - (())drawAtPoint:(CGPoint)point blendMode:(i32)_blend_mode alpha:(CGFloat)_alpha {
@@ -658,7 +658,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             height: CGImageGetHeight(env, image) as CGFloat / scale,
         }
     };
-    CGContextDrawImage(env, context, rect, image);
+    draw_image_from_top_left(env, context, rect, image);
 }
 
 // Apple: "Draws the image, tiled, in a rectangle." The receiver's CGImage is
@@ -686,7 +686,7 @@ pub const CLASSES: ClassExports = objc_classes! {
                 origin: CGPoint { x, y },
                 size: CGSize { width: tile_w, height: tile_h },
             };
-            CGContextDrawImage(env, context, tile_rect, image);
+            draw_image_from_top_left(env, context, tile_rect, image);
             x += tile_w;
         }
         y += tile_h;

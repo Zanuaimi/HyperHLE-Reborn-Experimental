@@ -126,6 +126,10 @@ SEL sel_registerName(const char *name);
 - (BOOL)isEqualToArray:(NSArray *)otherArray;
 @end
 
+@interface NSMutableArray<ObjectType> : NSArray<ObjectType>
+- (void)addObject:(ObjectType)object;
+@end
+
 @interface NSDictionary<KeyType, ObjectType> : NSObject
 + (instancetype)dictionaryWithObjects:(NSArray<ObjectType> *)objects
                               forKeys:(NSArray<KeyType> *)keys;
@@ -344,8 +348,14 @@ typedef struct _CGImage *CGImageRef;
 
 CGImageRef CGImageCreateWithJPEGDataProvider(CGDataProviderRef, const CGFloat *,
                                              bool, int);
+CGImageRef CGImageCreateWithPNGDataProvider(CGDataProviderRef, const CGFloat *,
+                                            bool, int);
+CGImageRef CGImageCreateWithImageInRect(CGImageRef, CGRect);
 size_t CGImageGetWidth(CGImageRef);
 size_t CGImageGetHeight(CGImageRef);
+size_t CGImageGetBitsPerPixel(CGImageRef);
+size_t CGImageGetBytesPerRow(CGImageRef);
+unsigned int CGImageGetAlphaInfo(CGImageRef);
 CGDataProviderRef CGImageGetDataProvider(CGImageRef);
 void CGImageRelease(CGImageRef image);
 
@@ -361,12 +371,15 @@ CGColorRef CGColorCreateGenericRGB(CGFloat red, CGFloat green, CGFloat blue,
 typedef struct _CGColorSpace *CGColorSpaceRef;
 
 CGColorSpaceRef CGColorSpaceCreateDeviceRGB(void);
+CGColorSpaceRef CGImageGetColorSpace(CGImageRef);
+size_t CGColorSpaceGetNumberOfComponents(CGColorSpaceRef);
 void CGColorSpaceRelease(CGColorSpaceRef cs);
 
 // `CGContext.h`
 
 typedef struct _CGContext *CGContextRef;
 
+#define kCGImageAlphaNone 0
 #define kCGImageAlphaPremultipliedLast 1
 
 CGContextRef CGBitmapContextCreate(void *data, size_t width, size_t height,
@@ -378,6 +391,7 @@ void CGContextRelease(CGContextRef c);
 void CGContextSetRGBFillColor(CGContextRef c, CGFloat r, CGFloat g, CGFloat b,
                               CGFloat a);
 void CGContextFillRect(CGContextRef c, CGRect rect);
+void CGContextDrawImage(CGContextRef c, CGRect rect, CGImageRef image);
 
 typedef enum {
   kCGBlendModeNormal,
@@ -425,7 +439,9 @@ CFTimeInterval CACurrentMediaTime();
 - (CFTimeInterval)duration;
 - (void)setDuration:(CFTimeInterval)duration;
 - (void)setBeginTime:(CFTimeInterval)beginTime;
+- (CFTimeInterval)beginTime;
 - (void)setRepeatCount:(float)repeatCount;
+- (float)repeatCount;
 - (void)setAutoreverses:(bool)autoreverses;
 @end
 @interface CAPropertyAnimation : CAAnimation
@@ -445,6 +461,8 @@ CFTimeInterval CACurrentMediaTime();
 @interface CALayer : NSObject
 - (CGFloat)contentsScale;
 - (void)setContents:(id)contents;
+- (void)addSublayer:(CALayer *)layer;
+- (void)displayIfNeeded;
 - (void)renderInContext:(CGContextRef)context;
 - (void)setAffineTransform:(CGAffineTransform)transform;
 - (void)setAnchorPoint:(CGPoint)point;
@@ -488,6 +506,7 @@ typedef enum {
 } UITextAlignment;
 
 typedef enum {
+  UIButtonTypeCustom = 0,
   UIButtonTypeRoundedRect = 1,
 } UIButtonType;
 
@@ -560,6 +579,7 @@ typedef enum {
 - (void)removeFromSuperview;
 - (NSArray<UIView *> *)subviews;
 - (void)layoutSubviews;
+- (void)drawRect:(CGRect)rect;
 - (void)setBackgroundColor:(UIColor *)color;
 - (CGFloat)alpha;
 - (void)setAlpha:(CGFloat)alpha;
@@ -582,7 +602,14 @@ typedef enum {
 @interface UIImage : NSObject
 + (instancetype)imageWithCGImage:(CGImageRef)cgImage;
 + (instancetype)imageNamed:(NSString *)name;
+- (CGImageRef)CGImage;
+- (CGSize)size;
+- (void)drawInRect:(CGRect)rect;
 @end
+void UIGraphicsBeginImageContextWithOptions(CGSize size, BOOL opaque, CGFloat scale);
+CGContextRef UIGraphicsGetCurrentContext(void);
+UIImage *UIGraphicsGetImageFromCurrentImageContext(void);
+void UIGraphicsEndImageContext(void);
 @interface UIImageView : UIView
 - (void)setImage:(UIImage *)image;
 @end

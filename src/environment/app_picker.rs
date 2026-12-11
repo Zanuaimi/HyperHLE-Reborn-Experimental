@@ -3,8 +3,10 @@
 mod access_prompt;
 mod archive_store;
 mod classic;
+mod localization;
 mod software_update;
 
+use self::localization::{Language, LanguagePreference, LocalizedViews, Text};
 use crate::bundle::Bundle;
 use crate::frameworks::core_graphics::cg_affine_transform::{
     CGAffineTransform, CGAffineTransformIdentity,
@@ -23,7 +25,7 @@ use crate::frameworks::foundation::ns_run_loop::run_run_loop_single_iteration;
 use crate::frameworks::foundation::ns_string;
 use crate::frameworks::foundation::NSInteger;
 use crate::frameworks::uikit::ui_font::{
-    UILineBreakModeWordWrap, UITextAlignmentCenter, UITextAlignmentLeft,
+    UILineBreakModeClip, UILineBreakModeWordWrap, UITextAlignmentCenter, UITextAlignmentLeft,
 };
 use crate::frameworks::uikit::ui_gesture_recognizer::{
     UISwipeGestureRecognizerDirectionLeft, UISwipeGestureRecognizerDirectionRight,
@@ -204,19 +206,31 @@ pub fn app_picker(
         return Ok((app_path, Vec::new()));
     }
 
-    let apps: Result<Vec<AppInfo>, String> = if !apps_dir.is_dir() {
-        Err(format!("The {} directory couldn't be found. Check you're running HyperHLE from the right directory.", apps_dir.display()))
+    let apps = if !apps_dir.is_dir() {
+        Err(AppListError::MissingDirectory)
     } else {
-        enumerate_apps(&apps_dir).map_err(|err| {
-            format!(
-                "Couldn't get list of apps in the {} directory: {}.",
-                apps_dir.display(),
-                err
-            )
-        })
+        enumerate_apps(&apps_dir).map_err(AppListError::ReadDirectory)
     };
 
     show_app_picker_gui(options, apps, show_lock_screen)
+}
+
+#[derive(Debug)]
+enum AppListError {
+    MissingDirectory,
+    ReadDirectory(std::io::Error),
+}
+
+impl AppListError {
+    fn message(&self, language: Language, directory: &Path) -> String {
+        let path = directory.display().to_string();
+        match self {
+            Self::MissingDirectory => language.format(Text::MissingAppsDirectory, &[&path]),
+            Self::ReadDirectory(error) => {
+                language.format(Text::ReadAppsDirectory, &[&path, &error.to_string()])
+            }
+        }
+    }
 }
 
 /// Result of scanning one app bundle: metadata plus the icon's raw bytes
@@ -626,6 +640,9 @@ struct AppPickerDelegateHostObject {
     corruption_cooldown: Option<CooldownPreset>,
     /// `Some(..)` only when the user just flipped the "Fix text" switch.
     fix_text: Option<bool>,
+    /// `Some(..)` only when the user just flipped the "Legacy GLES buffers"
+    /// switch.
+    legacy_gles_buffers: Option<bool>,
     memory_limit_tag: Option<i32>,
     memory_limit_toggle: bool,
     memory_limit_scroll_to: Option<CGFloat>,
@@ -649,6 +666,8 @@ struct AppPickerDelegateHostObject {
     settings_scroll_to: Option<CGFloat>,
     language_tag: Option<i32>,
     language_toggle: bool,
+    ui_language: Option<LanguagePreference>,
+    ui_language_toggle: bool,
     language_scroll_to: Option<CGFloat>,
     renderer_mode_toggle: bool,
     renderer_mode_scroll_to: Option<CGFloat>,
@@ -699,9 +718,9 @@ const MEMORY_LIMIT_CHOICES: &[Option<u32>] = &[
 const MEMORY_LIMIT_CUSTOM_TAG: i32 = MEMORY_LIMIT_CHOICES.len() as i32;
 
 /// The button title of the "RAM Limiter" dropdown for a choice.
-fn memory_limit_label(choice: Option<u32>) -> String {
+fn memory_limit_label(language: Language, choice: Option<u32>) -> String {
     match choice {
-        None => "Default".to_string(),
+        None => language.text(Text::Default).to_owned(),
         Some(mb) if mb >= 1024 && mb % 1024 == 0 => format!("{} GB", mb / 1024),
         Some(mb) => format!("{mb} MB"),
     }
@@ -766,7 +785,8 @@ fn custom_memory_limit_display(input: &str) -> String {
         return "—".to_string();
     }
     match custom_memory_limit_mb(input) {
-        Some(mb) => memory_limit_label(Some(mb)),
+        // An actual number has the same label in both languages.
+        Some(mb) => memory_limit_label(Language::English, Some(mb)),
         // Only reachable for "0": show what was typed so the keypad still
         // echoes the finger presses.
         None => format!("{input} MB"),
@@ -826,6 +846,11 @@ struct PickerSettings {
     gles2_mode: Gles2Mode,
     fix_text: Option<bool>,
     no_gles3: Option<bool>,
+    /// `--legacy-gles-buffers`: use the lenient pre-rework emulation of
+    /// OpenGL ES buffer objects, for games whose streaming loaders assume a
+    /// buffer mapping cannot fail. `None` keeps the default storage policy,
+    /// `Some(..)` is an explicit choice from Settings > Graphics.
+    legacy_gles_buffers: Option<bool>,
     /// `None` is "Default" (the Device model decides, unless an options file
     /// sets the cap).
     /// `Some(..)` is an explicit "RAM Limiter" choice, in MiB.
@@ -843,6 +868,7 @@ struct PickerSettings {
     analog_stick_tilt_controls: bool,
     device_model_tag: Option<i32>,
     language_tag: Option<i32>,
+    ui_language: LanguagePreference,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1187,6 +1213,9 @@ impl PickerSettings {
                 }
                 "fix_text" => set_bool_override(value, &mut settings.fix_text),
                 "no_gles3" => set_bool_override(value, &mut settings.no_gles3),
+                "legacy_gles_buffers" => {
+                    set_bool_override(value, &mut settings.legacy_gles_buffers)
+                }
                 "corruption_mode" => {
                     if let Some(mode) = CorruptionMode::from_short_name(value) {
                         settings.corruption_mode = mode;
@@ -1229,6 +1258,7 @@ impl PickerSettings {
                 }
                 "device_model_tag" => settings.device_model_tag = parse_optional_tag(value),
                 "language_tag" => settings.language_tag = parse_optional_tag(value),
+                "ui_language" => settings.ui_language = LanguagePreference::from_saved(value),
                 _ => (),
             }
         }
@@ -1299,6 +1329,7 @@ impl PickerSettings {
             ignore_main_runloop_stop: options.ignore_main_runloop_stop.then_some(true),
             fix_text: options.fix_text.then_some(true),
             no_gles3: options.no_gles3.then_some(true),
+            legacy_gles_buffers: options.legacy_gles_buffers.then_some(true),
             corruption_mode: CorruptionMode::Off,
             corruption_startup_delay: StartupDelayPreset::default(),
             corruption_cooldown: CooldownPreset::default(),
@@ -1315,6 +1346,7 @@ impl PickerSettings {
             analog_stick_tilt_controls: options.analog_stick_tilt_controls,
             device_model_tag: None,
             language_tag: None,
+            ui_language: LanguagePreference::Auto,
         }
     }
 
@@ -1374,6 +1406,7 @@ impl PickerSettings {
              corruption_max_offset={}\n\
              corruption_seed={}\n\
              gles2_mode={}\n\
+             legacy_gles_buffers={}\n\
              fps_limit={}\n\
              memory_limit_mb={}\n\
              cheat_engine={}\n\
@@ -1384,7 +1417,8 @@ impl PickerSettings {
              game_center_authenticated={}\n\
              analog_stick_tilt_controls={}\n\
              device_model_tag={}\n\
-             language_tag={}\n",
+             language_tag={}\n\
+             ui_language={}\n",
             self.scale_hack
                 .map_or_else(|| "default".to_string(), |n| n.to_string()),
             self.fullscreen,
@@ -1437,6 +1471,7 @@ impl PickerSettings {
                 .map_or_else(|| "unbounded".to_string(), |value| value.to_string()),
             self.corruption_seed,
             self.gles2_mode.short_name(),
+            optional_bool(self.legacy_gles_buffers),
             self.fps_limit
                 .map_or_else(|| "off".to_string(), |value| value.to_string()),
             self.memory_limit_mb
@@ -1450,6 +1485,7 @@ impl PickerSettings {
             self.analog_stick_tilt_controls,
             optional_tag(self.device_model_tag),
             optional_tag(self.language_tag),
+            self.ui_language.saved(),
         );
         atomic_write_picker_settings(&path, contents.as_bytes())
     }
@@ -2347,6 +2383,10 @@ const CLASSES: ClassExports = objc_classes! {
 - (())gles3Default { env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).no_gles3 = Some(None); }
 - (())gles3Disabled { env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).no_gles3 = Some(Some(true)); }
 - (())gles3Enabled { env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).no_gles3 = Some(Some(false)); }
+- (())legacyGlesBuffers:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).legacy_gles_buffers = Some(switch_state);
+}
 - (())overlayModeFull {
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).overlay_mode = Some(PerformanceOverlayMode::Full);
 }
@@ -2439,6 +2479,14 @@ const CLASSES: ClassExports = objc_classes! {
         env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).language_scroll_to = Some(position);
     }
 }
+- (())uiLanguage:(id)sender {
+    let tag: NSInteger = msg![env; sender tag];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).ui_language =
+        LanguagePreference::ALL.get(tag as usize).copied();
+}
+- (())uiLanguageToggle {
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).ui_language_toggle = true;
+}
 - (())iconTouchDown:(id)sender { // UIButton*
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).icon_touch_down = sender;
 }
@@ -2516,7 +2564,7 @@ const CLASSES: ClassExports = objc_classes! {
 
 fn show_app_picker_gui(
     mut options: Options,
-    apps: Result<Vec<AppInfo>, String>,
+    apps: Result<Vec<AppInfo>, AppListError>,
     show_lock_screen: bool,
 ) -> Result<(PathBuf, Vec<String>), String> {
     if std::env::consts::OS == "ios" && options.scale_hack.get() == 1 {
@@ -2545,10 +2593,23 @@ fn show_app_picker_gui(
 
 fn app_picker_inner(
     env: &mut Environment,
-    mut apps: Result<Vec<AppInfo>, String>,
+    mut apps: Result<Vec<AppInfo>, AppListError>,
     show_lock_screen: bool,
 ) -> (PathBuf, Vec<String>) {
     let mut option_args = Vec::new();
+    let angle_backend_available = crate::window::angle_backend_available();
+    let mut picker_settings = PickerSettings::load(&env.options, angle_backend_available);
+    let arabic_available = localization::prepare_arabic_fonts(env);
+    let resolve_language = |preference: LanguagePreference| {
+        if arabic_available {
+            preference.resolve(localization::system_is_arabic())
+        } else {
+            Language::English
+        }
+    };
+    let mut ui_language = resolve_language(picker_settings.ui_language);
+    let mut localized = LocalizedViews::default();
+    let apps_dir = paths::user_data_base_path().join(paths::APPS_DIR);
     // Note that objects are generally not released in this code, because they
     // don't need to be: the entire Environment is thrown away at the end.
 
@@ -2691,10 +2752,12 @@ fn app_picker_inner(
         };
         Some((app.path.clone(), app.display_name.clone(), image))
     });
+    let mut apps_error_label = nil;
     let mut icon_grid_stuff = match &mut apps {
         Ok(ref mut apps) => {
-            let mut icon_grid_stuff =
-                make_icon_grid(env, delegate, main_view, app_frame, apps.len());
+            let mut icon_grid_stuff = make_icon_grid(
+                env, delegate, main_view, app_frame, apps.len(), &mut localized, ui_language,
+            );
             update_icon_grid(env, &mut icon_grid_stuff, apps, 0, 0);
             Some(icon_grid_stuff)
         }
@@ -2708,8 +2771,9 @@ fn app_picker_inner(
             };
             let label: id = msg_class![env; UILabel alloc];
             let label: id = msg![env; label initWithFrame:label_frame];
-            let text = ns_string::from_rust_string(env, e.clone());
+            let text = ns_string::from_rust_string(env, e.message(ui_language, &apps_dir));
             () = msg![env; label setText:text];
+            release(env, text);
             () = msg![env; label setTextAlignment:UITextAlignmentCenter];
             () = msg![env; label setNumberOfLines:0]; // unlimited
             let text_color: id = msg_class![env; UIColor lightGrayColor];
@@ -2717,6 +2781,7 @@ fn app_picker_inner(
             let bg_color: id = msg_class![env; UIColor clearColor];
             () = msg![env; label setBackgroundColor:bg_color];
             () = msg![env; main_view addSubview:label];
+            apps_error_label = label;
             None
         }
     };
@@ -2735,9 +2800,8 @@ fn app_picker_inner(
         recent_app
             .as_ref()
             .map(|(_, name, image)| (name.as_str(), *image)),
+        &mut localized,
     );
-    let angle_backend_available = crate::window::angle_backend_available();
-    let mut picker_settings = PickerSettings::load(&env.options, angle_backend_available);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     env.window_mut()
         .set_preserve_aspect_ratio(picker_settings.preserve_aspect_ratio);
@@ -2759,6 +2823,8 @@ fn app_picker_inner(
         renderer_mode_dropdown_enabled,
         initial_quick_options_show_fps,
         show_fullscreen_row,
+        &mut localized,
+        ui_language,
     );
     let mut quick_options_show_fps = initial_quick_options_show_fps;
     let mut device_state = DropdownState {
@@ -2775,6 +2841,10 @@ fn app_picker_inner(
     };
     let mut memory_limit_state = DropdownState {
         selected: Some(memory_limit_tag(picker_settings.memory_limit_mb)),
+        ..Default::default()
+    };
+    let mut ui_language_state = DropdownState {
+        selected: Some(picker_settings.ui_language as i32),
         ..Default::default()
     };
     let mut last_saved_picker_settings = picker_settings.clone();
@@ -2861,13 +2931,13 @@ fn app_picker_inner(
     refresh_dropdown(
         env,
         &settings.device_dropdown,
-        &device_model_label_for_tag(device_state.selected),
+        &device_model_label_for_tag(ui_language, device_state.selected),
         &device_state,
     );
     refresh_dropdown(
         env,
         &settings.language_dropdown,
-        &language_label_for_tag(language_state.selected),
+        language_label_for_tag(ui_language, language_state.selected),
         &language_state,
     );
     refresh_dropdown(
@@ -2879,8 +2949,11 @@ fn app_picker_inner(
     refresh_dropdown(
         env,
         &settings.memory_limit_dropdown,
-        &memory_limit_label(picker_settings.memory_limit_mb),
+        &memory_limit_label(ui_language, picker_settings.memory_limit_mb),
         &memory_limit_state,
+    );
+    refresh_ui_language_dropdown(
+        env, &settings, ui_language, picker_settings.ui_language, &ui_language_state,
     );
 
     // Built after the settings screen, so that it is drawn on top of it.
@@ -2891,6 +2964,7 @@ fn app_picker_inner(
         app_frame.size,
         "deleteCancel",
         "deleteConfirm",
+        &mut localized,
     );
     let save_error_dialog = make_delete_dialog(
         env,
@@ -2899,9 +2973,11 @@ fn app_picker_inner(
         app_frame.size,
         "saveErrorDismiss",
         "saveErrorDismiss",
+        &mut localized,
     );
     // Same for the RAM limiter's "Custom…" keypad.
-    let custom_limit_dialog = make_custom_limit_dialog(env, delegate, main_view, app_frame.size);
+    let custom_limit_dialog =
+        make_custom_limit_dialog(env, delegate, main_view, app_frame.size, &mut localized);
     // What has been typed into the keypad so far, in decimal digits.
     let mut custom_limit_input = String::new();
 
@@ -2914,10 +2990,11 @@ fn app_picker_inner(
         app_frame.size,
         "resetSettingsCancel",
         "resetSettingsConfirm",
+        &mut localized,
     );
+    localized.update(env, ui_language);
     () = msg![env; window makeKeyAndVisible];
 
-    let apps_dir = paths::user_data_base_path().join(paths::APPS_DIR);
     let mut current_page: usize = 0;
     // Discard arrow presses made before the picker was shown.
     PENDING_ARROW_KEY.store(0, Ordering::Relaxed);
@@ -3126,9 +3203,9 @@ fn app_picker_inner(
                     set_dialog_content(
                         env,
                         &delete_dialog,
-                        &format!("Delete “{name}”?"),
-                        "This will delete the app and all of its saved data.",
-                        Some("Delete"),
+                        &ui_language.format(Text::DeleteAppQuestion, &[&name]),
+                        ui_language.text(Text::DeleteAppMessage),
+                        Some(ui_language.text(Text::Delete)),
                     );
                     show_delete_dialog(env, main_run_loop, delegate, &delete_dialog);
                 }
@@ -3300,7 +3377,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 refresh_dropdown(
                     env,
                     &settings.device_dropdown,
-                    &device_model_label_for_tag(device_state.selected),
+                    &device_model_label_for_tag(ui_language, device_state.selected),
                     &device_state,
                 );
             }
@@ -3309,8 +3386,14 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 refresh_dropdown(
                     env,
                     &settings.language_dropdown,
-                    &language_label_for_tag(language_state.selected),
+                    language_label_for_tag(ui_language, language_state.selected),
                     &language_state,
+                );
+            }
+            if ui_language_state.open {
+                ui_language_state.open = false;
+                refresh_ui_language_dropdown(
+                    env, &settings, ui_language, picker_settings.ui_language, &ui_language_state,
                 );
             }
             if memory_limit_state.open {
@@ -3318,7 +3401,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 refresh_dropdown(
                     env,
                     &settings.memory_limit_dropdown,
-                    &memory_limit_label(picker_settings.memory_limit_mb),
+                    &memory_limit_label(ui_language, picker_settings.memory_limit_mb),
                     &memory_limit_state,
                 );
             }
@@ -3331,6 +3414,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 delegate,
                 main_view,
                 app_frame,
+                ui_language,
             );
         } else if std::mem::take(&mut host_obj.scale_hack_default) {
             picker_settings.scale_hack = None;
@@ -3443,7 +3527,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 refresh_dropdown(
                     env,
                     &settings.memory_limit_dropdown,
-                    &memory_limit_label(picker_settings.memory_limit_mb),
+                    &memory_limit_label(ui_language, picker_settings.memory_limit_mb),
                     &memory_limit_state,
                 );
             }
@@ -3466,7 +3550,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 refresh_dropdown(
                     env,
                     &settings.memory_limit_dropdown,
-                    &memory_limit_label(picker_settings.memory_limit_mb),
+                    &memory_limit_label(ui_language, picker_settings.memory_limit_mb),
                     &memory_limit_state,
                 );
             }
@@ -3478,7 +3562,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             refresh_dropdown(
                 env,
                 &settings.memory_limit_dropdown,
-                &memory_limit_label(picker_settings.memory_limit_mb),
+                &memory_limit_label(ui_language, picker_settings.memory_limit_mb),
                 &memory_limit_state,
             );
         } else if std::mem::take(&mut host_obj.memory_limit_toggle) {
@@ -3486,7 +3570,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             refresh_dropdown(
                 env,
                 &settings.memory_limit_dropdown,
-                &memory_limit_label(picker_settings.memory_limit_mb),
+                &memory_limit_label(ui_language, picker_settings.memory_limit_mb),
                 &memory_limit_state,
             );
         } else if let Some(position) = std::mem::take(&mut host_obj.memory_limit_scroll_to) {
@@ -3495,7 +3579,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             refresh_dropdown(
                 env,
                 &settings.memory_limit_dropdown,
-                &memory_limit_label(picker_settings.memory_limit_mb),
+                &memory_limit_label(ui_language, picker_settings.memory_limit_mb),
                 &memory_limit_state,
             );
         } else if let Some(tag) = std::mem::take(&mut host_obj.device_model_tag) {
@@ -3505,7 +3589,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             refresh_dropdown(
                 env,
                 &settings.device_dropdown,
-                &device_model_label_for_tag(device_state.selected),
+                &device_model_label_for_tag(ui_language, device_state.selected),
                 &device_state,
             );
             let (width, height) = picker_touch_screen_size(&env.options, &picker_settings);
@@ -3521,7 +3605,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             refresh_dropdown(
                 env,
                 &settings.device_dropdown,
-                &device_model_label_for_tag(device_state.selected),
+                &device_model_label_for_tag(ui_language, device_state.selected),
                 &device_state,
             );
         } else if let Some(progress) = std::mem::take(&mut host_obj.settings_scroll_to) {
@@ -3535,7 +3619,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             refresh_dropdown(
                 env,
                 &settings.device_dropdown,
-                &device_model_label_for_tag(device_state.selected),
+                &device_model_label_for_tag(ui_language, device_state.selected),
                 &device_state,
             );
         } else if let Some(tag) = std::mem::take(&mut host_obj.renderer_mode_tag) {
@@ -3571,7 +3655,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             refresh_dropdown(
                 env,
                 &settings.language_dropdown,
-                &language_label_for_tag(language_state.selected),
+                language_label_for_tag(ui_language, language_state.selected),
                 &language_state,
             );
         } else if std::mem::take(&mut host_obj.language_toggle) {
@@ -3579,7 +3663,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             refresh_dropdown(
                 env,
                 &settings.language_dropdown,
-                &language_label_for_tag(language_state.selected),
+                language_label_for_tag(ui_language, language_state.selected),
                 &language_state,
             );
         } else if let Some(position) = std::mem::take(&mut host_obj.language_scroll_to) {
@@ -3588,8 +3672,18 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             refresh_dropdown(
                 env,
                 &settings.language_dropdown,
-                &language_label_for_tag(language_state.selected),
+                language_label_for_tag(ui_language, language_state.selected),
                 &language_state,
+            );
+        } else if let Some(preference) = host_obj.ui_language.take() {
+            picker_settings.ui_language = preference;
+            ui_language_state.selected = Some(preference as i32);
+            ui_language_state.open = false;
+            refresh_ui_language_dropdown(env, &settings, ui_language, preference, &ui_language_state);
+        } else if std::mem::take(&mut host_obj.ui_language_toggle) {
+            ui_language_state.open = !ui_language_state.open;
+            refresh_ui_language_dropdown(
+                env, &settings, ui_language, picker_settings.ui_language, &ui_language_state,
             );
         } else if host_obj.delete_cancel || host_obj.delete_confirm {
             let confirm = host_obj.delete_confirm && !host_obj.delete_cancel;
@@ -3814,12 +3908,16 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
         } else if let Some(no_gles3) = std::mem::take(&mut host_obj.no_gles3) {
             picker_settings.no_gles3 = no_gles3;
             update_segment_buttons(env, &settings.gles3_buttons, gles3_selected_index(no_gles3));
+        } else if let Some(legacy_gles_buffers) =
+            std::mem::take(&mut host_obj.legacy_gles_buffers)
+        {
+            picker_settings.legacy_gles_buffers = Some(legacy_gles_buffers);
         } else if let Some(fullscreen) = std::mem::take(&mut host_obj.fullscreen) {
             picker_settings.fullscreen = fullscreen;
         }
 
         let wheel = PENDING_MOUSE_WHEEL.swap(0, Ordering::Relaxed);
-        if wheel != 0 {
+        if wheel != 0 && !ui_language_state.open {
             let language_open = language_state.open;
             let memory_limit_open = memory_limit_state.open;
             let dropdown = if language_open {
@@ -3835,11 +3933,11 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 state.scroll = (state.scroll - wheel as isize)
                     .clamp(0, dropdown_max_scroll(dropdown.items.len()));
                 let label = if language_open {
-                    language_label_for_tag(state.selected)
+                    language_label_for_tag(ui_language, state.selected).to_owned()
                 } else if memory_limit_open {
-                    memory_limit_label(memory_limit_choice(state.selected))
+                    memory_limit_label(ui_language, memory_limit_choice(state.selected))
                 } else {
-                    device_model_label_for_tag(state.selected)
+                    device_model_label_for_tag(ui_language, state.selected)
                 };
                 refresh_dropdown(env, dropdown, &label, state);
             } else if !msg![env; (settings.main_view) isHidden] {
@@ -3871,6 +3969,7 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             reset_request,
             main_run_loop,
             delegate,
+            ui_language,
             (&settings, &reset_dialog, &save_error_dialog, &mut drafts),
         );
         picker_settings = drafts.picker_settings;
@@ -3893,6 +3992,44 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                     next_settings_save = Instant::now() + Duration::from_secs(1);
                 }
             }
+        }
+
+        let language = resolve_language(picker_settings.ui_language);
+        if language != ui_language {
+            ui_language = language;
+            localized.update(env, language);
+            if let (Some(grid), Ok(apps)) = (&mut icon_grid_stuff, &apps) {
+                grid.set_language(env, language, apps);
+            }
+            if let Err(error) = &apps {
+                let text = ns_string::from_rust_string(env, error.message(language, &apps_dir));
+                () = msg![env; apps_error_label setText:text];
+                release(env, text);
+            }
+            update_dropdown_titles(env, &settings.device_dropdown, device_model_dropdown_spec(language));
+            update_dropdown_titles(env, &settings.language_dropdown, language_dropdown_spec(language));
+            update_dropdown_titles(env, &settings.memory_limit_dropdown, memory_limit_dropdown_spec(language));
+            refresh_dropdown(
+                env, &settings.device_dropdown,
+                &device_model_label_for_tag(language, device_state.selected),
+                &device_state,
+            );
+            refresh_dropdown(
+                env, &settings.language_dropdown,
+                language_label_for_tag(language, language_state.selected),
+                &language_state,
+            );
+            refresh_dropdown(
+                env, &settings.memory_limit_dropdown,
+                &memory_limit_label(language, picker_settings.memory_limit_mb),
+                &memory_limit_state,
+            );
+            if let Some(dropdown) = &settings.ui_language_dropdown {
+                update_dropdown_titles(env, dropdown, ui_language_dropdown_spec(language));
+            }
+            refresh_ui_language_dropdown(
+                env, &settings, language, picker_settings.ui_language, &ui_language_state,
+            );
         }
 
         // Detect .ipa files copied in by the "+" tile flow and refresh the
@@ -4053,6 +4190,11 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
     }
     if let Some(enabled) = picker_settings.dladdr {
         option_args.push(quick_options_dladdr_argument(enabled).to_string());
+    }
+    // Same policy as the other switches: an untouched switch leaves any
+    // per-app `--legacy-gles-buffers` in the options files in charge.
+    if let Some(enabled) = picker_settings.legacy_gles_buffers {
+        option_args.push(quick_options_legacy_gles_buffers_argument(enabled).to_string());
     }
 
     if let Some(tag) = device_state.selected {
@@ -4329,6 +4471,7 @@ struct IconGridStuff {
     edit_done: id,
     editing_since: Option<Instant>,
     jiggle_frame: u64,
+    language: Language,
 }
 
 fn make_icon_grid(
@@ -4337,6 +4480,8 @@ fn make_icon_grid(
     main_view: id,
     app_frame: CGRect,
     total_app_count: usize,
+    localized: &mut LocalizedViews,
+    language: Language,
 ) -> IconGridStuff {
     let layout = app_picker_layout(app_frame.size.width, app_frame.size.height);
     let num_cols = APP_PICKER_ICON_COLS;
@@ -4474,7 +4619,7 @@ fn make_icon_grid(
         env,
         delegate,
         app_picker_edit_done_frame(app_frame.size),
-        "Done",
+        "",
         classic::Finish::BarButton,
         true,
         "finishIconEditing",
@@ -4482,6 +4627,7 @@ fn make_icon_grid(
     let label: id = msg![env; edit_done titleLabel];
     let font: id = msg_class![env; UIFont boldSystemFontOfSize:12.0f32];
     () = msg![env; label setFont:font];
+    localized.button(edit_done, Text::Done);
     () = msg![env; edit_done setHidden:true];
     () = msg![env; main_view addSubview:edit_done];
     IconGridStuff {
@@ -4495,6 +4641,7 @@ fn make_icon_grid(
         placeholder_icon: None,
         pages,
         icon_map: HashMap::new(),
+        language,
     }
 }
 
@@ -4646,9 +4793,7 @@ fn update_icon_grid(
 
         let badge = icon_grid_stuff.badges[&icon_button];
         () = msg![env; badge setTag:(app_idx as NSInteger)];
-        let name = ns_string::from_rust_string(env, format!("Delete {}", app.display_name));
-        () = msg![env; badge setAccessibilityLabel:name];
-        release(env, name);
+        set_delete_badge_label(env, badge, icon_grid_stuff.language, &app.display_name);
         () = msg![env; badge setHidden:(icon_grid_stuff.editing_since.is_none())];
         icon_grid_stuff.icon_map.insert(icon_button, app_idx);
     }
@@ -4662,7 +4807,22 @@ fn update_icon_grid(
     }
 }
 
+fn set_delete_badge_label(env: &mut Environment, badge: id, language: Language, name: &str) {
+    let label = ns_string::from_rust_string(env, language.format(Text::DeleteApp, &[name]));
+    () = msg![env; badge setAccessibilityLabel:label];
+    release(env, label);
+}
+
 impl IconGridStuff {
+    fn set_language(&mut self, env: &mut Environment, language: Language, apps: &[AppInfo]) {
+        self.language = language;
+        for (&button, &index) in &self.icon_map {
+            if let Some(app) = apps.get(index) {
+                set_delete_badge_label(env, self.badges[&button], language, &app.display_name);
+            }
+        }
+    }
+
     fn set_editing(&mut self, env: &mut Environment, editing: bool) {
         self.editing_since = editing.then(Instant::now);
         self.jiggle_frame = u64::MAX;
@@ -4905,6 +5065,9 @@ fn run_lock_screen(
             color,
         );
         () = msg![env; letter setTextAlignment:UITextAlignmentCenter];
+        // These cells are sized to each glyph's advance in the full string.
+        // Its standalone ink bounds can be slightly wider than that advance.
+        () = msg![env; letter setLineBreakMode:UILineBreakModeClip];
         () = msg![env; track addSubview:letter];
         shimmer_letters.push(letter);
         prefix_width = size.width;
@@ -5536,6 +5699,7 @@ fn make_dock(
     main_view: id,
     screen_size: CGSize,
     recent_app: Option<(&str, id)>,
+    localized: &mut LocalizedViews,
 ) -> id {
     let width = screen_size.width;
     let height = APP_PICKER_DOCK_HEIGHT;
@@ -5578,26 +5742,28 @@ fn make_dock(
     let recent_placeholder = make_icon_from_text(env, "↻", 34.0, 0.0, (0.25, 0.25, 0.25, 1.0));
     let browse_image = make_browse_app_icon(env);
     let step = DOCK_ICON_SIZE + gap;
-    make_dock_item(env, delegate, dock, first_x, plus_image, "Add .ipa", "addIpa", true);
-    make_dock_item(
+    let add_label = make_dock_item(env, delegate, dock, first_x, plus_image, "", "addIpa", true);
+    localized.bind_label(add_label, Text::AddIpa);
+    let settings_label = make_dock_item(
         env,
         delegate,
         dock,
         first_x + step,
         settings_image,
-        "Settings",
+        "",
         "settingsShow",
         true,
     );
+    localized.bind_label(settings_label, Text::Settings);
     let (recent_label, recent_image) = recent_app
         .map(|(name, image)| (name, image))
-        .unwrap_or(("Recent app", recent_placeholder));
+        .unwrap_or(("", recent_placeholder));
     // The recent-app shortcut is not a dock app of its own: on iOS 6 a
     // dock icon's reflection is the springboard's mirror of a system
     // dock icon, and mirroring a photographic app icon here only
     // produced a bright, broken smear behind its label. It gets no
     // reflection.
-    make_dock_item(
+    let recent_label = make_dock_item(
         env,
         delegate,
         dock,
@@ -5607,16 +5773,20 @@ fn make_dock(
         "openRecentApp",
         false,
     );
-    make_dock_item(
+    if recent_app.is_none() {
+        localized.bind_label(recent_label, Text::RecentApp);
+    }
+    let browse_label = make_dock_item(
         env,
         delegate,
         dock,
         first_x + step * 2.0,
         browse_image,
-        "Browse",
+        "",
         "addIpa",
         true,
     );
+    localized.bind_label(browse_label, Text::Browse);
     () = msg![env; main_view addSubview:dock];
     dock
 }
@@ -5632,7 +5802,7 @@ fn make_dock_item(
     label_text: &str,
     action: &str,
     reflect: bool,
-) {
+) -> id {
     // The reflection goes in first so that the icon is composited over the
     // top edge of it, like a real reflection in a glass shelf.
     let reflection_image = if reflect {
@@ -5704,6 +5874,7 @@ fn make_dock_item(
         height: 1.0,
     })];
     () = msg![env; dock addSubview:label];
+    label
 }
 
 /// Renders a smooth vertical gradient into a `UIImage`, given colour stops as
@@ -6739,7 +6910,7 @@ fn make_segment_buttons(
     let count = buttons.len() as CGFloat;
     let button_width = (frame.size.width - gap * (count - 1.0)) / count;
     let mut result = Vec::new();
-    for (i, &(title_text, selector)) in buttons.iter().enumerate() {
+    for (i, &(title, selector)) in buttons.iter().enumerate() {
         let button_frame = rect(
             frame.origin.x + (i as CGFloat) * (button_width + gap),
             frame.origin.y,
@@ -6748,7 +6919,7 @@ fn make_segment_buttons(
         );
         let button: id = msg_class![env; UIButton buttonWithType:UIButtonTypeCustom];
         () = msg![env; button setFrame:button_frame];
-        let text = ns_string::get_static_str(env, title_text);
+        let text = ns_string::get_static_str(env, title);
         () = msg![env; button setTitle:text forState:UIControlStateNormal];
         // FIXME: manually calling layoutSubviews shouldn't be needed?
         () = msg![env; button layoutSubviews];
@@ -6782,6 +6953,8 @@ enum SettingsRow {
     DeviceDropdown(&'static str, &'static str),
     /// The "Language" row (its dropdown is a root-level overlay).
     LanguageDropdown(&'static str, &'static str),
+    /// The "Launcher language" row (its dropdown is a root-level overlay).
+    UiLanguageDropdown(&'static str, &'static str),
     /// Title and description with switch: selector, initial state, enabled.
     Toggle(&'static str, &'static str, &'static str, bool, bool),
     /// Renderer mode dropdown.
@@ -6895,6 +7068,9 @@ fn settings_row_height(env: &mut Environment, row: &SettingsRow, inner_width: CG
         SettingsRow::LanguageDropdown(title, description) => {
             control_row_height(env, title, description, inner_width, 16.0, 140.0, 30.0)
         }
+        SettingsRow::UiLanguageDropdown(title, description) => {
+            control_row_height(env, title, description, inner_width, 16.0, 140.0, 30.0)
+        }
         SettingsRow::RendererDropdown(title, description) => {
             control_row_height(env, title, description, inner_width, 14.0, 120.0, 30.0)
         }
@@ -6970,6 +7146,8 @@ struct SettingsStuff {
     language_dropdown: SettingsDropdown,
     /// The "Renderer Mode" dropdown.
     renderer_dropdown: SettingsDropdown,
+    /// The "Launcher language" dropdown (Android only).
+    ui_language_dropdown: Option<SettingsDropdown>,
     /// The "RAM Limiter" dropdown.
     memory_limit_dropdown: SettingsDropdown,
 }
@@ -7001,7 +7179,7 @@ struct DropdownSpec {
     entries: Vec<(String, NSInteger)>,
     toggle_selector: &'static str,
     item_selector: &'static str,
-    scroll_selector: &'static str,
+    scroll_selector: Option<&'static str>,
     button_font_size: CGFloat,
 }
 
@@ -7041,9 +7219,39 @@ fn refresh_dropdown(
         state.scroll,
         dropdown.list_width,
     );
-    let title = ns_string::from_rust_string(env, format!("{label}  ›"));
-    () = msg![env; (dropdown.button) setTitle:title forState:UIControlStateNormal];
-    release(env, title);
+    // A leading chevron in an RTL line is drawn on the right of the label.
+    let title = if localization::contains_arabic(label) {
+        format!("›  {label}")
+    } else {
+        format!("{label}  ›")
+    };
+    set_picker_button_title(env, dropdown.button, &title);
+}
+
+fn refresh_ui_language_dropdown(
+    env: &mut Environment,
+    settings: &SettingsStuff,
+    language: Language,
+    preference: LanguagePreference,
+    state: &DropdownState,
+) {
+    if let Some(dropdown) = &settings.ui_language_dropdown {
+        refresh_dropdown(env, dropdown, language.text(preference.title()), state);
+    }
+}
+
+fn set_picker_button_title(env: &mut Environment, button: id, title: &str) {
+    let text = ns_string::from_rust_string(env, title.to_owned());
+    () = msg![env; button setTitle:text forState:UIControlStateNormal];
+    release(env, text);
+    let label: id = msg![env; button titleLabel];
+    localization::fit_arabic_label(env, label, title);
+}
+
+fn update_dropdown_titles(env: &mut Environment, dropdown: &SettingsDropdown, spec: DropdownSpec) {
+    for (&button, (title, _)) in dropdown.items.iter().zip(spec.entries) {
+        set_picker_button_title(env, button, &title);
+    }
 }
 
 /// The largest scroll offset for a list of `item_count` entries.
@@ -7099,6 +7307,8 @@ fn setup_settings(
     renderer_mode_dropdown_enabled: bool,
     show_fps: bool,
     show_fullscreen_row: bool,
+    localized: &mut LocalizedViews,
+    language: Language,
 ) -> SettingsStuff {
     let width = app_frame.size.width;
     let height = app_frame.size.height;
@@ -7134,10 +7344,10 @@ fn setup_settings(
     classic::bar(env, nav_bar, rect(0.0, status_offset, width, SETTINGS_NAV_BAR_HEIGHT), classic::Finish::Navigation);
     () = msg![env; settings_view addSubview:nav_bar];
 
-    let title = new_label(
+    let title = localized.label(
         env,
         rect(60.0, status_offset, width - 120.0, SETTINGS_NAV_BAR_HEIGHT),
-        "Settings",
+        Text::Settings,
         20.0,
         true,
         white,
@@ -7148,8 +7358,7 @@ fn setup_settings(
 
     let done: id = msg_class![env; UIButton buttonWithType:UIButtonTypeCustom];
     () = msg![env; done setFrame:(rect(width - 57.0, status_offset + 7.0, 52.0, 30.0))];
-    let done_text = ns_string::get_static_str(env, "Done");
-    () = msg![env; done setTitle:done_text forState:UIControlStateNormal];
+    localized.button(done, Text::Done);
     // FIXME: manually calling layoutSubviews shouldn't be needed?
     () = msg![env; done layoutSubviews];
     () = msg![env; done setTitleColor:white forState:UIControlStateNormal];
@@ -7380,6 +7589,13 @@ fn setup_settings(
                 ("Prefer context", "gles2Prefer"),
                 ("GL2.1", "gles2Compatibility"),
             ],
+        ),
+        SettingsRow::Toggle(
+            "Legacy GLES buffers",
+            "Uses the lenient pre-rework emulation of OpenGL ES buffer objects. Some games with streaming loaders assume a buffer mapping cannot fail; turn this on if one hangs or crashes while loading.",
+            "legacyGlesBuffers:",
+            picker_settings.legacy_gles_buffers.unwrap_or(false),
+            true,
         ),
         SettingsRow::Toggle(
             "Force Composition",
@@ -7667,11 +7883,13 @@ fn setup_settings(
     if cfg!(target_os = "android") {
         sections.push((
             "GENERAL",
-            vec![SettingsRow::Navigation(
-                "Software Update",
-                "Check Updates  ›",
-                "softwareUpdateShow",
-            )],
+            vec![
+                SettingsRow::Navigation("Software Update", "Check Updates  ›", "softwareUpdateShow"),
+                SettingsRow::UiLanguageDropdown(
+                    "Launcher language",
+                    "Language of this launcher. Automatic follows the system language.",
+                ),
+            ],
         ));
     }
     // The actions that undo something sit last, on their own, in red.
@@ -7690,6 +7908,7 @@ fn setup_settings(
     let mut device_dropdown: Option<SettingsDropdown> = None;
     let mut language_dropdown: Option<SettingsDropdown> = None;
     let mut renderer_dropdown: Option<SettingsDropdown> = None;
+    let mut ui_language_dropdown: Option<SettingsDropdown> = None;
     let mut memory_limit_dropdown: Option<SettingsDropdown> = None;
     let mut overlay_mode_buttons = Vec::new();
     let mut overlay_corner_buttons = Vec::new();
@@ -7863,7 +8082,7 @@ fn setup_settings(
                             30.0,
                         ),
                         menu_origin,
-                        device_model_dropdown_spec(),
+                        device_model_dropdown_spec(language),
                     ));
                 }
                 SettingsRow::LanguageDropdown(title, description) => {
@@ -7910,7 +8129,54 @@ fn setup_settings(
                             30.0,
                         ),
                         menu_origin,
-                        language_dropdown_spec(),
+                        language_dropdown_spec(language),
+                    ));
+                }
+                SettingsRow::UiLanguageDropdown(title, description) => {
+                    let dropdown_width: CGFloat = 140.0;
+                    let title_width = inner_width - 2.0 * side - dropdown_width - 8.0;
+                    let description_width = inner_width - 2.0 * side;
+                    let title_height = settings_text_height(env, title, 16.0, title_width);
+                    let band_height = title_height.max(30.0);
+                    let description_height = settings_text_height(
+                        env,
+                        description,
+                        SETTINGS_DESCRIPTION_FONT_SIZE,
+                        description_width,
+                    );
+                    let title_view = new_setting_title_label(
+                        env,
+                        rect(side, row_y + 8.0, title_width, title_height),
+                        title,
+                        16.0,
+                        black,
+                    );
+                    () = msg![env; group addSubview:title_view];
+                    let description_view = new_setting_description_label(
+                        env,
+                        rect(
+                            side,
+                            row_y + 8.0 + band_height + 4.0,
+                            description_width,
+                            description_height,
+                        ),
+                        description,
+                        gray_text,
+                    );
+                    () = msg![env; group addSubview:description_view];
+                    ui_language_dropdown = Some(make_settings_dropdown(
+                        env,
+                        delegate,
+                        group,
+                        settings_view,
+                        rect(
+                            inner_width - side - dropdown_width,
+                            row_y + 8.0 + (band_height - 30.0) / 2.0,
+                            dropdown_width,
+                            30.0,
+                        ),
+                        menu_origin,
+                        ui_language_dropdown_spec(language),
                     ));
                 }
                 SettingsRow::MemoryLimitDropdown(title, description) => {
@@ -7957,7 +8223,7 @@ fn setup_settings(
                             30.0,
                         ),
                         menu_origin,
-                        memory_limit_dropdown_spec(),
+                        memory_limit_dropdown_spec(language),
                     ));
                 }
                 SettingsRow::RendererDropdown(title, description) => {
@@ -8051,11 +8317,14 @@ fn setup_settings(
                         delegate,
                         rect(inner_width - side - switch_width, row_y + 8.0, switch_width, band_height),
                         &switch_images,
-                        title,
+                        localized,
                         selector,
                         default_state,
                         enabled,
                     );
+                    let name = ns_string::from_rust_string(env, title.to_string());
+                    () = msg![env; switch setAccessibilityLabel:name];
+                    release(env, name);
                     () = msg![env; group addSubview:switch];
                     toggle_switches.push((selector_name, switch));
                 }
@@ -8251,6 +8520,7 @@ fn setup_settings(
             .expect("the settings screen always has a language row"),
         renderer_dropdown: renderer_dropdown
             .expect("the settings screen always has a renderer mode row"),
+        ui_language_dropdown,
         memory_limit_dropdown: memory_limit_dropdown
             .expect("the settings screen always has a RAM limiter row"),
     }
@@ -8279,11 +8549,11 @@ const SETTINGS_SCROLLBAR_HIT_WIDTH: CGFloat = 28.0;
 /// then one entry per [crate::window::DeviceFamily] in `ALL_SELECTABLE` order.
 /// Model titles include portrait pixel resolution and use each model's own
 /// picker tag, so saved settings survive changes to the display order.
-fn device_model_entries() -> Vec<(String, NSInteger)> {
+fn device_model_entries(language: Language) -> Vec<(String, NSInteger)> {
     use crate::window::DeviceFamily;
     let mut entries: Vec<(String, NSInteger)> = Vec::new();
-    entries.push(("Default".to_string(), DEVICE_TAG_DEFAULT));
-    entries.push(("Auto".to_string(), DEVICE_TAG_AUTO));
+    entries.push((language.text(Text::Default).to_owned(), DEVICE_TAG_DEFAULT));
+    entries.push((language.text(Text::Auto).to_owned(), DEVICE_TAG_AUTO));
     for family in DeviceFamily::ALL_SELECTABLE {
         let Some(tag) = family.tag() else {
             continue;
@@ -8305,12 +8575,12 @@ fn device_model_resolution_label(family: &crate::window::DeviceFamily) -> String
 }
 
 /// The spec of the "Device model" dropdown.
-fn device_model_dropdown_spec() -> DropdownSpec {
+fn device_model_dropdown_spec(language: Language) -> DropdownSpec {
     DropdownSpec {
-        entries: device_model_entries(),
+        entries: device_model_entries(language),
         toggle_selector: "deviceModelToggle",
         item_selector: "deviceModel:",
-        scroll_selector: "deviceModelScroll:forEvent:",
+        scroll_selector: Some("deviceModelScroll:forEvent:"),
         button_font_size: 14.0,
     }
 }
@@ -8320,23 +8590,23 @@ fn device_model_dropdown_spec() -> DropdownSpec {
 /// override, so the game sees the host's own language settings. Only codes
 /// that ns_bundle.rs maps to `.lproj` folders are listed, with English as a
 /// fallback.
-const LANGUAGE_CHOICES: &[(&str, Option<&str>)] = &[
-    ("Auto", None),
-    ("English", Some("en")),
-    ("Русский", Some("ru,en")),
-    ("Deutsch", Some("de,en")),
-    ("Français", Some("fr,en")),
-    ("Español", Some("es,en")),
-    ("Italiano", Some("it,en")),
-    ("Português", Some("pt,en")),
-    ("Nederlands", Some("nl,en")),
-    ("Svenska", Some("sv,en")),
-    ("Dansk", Some("da,en")),
-    ("Norsk", Some("no,en")),
-    ("Suomi", Some("fi,en")),
-    ("Türkçe", Some("tr,en")),
-    ("日本語", Some("ja,en")),
-    ("简体中文", Some("zh-Hans,zh,en")),
+const LANGUAGE_CHOICES: &[(Text, Option<&str>)] = &[
+    (Text::Auto, None),
+    (Text::English, Some("en")),
+    (Text::Russian, Some("ru,en")),
+    (Text::German, Some("de,en")),
+    (Text::French, Some("fr,en")),
+    (Text::Spanish, Some("es,en")),
+    (Text::Italian, Some("it,en")),
+    (Text::Portuguese, Some("pt,en")),
+    (Text::Dutch, Some("nl,en")),
+    (Text::Swedish, Some("sv,en")),
+    (Text::Danish, Some("da,en")),
+    (Text::Norwegian, Some("no,en")),
+    (Text::Finnish, Some("fi,en")),
+    (Text::Turkish, Some("tr,en")),
+    (Text::Japanese, Some("ja,en")),
+    (Text::Chinese, Some("zh-Hans,zh,en")),
 ];
 
 const RENDERER_MODE_ANGLE_TAG: NSInteger = 2000;
@@ -8350,7 +8620,7 @@ fn renderer_mode_dropdown_spec() -> DropdownSpec {
         ],
         toggle_selector: "rendererModeToggle",
         item_selector: "rendererMode:",
-        scroll_selector: "rendererModeScroll:forEvent:",
+        scroll_selector: Some("rendererModeScroll:forEvent:"),
         button_font_size: 16.0,
     }
 }
@@ -8379,47 +8649,57 @@ fn renderer_mode_label_for_tag(tag: Option<i32>) -> String {
 }
 
 /// The spec of the "Language" dropdown.
-fn language_dropdown_spec() -> DropdownSpec {
+fn language_dropdown_spec(language: Language) -> DropdownSpec {
     DropdownSpec {
         entries: LANGUAGE_CHOICES
             .iter()
             .enumerate()
-            .map(|(idx, (title, _))| (title.to_string(), idx as NSInteger))
+            .map(|(idx, &(title, _))| (language.text(title).to_owned(), idx as NSInteger))
             .collect(),
         toggle_selector: "languageToggle",
         item_selector: "language:",
-        scroll_selector: "languageScroll:forEvent:",
+        scroll_selector: Some("languageScroll:forEvent:"),
+        button_font_size: 16.0,
+    }
+}
+
+fn ui_language_dropdown_spec(language: Language) -> DropdownSpec {
+    DropdownSpec {
+        entries: LanguagePreference::ALL
+            .iter()
+            .map(|&preference| (language.text(preference.title()).to_owned(), preference as NSInteger))
+            .collect(),
+        toggle_selector: "uiLanguageToggle",
+        item_selector: "uiLanguage:",
+        scroll_selector: None,
         button_font_size: 16.0,
     }
 }
 
 /// The spec of the "RAM Limiter" dropdown: the presets, then a "Custom…" row
 /// at the bottom that opens the size keypad.
-fn memory_limit_dropdown_spec() -> DropdownSpec {
+fn memory_limit_dropdown_spec(language: Language) -> DropdownSpec {
     DropdownSpec {
         entries: MEMORY_LIMIT_CHOICES
             .iter()
             .enumerate()
-            .map(|(idx, choice)| (memory_limit_label(*choice), idx as NSInteger))
+            .map(|(idx, choice)| (memory_limit_label(language, *choice), idx as NSInteger))
             .chain(std::iter::once((
-                "Custom…".to_string(),
+                language.text(Text::Custom).to_owned(),
                 MEMORY_LIMIT_CUSTOM_TAG as NSInteger,
             )))
             .collect(),
         toggle_selector: "memoryLimitToggle",
         item_selector: "memoryLimit:",
-        scroll_selector: "memoryLimitScroll:forEvent:",
+        scroll_selector: Some("memoryLimitScroll:forEvent:"),
         button_font_size: 16.0,
     }
 }
 
 /// The button title of the language dropdown for the chosen tag.
-fn language_label_for_tag(tag: Option<i32>) -> String {
+fn language_label_for_tag(language: Language, tag: Option<i32>) -> &'static str {
     let idx = tag.unwrap_or(0) as usize;
-    LANGUAGE_CHOICES
-        .get(idx)
-        .map_or("Auto", |choice| choice.0)
-        .to_string()
+    language.text(LANGUAGE_CHOICES.get(idx).map_or(Text::Auto, |choice| choice.0))
 }
 
 /// The launch argument for the chosen language, or `None` for "Auto".
@@ -8431,14 +8711,14 @@ fn language_argument(tag: Option<i32>) -> Option<String> {
 
 /// Human-readable label for a device-model choice tag, used as the dropdown
 /// button title.
-fn device_model_label_for_tag(tag: Option<i32>) -> String {
+fn device_model_label_for_tag(language: Language, tag: Option<i32>) -> String {
     use crate::window::DeviceFamily;
     match tag.map(|t| t as NSInteger) {
-        None | Some(DEVICE_TAG_DEFAULT) => "Default".to_string(),
-        Some(DEVICE_TAG_AUTO) => "Auto".to_string(),
+        None | Some(DEVICE_TAG_DEFAULT) => language.text(Text::Default).to_owned(),
+        Some(DEVICE_TAG_AUTO) => language.text(Text::Auto).to_owned(),
         Some(idx) => DeviceFamily::for_tag(idx as usize)
             .map(|family| device_model_resolution_label(&family))
-            .unwrap_or_else(|| "Default".to_string()),
+            .unwrap_or_else(|| language.text(Text::Default).to_owned()),
     }
 }
 
@@ -8581,7 +8861,8 @@ fn make_settings_dropdown(
 
     // The dropdown list, placed on the Settings screen (not inside the
     // scroll view, so it is never clipped). Clipped to its own bounds.
-    let visible_menu_height = (DEVICE_MENU_VISIBLE_ITEMS as CGFloat) * DEVICE_MENU_ITEM_HEIGHT;
+    let visible_menu_height = entries.len().min(DEVICE_MENU_VISIBLE_ITEMS) as CGFloat
+        * DEVICE_MENU_ITEM_HEIGHT;
     let menu_frame = CGRect {
         origin: menu_origin,
         size: CGSize {
@@ -8629,9 +8910,7 @@ fn make_settings_dropdown(
             },
         };
         let item_btn: id = msg_class![env; UIButton buttonWithType:UIButtonTypeCustom];
-        let text = ns_string::from_rust_string(env, title);
-        () = msg![env; item_btn setTitle:text forState:UIControlStateNormal];
-        release(env, text);
+        set_picker_button_title(env, item_btn, &title);
         () = msg![env; item_btn setTitleColor:white forState:UIControlStateNormal];
         () = msg![env; item_btn setFrame:item_frame];
         () = msg![env; item_btn layoutSubviews];
@@ -8646,7 +8925,7 @@ fn make_settings_dropdown(
     // Scrollbar track (full height), thumb, and the control that supports
     // clicking the track and dragging the thumb. A list that fits gets none of
     // them: there is nothing to scroll.
-    let thumb_view: id = if scrollable {
+    let thumb_view: id = if let Some(scroll_selector) = scroll_selector.filter(|_| scrollable) {
         let track_view: id = msg_class![env; UIView alloc];
         let track_frame = CGRect {
             origin: CGPoint {
@@ -8712,7 +8991,7 @@ fn make_settings_dropdown(
 fn reload_app_grid(
     env: &mut Environment,
     grid: &mut IconGridStuff,
-    apps: &mut Result<Vec<AppInfo>, String>,
+    apps: &mut Result<Vec<AppInfo>, AppListError>,
     current_page: &mut usize,
     apps_dir: &Path,
 ) -> usize {
@@ -8803,6 +9082,7 @@ fn make_delete_dialog(
     screen_size: CGSize,
     cancel_selector: &str,
     confirm_selector: &str,
+    localized: &mut LocalizedViews,
 ) -> DeleteDialog {
     let dimmer: id = msg_class![env; UIButton buttonWithType:UIButtonTypeCustom];
     () = msg![env; dimmer setFrame:(rect(0.0, 0.0, screen_size.width, screen_size.height))];
@@ -8859,11 +9139,12 @@ fn make_delete_dialog(
         env,
         delegate,
         rect(7.0, button_y, half - 10.0, DELETE_DIALOG_BUTTON_HEIGHT),
-        "Cancel",
+        "",
         classic::Finish::BarButton,
         true,
         cancel_selector,
     );
+    localized.button(cancel, Text::Cancel);
     () = msg![env; panel addSubview:cancel];
     let confirm = make_alert_button(
         env,
@@ -9137,6 +9418,7 @@ fn handle_reset_settings_request(
     request: ResetSettingsRequest,
     main_run_loop: id,
     delegate: id,
+    language: Language,
     screen: (
         &SettingsStuff,
         &DeleteDialog,
@@ -9186,13 +9468,13 @@ fn handle_reset_settings_request(
                     refresh_dropdown(
                         env,
                         &settings.device_dropdown,
-                        &device_model_label_for_tag(device_state.selected),
+                        &device_model_label_for_tag(language, device_state.selected),
                         device_state,
                     );
                     refresh_dropdown(
                         env,
                         &settings.language_dropdown,
-                        &language_label_for_tag(language_state.selected),
+                        language_label_for_tag(language, language_state.selected),
                         language_state,
                     );
                     memory_limit_state.selected =
@@ -9200,7 +9482,7 @@ fn handle_reset_settings_request(
                     refresh_dropdown(
                         env,
                         &settings.memory_limit_dropdown,
-                        &memory_limit_label(picker_settings.memory_limit_mb),
+                        &memory_limit_label(language, picker_settings.memory_limit_mb),
                         memory_limit_state,
                     );
                 }
@@ -9294,6 +9576,7 @@ fn make_custom_limit_dialog(
     delegate: id,
     main_view: id,
     screen_size: CGSize,
+    localized: &mut LocalizedViews,
 ) -> CustomLimitDialog {
     let dimmer: id = msg_class![env; UIButton buttonWithType:UIButtonTypeCustom];
     () = msg![env; dimmer setFrame:(rect(0.0, 0.0, screen_size.width, screen_size.height))];
@@ -9328,10 +9611,10 @@ fn make_custom_limit_dialog(
     () = msg![env; main_view addSubview:panel];
 
     let black = white;
-    let title = new_label(
+    let title = localized.label(
         env,
         rect(10.0, 8.0, width - 20.0, 22.0),
-        "RAM Limiter",
+        Text::RamLimiter,
         16.0,
         true,
         black,
@@ -9340,10 +9623,10 @@ fn make_custom_limit_dialog(
     () = msg![env; panel addSubview:title];
 
     let hint_color = white;
-    let hint = new_label(
+    let hint = localized.label(
         env,
         rect(10.0, 30.0, width - 20.0, 16.0),
-        "Size in MB: 10 = 10 MB, 3000 = 3 GB",
+        Text::RamSizeHint,
         11.0,
         false,
         hint_color,
@@ -9368,7 +9651,7 @@ fn make_custom_limit_dialog(
         ["1", "2", "3"],
         ["4", "5", "6"],
         ["7", "8", "9"],
-        ["Del", "0", ""],
+        ["", "0", ""],
     ];
     let keypad_height = (height - CUSTOM_LIMIT_ACTION_HEIGHT - CUSTOM_LIMIT_KEYPAD_TOP)
         .max(4.0 * 28.0);
@@ -9376,10 +9659,11 @@ fn make_custom_limit_dialog(
     let key_width = width / 3.0;
     for (row, row_keys) in keys.iter().enumerate() {
         for (column, key) in row_keys.iter().enumerate() {
-            if key.is_empty() {
+            let backspace = (row, column) == (3, 0);
+            if key.is_empty() && !backspace {
                 continue;
             }
-            let tag = if *key == "Del" {
+            let tag = if backspace {
                 CUSTOM_LIMIT_BACKSPACE_KEY as NSInteger
             } else {
                 key.parse::<NSInteger>().unwrap_or(0)
@@ -9397,6 +9681,9 @@ fn make_custom_limit_dialog(
                 tag,
                 blue,
             );
+            if backspace {
+                localized.button(button, Text::Backspace);
+            }
             () = msg![env; panel addSubview:button];
         }
     }
@@ -9416,21 +9703,23 @@ fn make_custom_limit_dialog(
         env,
         delegate,
         rect(6.0, actions_top + 2.0, half - 9.0, CUSTOM_LIMIT_ACTION_HEIGHT - 6.0),
-        "Cancel",
+        "",
         classic::Finish::BarButton,
         false,
         "memoryLimitCustomCancel",
     );
+    localized.button(cancel, Text::Cancel);
     () = msg![env; panel addSubview:cancel];
     let set = make_alert_button(
         env,
         delegate,
         rect(half + 3.0, actions_top + 2.0, half - 9.0, CUSTOM_LIMIT_ACTION_HEIGHT - 6.0),
-        "Set",
+        "",
         classic::Finish::Selected,
         true,
         "memoryLimitCustomConfirm",
     );
+    localized.button(set, Text::Set);
     () = msg![env; panel addSubview:set];
 
     CustomLimitDialog {
@@ -9522,6 +9811,14 @@ fn quick_options_rotation_fix_argument(enabled: bool) -> &'static str {
 /// at all, so an options-file default for the app still applies.
 fn quick_options_no_gles3_argument(no_gles3: Option<bool>) -> Option<&'static str> {
     no_gles3.map(|no| if no { "--no-gles3" } else { "--gles3" })
+}
+
+fn quick_options_legacy_gles_buffers_argument(enabled: bool) -> &'static str {
+    if enabled {
+        "--legacy-gles-buffers"
+    } else {
+        "--no-legacy-gles-buffers"
+    }
 }
 
 fn quick_options_fix_movie_player_argument(enabled: bool) -> &'static str {
@@ -9757,7 +10054,7 @@ mod device_model_resolution_tests {
 
     #[test]
     fn device_model_labels_show_portrait_pixel_resolution() {
-        let entries = device_model_entries();
+        let entries = device_model_entries(Language::English);
         for family in DeviceFamily::ALL_SELECTABLE {
             let tag = family.tag().unwrap() as NSInteger;
             let (label, _) = entries
@@ -9765,7 +10062,7 @@ mod device_model_resolution_tests {
                 .find(|(_, entry_tag)| *entry_tag == tag)
                 .unwrap();
             assert!(label.ends_with("px)"));
-            assert_eq!(&device_model_label_for_tag(Some(tag as i32)), label);
+            assert_eq!(&device_model_label_for_tag(Language::English, Some(tag as i32)), label);
         }
 
         for (family, expected) in [
@@ -9947,6 +10244,38 @@ mod quick_options_no_gles3_tests {
         set_bool_override(optional_bool(setting), &mut setting);
         assert_eq!(setting, None);
 
+        set_bool_override("true", &mut setting);
+        assert_eq!(setting, Some(true));
+        set_bool_override("false", &mut setting);
+        assert_eq!(setting, Some(false));
+    }
+}
+
+#[cfg(test)]
+mod quick_options_legacy_gles_buffers_tests {
+    use super::*;
+
+    #[test]
+    fn switch_emits_explicit_arguments_both_ways() {
+        assert_eq!(
+            quick_options_legacy_gles_buffers_argument(true),
+            "--legacy-gles-buffers"
+        );
+        assert_eq!(
+            quick_options_legacy_gles_buffers_argument(false),
+            "--no-legacy-gles-buffers"
+        );
+    }
+
+    #[test]
+    fn the_saved_file_round_trips_all_three_states() {
+        assert_eq!(optional_bool(None), "default");
+        assert_eq!(optional_bool(Some(true)), "true");
+        assert_eq!(optional_bool(Some(false)), "false");
+
+        let mut setting = None;
+        set_bool_override(optional_bool(setting), &mut setting);
+        assert_eq!(setting, None);
         set_bool_override("true", &mut setting);
         assert_eq!(setting, Some(true));
         set_bool_override("false", &mut setting);
@@ -10385,18 +10714,18 @@ mod limiter_option_tests {
 
     #[test]
     fn ram_limiter_choices_map_to_labels_and_tags() {
-        assert_eq!(memory_limit_label(None), "Default");
-        assert_eq!(memory_limit_label(Some(128)), "128 MB");
-        assert_eq!(memory_limit_label(Some(512)), "512 MB");
-        assert_eq!(memory_limit_label(Some(1024)), "1 GB");
-        assert_eq!(memory_limit_label(Some(2048)), "2 GB");
+        assert_eq!(memory_limit_label(Language::English, None), "Default");
+        assert_eq!(memory_limit_label(Language::English, Some(128)), "128 MB");
+        assert_eq!(memory_limit_label(Language::English, Some(512)), "512 MB");
+        assert_eq!(memory_limit_label(Language::English, Some(1024)), "1 GB");
+        assert_eq!(memory_limit_label(Language::English, Some(2048)), "2 GB");
 
-        assert_eq!(memory_limit_label(Some(32)), "32 MB");
-        assert_eq!(memory_limit_label(Some(64)), "64 MB");
-        assert_eq!(memory_limit_label(Some(3000)), "3000 MB");
+        assert_eq!(memory_limit_label(Language::English, Some(32)), "32 MB");
+        assert_eq!(memory_limit_label(Language::English, Some(64)), "64 MB");
+        assert_eq!(memory_limit_label(Language::English, Some(3000)), "3000 MB");
         // A size that isn't a round number of gigabytes stays in megabytes.
-        assert_eq!(memory_limit_label(Some(1536)), "1536 MB");
-        assert_eq!(memory_limit_label(Some(3072)), "3 GB");
+        assert_eq!(memory_limit_label(Language::English, Some(1536)), "1536 MB");
+        assert_eq!(memory_limit_label(Language::English, Some(3072)), "3 GB");
 
         for (idx, choice) in MEMORY_LIMIT_CHOICES.iter().enumerate() {
             assert_eq!(memory_limit_tag(*choice), idx as i32);
@@ -10446,7 +10775,7 @@ fn ram_limiter_arguments_are_only_emitted_for_explicit_choices() {
 
     #[test]
     fn the_ram_limiter_dropdown_ends_with_a_custom_row() {
-        let spec = memory_limit_dropdown_spec();
+        let spec = memory_limit_dropdown_spec(Language::English);
         assert_eq!(spec.entries.len(), MEMORY_LIMIT_CHOICES.len() + 1);
         let (title, tag) = spec.entries.last().unwrap();
         assert_eq!(title.as_str(), "Custom…");
@@ -10455,7 +10784,7 @@ fn ram_limiter_arguments_are_only_emitted_for_explicit_choices() {
         for (idx, (title, tag)) in spec.entries.iter().enumerate().take(MEMORY_LIMIT_CHOICES.len())
         {
             assert_eq!(*tag, idx as NSInteger);
-            assert_eq!(title.as_str(), memory_limit_label(MEMORY_LIMIT_CHOICES[idx]).as_str());
+            assert_eq!(title.as_str(), memory_limit_label(Language::English, MEMORY_LIMIT_CHOICES[idx]).as_str());
         }
     }
 
