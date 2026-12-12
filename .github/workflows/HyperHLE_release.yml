@@ -122,6 +122,7 @@ jobs:
       - name: Checkout HyperHLE
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
+          ref: ${{ github.sha }}
           submodules: recursive
           # The version string needs `rev-parse HEAD` and `git status`;
           # `describe --tags` only feeds a version-mismatch warning that is
@@ -307,6 +308,7 @@ jobs:
       - name: Checkout HyperHLE
         uses: actions/checkout@main
         with:
+          ref: ${{ github.sha }}
           submodules: recursive
           fetch-depth: 0
           fetch-tags: true
@@ -469,6 +471,7 @@ jobs:
       - name: Checkout HyperHLE
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
+          ref: ${{ github.sha }}
           submodules: recursive
           fetch-depth: 0
           fetch-tags: true
@@ -638,6 +641,7 @@ jobs:
     - name: Checkout HyperHLE
       uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
       with:
+        ref: ${{ github.sha }}
         submodules: recursive
         fetch-depth: 0
         fetch-tags: true
@@ -949,6 +953,7 @@ jobs:
       - name: Checkout HyperHLE
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
+          ref: ${{ github.sha }}
           submodules: recursive
           # Full history and tags: the app version comes from the latest
           # release tag and the build number from the commit count.
@@ -969,7 +974,18 @@ jobs:
           xcodebuild -version
 
       - name: Install build tools
-        run: brew install ninja ldid
+        run: |
+          # The Intel runner can have OpenSSL 1.1 linked in Homebrew's bin
+          # directory. The OpenSSL 3 dependency of ldid needs that link.
+          if [[ -n "$(brew list --versions openssl@1.1)" ]]; then
+            brew unlink openssl@1.1
+          fi
+          # Some runner images retain the link after the keg was removed.
+          openssl_link="$(brew --prefix)/bin/openssl"
+          if [[ -L "$openssl_link" && "$(readlink "$openssl_link")" == */openssl@1.1/* ]]; then
+            unlink "$openssl_link"
+          fi
+          brew install ninja ldid
 
       - name: Install the iOS Rust target
         run: |
@@ -1180,6 +1196,7 @@ jobs:
     - name: Checkout HyperHLE
       uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
       with:
+        ref: ${{ github.sha }}
         submodules: recursive
 
     - name: Install the Rust toolchain

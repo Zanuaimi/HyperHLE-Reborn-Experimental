@@ -37,6 +37,7 @@ pub mod hashtable;
 pub mod ifaddrs;
 pub mod keymgr;
 pub mod libkern;
+pub(crate) mod linux_arm;
 pub mod mach;
 pub mod mach_o;
 pub mod malloc;
@@ -188,6 +189,7 @@ pub struct State {
     dispatch: dispatch::State,
     dlfcn: dlfcn::State,
     keymgr: keymgr::State,
+    linux_arm: linux_arm::State,
     malloc: malloc::State,
     math: math::State,
     netdb: netdb::State,
@@ -200,7 +202,7 @@ pub struct State {
     pub xattr: sys::xattr::State,
     stdlib: stdlib::State,
     string: string::State,
-    signal: signal::State,
+    pub(crate) signal: signal::State,
     stdio: stdio::State,
     time: time::State,
     errno: errno::State,

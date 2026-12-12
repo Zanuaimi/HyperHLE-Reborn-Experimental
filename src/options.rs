@@ -346,6 +346,9 @@ pub struct Options {
     pub initial_orientation: DeviceOrientation,
     /// iOS version reported to guest applications. `None` uses the latest compatibility version.
     pub ios_version: Option<(i32, i32, i32)>,
+    /// Whether UIKit uses interface-oriented coordinates for the guest screen.
+    /// Derived from the app's launch configuration after loading its binary.
+    pub(crate) interface_oriented_screen: bool,
     /// On iOS, present an OpenGL ES 2.0 renderbuffer directly even when its
     /// CAEAGLayer is not the fullscreen layer, instead of going through the
     /// Core Animation composition path.
@@ -382,6 +385,8 @@ pub struct Options {
     pub preserve_dyld_stubs: bool,
     /// Resolve mapped image addresses for dladdr().
     pub dladdr: bool,
+    /// Use Linux ARM numbering for dynamically resolved libSystem syscall().
+    pub linux_arm_syscalls: bool,
     /// CPU affinity policy for the emulator thread on Android
     /// (`--affinity=`): `None` = default (big cores), or one of
     /// `all` / `off` / `big` / an explicit CPU list like `4-7`.
@@ -634,6 +639,7 @@ impl Default for Options {
             host_screen_size: None,
             initial_orientation: DeviceOrientation::Portrait,
             ios_version: None,
+            interface_oriented_screen: false,
             ios_es2_direct_present: false,
             scale_hack: NonZeroU32::new(1).unwrap(),
             ui_scale: NonZeroU32::new(2).unwrap(),
@@ -653,6 +659,7 @@ impl Default for Options {
             direct_memory_access: true,
             preserve_dyld_stubs: true,
             dladdr: true,
+            linux_arm_syscalls: false,
             affinity: None,
             gdb_listen_addrs: None,
             preferred_languages: None,
@@ -982,6 +989,10 @@ impl Options {
             self.dladdr = true;
         } else if arg == "--no-dladdr" {
             self.dladdr = false;
+        } else if arg == "--linux-arm-syscalls" {
+            self.linux_arm_syscalls = true;
+        } else if arg == "--no-linux-arm-syscalls" {
+            self.linux_arm_syscalls = false;
         } else if let Some(address) = arg.strip_prefix("--gdb=") {
             let addrs = address
                 .to_socket_addrs()

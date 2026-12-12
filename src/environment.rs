@@ -108,6 +108,9 @@ pub struct Thread {
     /// there is no known coroutine stack and the guard falls back to a depth
     /// cap.
     pub host_stack_base: usize,
+    /// Whether the emulator may free the stack after the thread exits.
+    owns_stack: bool,
+    pub(crate) signals: libc::signal::ThreadSignals,
 }
 
 impl Thread {
@@ -405,6 +408,8 @@ pub enum ThreadBlock {
     // Default state. (thread is not blocked)
     NotBlocked,
     PipeRead(crate::libc::posix_io::FileDescriptor),
+    // Thread is waiting for an unmasked signal.
+    Signal,
     // Thread is sleeping. (until Instant)
     Sleeping(Instant),
     // Guest deadline, rescaled dynamically by the game clock.
@@ -415,6 +420,8 @@ pub enum ThreadBlock {
     TimedMutex(MutexId, Instant),
     // Thread is waiting on a semaphore.
     Semaphore(Rc<libc::semaphore::SemaphoreWaiter>),
+    // Thread is waiting on a Linux futex word.
+    LinuxFutex(Rc<libc::linux_arm::FutexWaiter>),
     // Thread is waiting on a condition variable
     Condition(MutPtr<pthread_cond_t>, Option<Duration>),
     // Thread is waiting for another thread to finish (joining).
@@ -452,6 +459,8 @@ impl std::fmt::Display for ThreadBlock {
             }
             ThreadBlock::KeymgrLock(ptr) => write!(f, "Waiting for KeyMgr lock {ptr:?}"),
             ThreadBlock::PipeRead(fd) => write!(f, "Blocked reading pipe {fd:?}"),
+            ThreadBlock::Signal => write!(f, "Waiting for signal"),
+            ThreadBlock::LinuxFutex(_) => write!(f, "Blocked on Linux futex"),
             // Unlikely to be seen
             ThreadBlock::WaitingForDebugger(_) => write!(f, "Waiting for debugger"),
         }
@@ -1159,6 +1168,8 @@ impl Environment {
             stack: Some(mem::Mem::MAIN_THREAD_STACK_LOW_END..=mem::Mem::MAIN_THREAD_STACK_HIGH_END),
             dispatch_depth: 0,
             host_stack_base: 0,
+            owns_stack: false,
+            signals: Default::default(),
             thread_local_framework_state: Default::default(),
             direct_guest_call: false,
         };
@@ -1226,6 +1237,11 @@ impl Environment {
         if env.options.dumping_options.any() {
             env.dump_file =
                 Some(std::fs::File::create(&env.options.dumping_file).map_err(|e| e.to_string())?);
+        }
+
+        env.options.interface_oriented_screen = frameworks::uikit::use_interface_oriented_screen(&env);
+        if let Some(window) = env.window.as_mut() {
+            window.set_interface_oriented_screen(env.options.interface_oriented_screen);
         }
 
         env.set_up_initial_env_vars();
@@ -1382,6 +1398,8 @@ impl Environment {
             stack: Some(mem::Mem::MAIN_THREAD_STACK_LOW_END..=mem::Mem::MAIN_THREAD_STACK_HIGH_END),
             dispatch_depth: 0,
             host_stack_base: 0,
+            owns_stack: false,
+            signals: Default::default(),
             thread_local_framework_state: Default::default(),
             direct_guest_call: false,
         };
@@ -1898,8 +1916,9 @@ impl Environment {
         start_routine: abi::GuestFunction,
         user_data: mem::MutVoidPtr,
         stack_size: GuestUSize,
+        stack_base: Option<MutVoidPtr>,
     ) -> ThreadId {
-        let stack_alloc = self.mem.alloc(stack_size);
+        let stack_alloc = stack_base.unwrap_or_else(|| self.mem.alloc(stack_size));
         let stack_high_addr = stack_alloc.to_bits() + stack_size;
         assert!(stack_high_addr.is_multiple_of(4));
 
@@ -1944,6 +1963,8 @@ impl Environment {
             stack: Some(stack_alloc.to_bits()..=(stack_high_addr - 1)),
             dispatch_depth: 0,
             host_stack_base: 0,
+            owns_stack: stack_base.is_none(),
+            signals: self.threads[self.current_thread].signals.inherit_mask(),
             thread_local_framework_state: Default::default(),
             direct_guest_call: false,
         });
@@ -2316,6 +2337,7 @@ impl Environment {
                         ThreadBlock::Sleeping(due) => Some(due),
                         ThreadBlock::GuestSleeping(due) | ThreadBlock::TimedMutex(_, due) => Some(self.guest_clock.host_deadline_at(due, scan_now)),
                         ThreadBlock::Semaphore(ref waiter) => waiter.deadline.map(|due| self.guest_clock.host_deadline_at(due, scan_now)),
+                        ThreadBlock::LinuxFutex(ref waiter) => waiter.deadline.map(|due| self.guest_clock.host_deadline_at(due, scan_now)),
                         _ => None,
                     };
                     deadline.is_some_and(|due| due < scan_deadline)
@@ -2411,11 +2433,11 @@ impl Environment {
                 self.threads[self.current_thread].state = ThreadState::Dead;
                 let finished_thread = self.current_thread;
                 libc::pthread::key::release_thread_tsd(&mut self, finished_thread);
-                let stack = self.threads[self.current_thread].stack.take().unwrap();
-                let stack: mem::MutVoidPtr = mem::Ptr::from_bits(*stack.start());
-                log_dbg!("Freeing thread {} stack {:?}", self.current_thread, stack);
-                // The main stack is a fixed mapping, not a heap allocation.
-                if self.current_thread != 0 {
+                let thread = &mut self.threads[finished_thread];
+                let stack = thread.stack.take().unwrap();
+                if thread.owns_stack {
+                    let stack = mem::Ptr::from_bits(*stack.start());
+                    log_dbg!("Freeing thread {} stack {:?}", finished_thread, stack);
                     self.mem.free(stack);
                 }
                 None
@@ -2796,18 +2818,7 @@ impl Environment {
         {
             return true;
         }
-        self.bins.iter().any(|bin| {
-            bin.sections.iter().any(|section| {
-                let is_code_section = section.type_ == mach_o::SectionType::SymbolStubs
-                    || matches!(
-                        &*section.name,
-                        "__text" | "__textcoal_nt" | "__stub_helper" | "__StaticInit"
-                    );
-                is_code_section
-                    && addr >= section.addr
-                    && addr.wrapping_sub(section.addr) < section.size
-            })
-        })
+        self.bins.iter().any(|bin| bin.is_code_address(addr))
     }
 
     /// Best-effort recovery for a guest that jumped into garbage: scan the
@@ -2821,8 +2832,12 @@ impl Environment {
     /// skips whatever the abandoned call was supposed to do.
     fn validated_stack_return_address(&self, sp: u32) -> Option<(u32, u32)> {
         const MAX_SCAN_WORDS: u32 = 64;
+        let stack = self.threads[self.current_thread].stack.as_ref()?;
         let mut addr = sp;
         for _ in 0..MAX_SCAN_WORDS {
+            if !stack.contains(&addr) || addr.checked_add(3)? > *stack.end() {
+                return None;
+            }
             let word = self.read_guest_u32_fallible(addr)?;
             let candidate = word & !1;
             if self.is_guest_code_address(candidate)
@@ -3505,6 +3520,31 @@ impl Environment {
                 // `pc` above may point into the middle of a Thumb-2 encoding.
                 let pc = fault_pc;
                 let trap_kind = self.classify_guest_trap(pc, is_thumb, instruction_len);
+
+                if matches!(trap_kind, GuestTrapKind::OutsideCode)
+                    && (lr & !1) < self.mem.null_segment_size().max(1)
+                {
+                    if let Some(frame) = self.validated_guest_frame_record() {
+                        self.apply_guest_trap_recovery(
+                            GuestTrapRecovery::UnwindFrame {
+                                frame,
+                                reason: "the return register points into the null page",
+                            },
+                            pc,
+                            instruction_len,
+                        );
+                    } else {
+                        log_no_panic!(
+                            "Guest {error:?} at {pc:#x} has no return frame and LR={lr:#x} \
+                             points into the null page."
+                        );
+                        self.stack_trace_current();
+                        self.request_guest_termination(GuestTermination::Signal(
+                            libc::signal::SIGILL,
+                        ));
+                    }
+                    return;
+                }
 
                 // A real instruction in a code section that dynarmic simply
                 // could not decode (unsupported/unimplemented encoding) is
@@ -4259,6 +4299,16 @@ impl Environment {
                 .remaining_ticks
                 .is_none_or(|remaining_ticks| remaining_ticks > 0)
             {
+                if self
+                    .libc_state
+                    .signal
+                    .has_deliverable_signal(&self.threads[initial_thread].signals)
+                {
+                    libc::signal::deliver_pending_signals(self);
+                    if self.is_guest_termination_requested() {
+                        return;
+                    }
+                }
                 struct CpuRunGuard;
                 impl Drop for CpuRunGuard {
                     fn drop(&mut self) {
@@ -4427,6 +4477,9 @@ impl Environment {
                     ThreadNextAction::ReturnToHost => return,
                     ThreadNextAction::DebugCpuError(e) => {
                         self.debug_cpu_error(e);
+                        if self.is_guest_termination_requested() {
+                            return;
+                        }
                     }
                 }
                 if self.remaining_ticks.is_none() {
@@ -4447,8 +4500,28 @@ impl Environment {
             self.current_thread,
             thread_block
         );
+        let thread_id = self.current_thread;
+        self.threads[thread_id].blocked_by = thread_block;
+        loop {
+            self.suspend_current_thread();
+            if !self.threads[thread_id].is_blocked() {
+                return;
+            }
+
+            // The scheduler resumed this coroutine to run a signal handler.
+            // Keep the original wait registered so a notification during the
+            // handler can still wake it, even if the handler also suspends.
+            let wait = std::mem::replace(
+                &mut self.threads[thread_id].blocked_by,
+                ThreadBlock::NotBlocked,
+            );
+            libc::signal::deliver_pending_signals(self);
+            self.threads[thread_id].blocked_by = wait;
+        }
+    }
+
+    fn suspend_current_thread(&mut self) {
         unsafe {
-            self.threads[self.current_thread].blocked_by = thread_block;
             // The yielder is set up by `with_yielder` when a coroutine starts
             // executing this thread. If we ever reach `yield_thread` without
             // an active yielder (for example when host code invokes us
@@ -4493,7 +4566,6 @@ impl Environment {
                 }
             }
         }
-        assert!(!self.threads[self.current_thread].is_blocked());
     }
 
     /// Dump every guest thread when the scheduler finds nothing runnable.
@@ -4542,7 +4614,14 @@ impl Environment {
                 if !candidate.is_running() {
                     continue;
                 }
+                let has_signal = self.libc_state.signal.has_deliverable_signal(&candidate.signals);
                 match candidate.blocked_by {
+                    ThreadBlock::Signal => {
+                        if has_signal {
+                            candidate.blocked_by = ThreadBlock::NotBlocked;
+                            return thread_id;
+                        }
+                    }
                     ThreadBlock::PipeRead(fd) => {
                         if self.libc_state.posix_io.pipe_read_ready(fd) {
                             candidate.blocked_by = ThreadBlock::NotBlocked;
@@ -4602,6 +4681,18 @@ impl Environment {
                             let host_due = self.guest_clock.host_deadline_at(due, now);
                             next_awakening =
                                 Some(next_awakening.map_or(host_due, |d| d.min(host_due)));
+                        }
+                    }
+                    ThreadBlock::LinuxFutex(ref waiter) => {
+                        let interrupted = has_signal
+                            && self.libc_state.signal.interrupts_restartable_syscall(&candidate.signals);
+                        if waiter.is_ready(guest_now, interrupted) {
+                            candidate.blocked_by = ThreadBlock::NotBlocked;
+                            return thread_id;
+                        }
+                        if let Some(due) = waiter.deadline {
+                            let host_due = self.guest_clock.host_deadline_at(due, now);
+                            next_awakening = Some(next_awakening.map_or(host_due, |d| d.min(host_due)));
                         }
                     }
                     ThreadBlock::Condition(cond, deadline) => {
@@ -4711,6 +4802,7 @@ impl Environment {
                     ThreadBlock::Suspended(cnt, _) => {
                         // Original enforced assertion
                         assert!(cnt > 0);
+                        continue;
                     }
                     ThreadBlock::KeymgrLock(key) => {
                         if self.libc_state.keymgr_processwide_ptr_is_unlocked(key) {
@@ -4718,6 +4810,11 @@ impl Environment {
                             return thread_id;
                         }
                     }
+                }
+                if has_signal {
+                    // The normal wake condition is unresolved. Leave the
+                    // wait in place and let the coroutine run the handler.
+                    return thread_id;
                 }
             }
 
@@ -4880,6 +4977,8 @@ pub(crate) fn touch_test_environment() -> Environment {
         stack: None,
         dispatch_depth: 0,
         host_stack_base: 0,
+        owns_stack: false,
+        signals: Default::default(),
         timed_mutex_acquired: false,
         thread_local_framework_state: Default::default(),
         direct_guest_call: false,
@@ -5154,7 +5253,8 @@ mod shutdown_tests {
             env.new_thread(
                 worker,
                 mem::MutVoidPtr::null(),
-                mem::Mem::SECONDARY_THREAD_DEFAULT_STACK_SIZE
+                mem::Mem::SECONDARY_THREAD_DEFAULT_STACK_SIZE,
+                None,
             ),
             1
         );
@@ -5662,6 +5762,7 @@ mod guest_symbol_lookup_tests {
             ios_sdk_major: None,
             dynamic_libraries: Vec::new(),
             run_paths: Vec::new(),
+            function_starts: Vec::new(),
             slide: 0,
             sections: vec![mach_o::Section {
                 name: "__text".to_owned(),
@@ -5670,6 +5771,7 @@ mod guest_symbol_lookup_tests {
                 size: 0x1000,
                 type_: mach_o::SectionType::Normal,
                 dyld_indirect_symbol_info: None,
+                has_instruction_flags: true,
             }],
             exported_symbols: symbols
                 .iter()
@@ -5722,6 +5824,7 @@ mod guest_symbol_lookup_tests {
             size: 0x100,
             type_: mach_o::SectionType::Normal,
             dyld_indirect_symbol_info: None,
+            has_instruction_flags: true,
         });
         app.exported_symbols.insert("_table".to_owned(), 0x1201);
         env.bins = vec![app];
