@@ -2027,7 +2027,7 @@ fn refresh_manual_value_fields(
     settings: &mut PickerSettings,
 ) {
     clamp_touch_mappings(settings, width, height);
-    for &(tag, field, description_label, value_label, row_button) in fields {
+    for &(tag, field, description_label, value_label, _) in fields {
         if let Some(value) = manual_value_text(settings, tag) {
             let value = ns_string::from_rust_string(env, value);
             () = msg![env; field setText:value];
@@ -2036,8 +2036,7 @@ fn refresh_manual_value_fields(
         }
         let enabled = manual_value_enabled(tag, settings);
         () = msg![env; field setEnabled:enabled];
-        // The row always opens its page; only the field on it is disabled.
-        let _ = row_button;
+        // The row itself always opens its page; only the field on it is disabled.
         let description =
             ns_string::from_rust_string(env, manual_value_description(tag, width, height));
         () = msg![env; description_label setText:description];
