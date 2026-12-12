@@ -7510,7 +7510,7 @@ fn setup_settings(
     let mut display_rows = vec![
         SettingsRow::Segmented(
             "Scale hack",
-            "Renders the game at a larger internal size before scaling it to your screen. This can make edges look sharper, but may slow the game or cause graphics problems.",
+            "Renders at a larger internal size, then scales down.\nPros: sharper edges.\nCons: slower; can break some graphics.\nConflicts with: none known.",
             &[
                 ("Default", "scaleHackDefault"),
                 ("Off", "scaleHack1"),
@@ -7521,7 +7521,7 @@ fn setup_settings(
         ),
         SettingsRow::Segmented(
             "Orientation",
-            "Choose how the game screen is turned. Default lets the game choose; the arrows force a direction if the game starts sideways.",
+            "Turns the game screen. Default lets the game choose.\nPros: fixes games that start sideways.\nCons: wrong choice shows the game rotated.\nConflicts with: Manual UI rotation, Presentation rotation.",
             &[
                 ("Default", "orientationDefault"),
                 ("←", "orientationLandscapeLeft"),
@@ -7558,21 +7558,21 @@ fn setup_settings(
     let fix_rows = vec![
         SettingsRow::Toggle(
             "Preserve DYLD stubs",
-            "Keeps the app's own linker stubs instead of rewriting imports at startup. Needed by engines that checksum their code, such as Earn to Die. Other games can break with this on.",
+            "Keeps the app's own linker stubs.\nPros: needed by engines that checksum their code (Earn to Die).\nCons: other games can break.\nConflicts with: none known.",
             "preserveDYLDStubs:",
             picker_settings.preserve_dyld_stubs.unwrap_or(false),
             true,
         ),
         SettingsRow::Toggle(
             "Enable dladdr()",
-            "Answer dladdr() for real instead of returning failure. Some old games hang while resolving their own images, so this helps only those games; no app turns it on by default.",
+            "Answers dladdr() for real instead of failing.\nPros: helps old games that hang resolving their own images.\nCons: no app enables it by default.\nConflicts with: none known.",
             "dladdr:",
             picker_settings.dladdr.unwrap_or(false),
             true,
         ),
         SettingsRow::Toggle(
             "Manual UI rotation",
-            "The game rotates its own drawing and touches, so the emulator stops rotating the window and keeps the root view in portrait. Needed by Exploration.",
+            "The game rotates itself; the window stays portrait.\nPros: needed by Exploration.\nCons: games that do not rotate themselves look sideways.\nConflicts with: Orientation, Rotation fix.",
             "manualUIRotation:",
             picker_settings.manual_ui_rotation.unwrap_or(false),
             true,
@@ -7582,14 +7582,14 @@ fn setup_settings(
         // so a bundled default for this app still wins.
         SettingsRow::Toggle(
             "Rotation fix",
-            "Turns the game image to match the app's own autorotation instead of the old iPad guess. Turn it on if the image comes out upside down or a quarter turn off.",
+            "Follows the app's own autorotation.\nPros: fixes upside-down or quarter-turned images.\nCons: may rotate games that were already correct.\nConflicts with: Manual UI rotation.",
             "rotationFix:",
             picker_settings.rotation_fix.unwrap_or(false),
             true,
         ),
         SettingsRow::Toggle(
             "Movie player fix",
-            "Changes how in-game videos are loaded and shown. It may help some games, but can stop videos from appearing in others.",
+            "Changes how in-game videos load and show.\nPros: may fix missing or stuck videos.\nCons: can stop videos in other games.\nConflicts with: none known.",
             "moviePlayerFix:",
             picker_settings.fix_movie_player.unwrap_or(false),
             true,
@@ -7601,21 +7601,21 @@ fn setup_settings(
         ),
         SettingsRow::Toggle(
             "Fix text",
-            "Switches to the newer way of drawing text. Can fix missing or invisible words in menus of some Unity games, but may make text disappear in others.",
+            "Uses the newer text drawing path.\nPros: fixes missing words in some Unity menus.\nCons: text can vanish in other games.\nConflicts with: none known.",
             "fixText:",
             picker_settings.fix_text.unwrap_or(false),
             true,
         ),
         SettingsRow::Toggle(
             "Clear memory on allocation",
-            "Wipes memory clean each time a game asks for some, like iOS often does. Fixes crashes, glitches or random behavior in games that wrongly assume new memory is empty. Slightly slower.",
+            "Zeroes memory on every allocation.\nPros: fixes crashes in games that assume new memory is empty.\nCons: slightly slower.\nConflicts with: Corruption (hides its effects).",
             "zeroMemoryOnAlloc:",
             picker_settings.zero_memory_on_alloc.unwrap_or(false),
             true,
         ),
         SettingsRow::Toggle(
             "Ignore run loop stop",
-            "Ignores a game's attempt to stop its main loop, which iOS apps use to keep running. Fixes games that freeze or quit on their own, or end up on a stuck screen.",
+            "Ignores attempts to stop the main run loop.\nPros: fixes games that freeze, quit or stick on a screen.\nCons: games that stop it on purpose may not exit cleanly.\nConflicts with: none known.",
             "ignoreMainRunLoopStop:",
             picker_settings.ignore_main_runloop_stop.unwrap_or(false),
             true,
@@ -7665,14 +7665,14 @@ fn setup_settings(
         ),
         SettingsRow::Toggle(
             "Force Composition",
-            "Sends the game’s image through an extra layer before display. This may help some graphics problems, but can reduce speed.",
+            "Sends the image through an extra layer.\nPros: may fix some graphics problems.\nCons: slower.\nConflicts with: Presentation mode.",
             "forceComposition:",
             picker_settings.force_composition,
             true,
         ),
         SettingsRow::Segmented(
             "Presentation mode",
-            "Auto chooses a compatible path; Direct is faster; Readback is slower but can help broken drivers. Default: Auto.",
+            "How frames reach the screen. Default: Auto.\nPros: Direct is fastest; Readback helps broken drivers.\nCons: Readback is slow.\nConflicts with: Force Composition.",
             &[
                 ("Auto", "presentModeAuto"),
                 ("Direct", "presentModeDirect"),
@@ -7690,7 +7690,7 @@ fn setup_settings(
         ),
         SettingsRow::Segmented(
             "Presentation rotation",
-            "Force the displayed image rotation. Default: App default.",
+            "Forces the displayed image rotation.\nPros: fixes a wrongly turned picture.\nCons: wrong choice rotates a correct one.\nConflicts with: Orientation, Rotation fix.",
             &[
                 ("App", "presentRotateDefault"),
                 ("0°", "presentRotate0"),
@@ -7823,7 +7823,7 @@ fn setup_settings(
             let mut rows = vec![
             SettingsRow::Segmented(
                 "Corruption engine",
-                "Intentionally changes a few bytes in the game’s live memory. This experimental effect can cause glitches or crashes; it is off by default.",
+                "Changes a few bytes of live game memory.\nPros: fun for glitch hunting.\nCons: glitches and crashes.\nConflicts with: Clear memory on allocation.",
                 &[("Off", "corruptionOff"), ("On", "corruptionOn")],
             ),
             SettingsRow::Segmented(
@@ -7888,7 +7888,7 @@ fn setup_settings(
         vec![
             SettingsRow::MemoryLimitDropdown(
                 "RAM Limiter",
-                "Caps the memory the game can allocate, so it behaves like a device that has run out. Default follows the Device model.",
+                "Caps game memory. Default follows the Device model.\nPros: tests low-memory behavior.\nCons: games may crash when the cap is hit.\nConflicts with: Device model (sets the default).",
             ),
             SettingsRow::Toggle(
                 "Cheat Engine",
@@ -7906,7 +7906,7 @@ fn setup_settings(
             ),
             SettingsRow::Toggle(
                 "Network access",
-                "Lets a game reach the network. Most single-player games do not need it, and it can make a game wait on servers that no longer exist.",
+                "Lets the game use the network.\nPros: needed by online features.\nCons: games can wait on servers that no longer exist.\nConflicts with: none known.",
                 "network:",
                 picker_settings.network,
                 true,
@@ -7932,7 +7932,7 @@ fn setup_settings(
             ),
             SettingsRow::Toggle(
                 "Trace GL errors",
-                "Logs where OpenGL errors occur. Diagnostic only: checking errors changes what the game receives from glGetError().",
+                "Logs where OpenGL errors occur.\nPros: helps find graphics bugs.\nCons: changes what glGetError() returns to the game.\nConflicts with: Ignore GL errors.",
                 "traceGLErrors:",
                 picker_settings.trace_gl_errors,
                 true,
