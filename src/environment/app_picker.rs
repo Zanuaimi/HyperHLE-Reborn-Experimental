@@ -2036,7 +2036,8 @@ fn refresh_manual_value_fields(
         }
         let enabled = manual_value_enabled(tag, settings);
         () = msg![env; field setEnabled:enabled];
-        () = msg![env; row_button setEnabled:enabled];
+        // The row always opens its page; only the field on it is disabled.
+        let _ = row_button;
         let description =
             ns_string::from_rust_string(env, manual_value_description(tag, width, height));
         () = msg![env; description_label setText:description];
@@ -8381,7 +8382,6 @@ fn setup_settings(
                     let text = ns_string::from_rust_string(env, value.clone());
                     () = msg![env; value_label setText:text];
                     release(env, text);
-                    () = msg![env; row_button setEnabled:enabled];
                     pending_options.push(PendingOptionPage {
                         page: category_page_count + 1 + pending_options.len(),
                         parent: current_page,
