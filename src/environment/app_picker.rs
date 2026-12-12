@@ -6142,6 +6142,40 @@ fn new_setting_description_label(
     text: &str,
     text_color: id,
 ) -> id {
+    // UILabel has no attributed text, so a description with "Pros:", "Cons:"
+    // or "Conflicts with:" lines becomes a container of one label per line,
+    // each tinted green, red or brown.
+    if text.contains("\nPros:") {
+        let container: id = msg_class![env; UIView alloc];
+        let container: id = msg![env; container initWithFrame:frame];
+        let mut y = 0.0;
+        for line in text.lines() {
+            let color = if line.starts_with("Pros:") {
+                ui_color(env, 0.0, 0.5, 0.1, 1.0)
+            } else if line.starts_with("Cons:") {
+                ui_color(env, 0.75, 0.1, 0.1, 1.0)
+            } else if line.starts_with("Conflicts with:") {
+                ui_color(env, 0.55, 0.33, 0.1, 1.0)
+            } else {
+                text_color
+            };
+            let height = settings_text_height(
+                env,
+                line,
+                SETTINGS_DESCRIPTION_FONT_SIZE,
+                frame.size.width,
+            );
+            let label = new_setting_description_label(
+                env,
+                rect(0.0, y, frame.size.width, height),
+                line,
+                color,
+            );
+            () = msg![env; container addSubview:label];
+            y += height;
+        }
+        return container;
+    }
     let label = new_label(
         env,
         frame,
