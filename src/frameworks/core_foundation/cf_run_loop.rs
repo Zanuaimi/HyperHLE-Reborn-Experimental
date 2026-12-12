@@ -276,6 +276,15 @@ fn CFRunLoopStop(env: &mut Environment, rl: CFRunLoopRef) {
         );
         return;
     }
+    if env.current_thread == 0 && env.options.popup_errors && env.window.is_some() {
+        // Otherwise the emulator just closes, which looks like a crash.
+        crate::window::show_error_messagebox(
+            env.window.as_deref(),
+            "The app stopped its main run loop (CFRunLoopStop), which ends the app. \
+             If it closes right after launch, enable \"Ignore main run loop stop\" \
+             (--ignore-main-runloop-stop) for this app.",
+        );
+    }
     env.objc
         .borrow_mut::<crate::frameworks::foundation::ns_run_loop::NSRunLoopHostObject>(rl)
         .stopped = true;
