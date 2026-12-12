@@ -7521,7 +7521,7 @@ fn setup_settings(
         ),
         SettingsRow::Segmented(
             "Orientation",
-            "Turns the game screen. Default lets the game choose.\nPros: fixes games that start sideways.\nCons: wrong choice shows the game rotated.\nConflicts with: Manual UI rotation, Presentation rotation.",
+            "Turns the game screen. Default lets the game choose.\nPros: fixes games that start sideways.\nCons: wrong choice shows the game rotated.\nConflicts with: Manual UI rotation (it stops the window rotating).",
             &[
                 ("Default", "orientationDefault"),
                 ("←", "orientationLandscapeLeft"),
@@ -7572,7 +7572,7 @@ fn setup_settings(
         ),
         SettingsRow::Toggle(
             "Manual UI rotation",
-            "The game rotates itself; the window stays portrait.\nPros: needed by Exploration.\nCons: games that do not rotate themselves look sideways.\nConflicts with: Orientation, Rotation fix.",
+            "The game rotates itself; the window stays portrait.\nPros: needed by Exploration.\nCons: games that do not rotate themselves look sideways.\nConflicts with: Orientation (the window no longer rotates).",
             "manualUIRotation:",
             picker_settings.manual_ui_rotation.unwrap_or(false),
             true,
@@ -7582,7 +7582,7 @@ fn setup_settings(
         // so a bundled default for this app still wins.
         SettingsRow::Toggle(
             "Rotation fix",
-            "Follows the app's own autorotation.\nPros: fixes upside-down or quarter-turned images.\nCons: may rotate games that were already correct.\nConflicts with: Manual UI rotation.",
+            "Follows the app's own autorotation.\nPros: fixes upside-down or quarter-turned images.\nCons: may rotate games that were already correct.\nConflicts with: none known.",
             "rotationFix:",
             picker_settings.rotation_fix.unwrap_or(false),
             true,
@@ -7608,7 +7608,7 @@ fn setup_settings(
         ),
         SettingsRow::Toggle(
             "Clear memory on allocation",
-            "Zeroes memory on every allocation.\nPros: fixes crashes in games that assume new memory is empty.\nCons: slightly slower.\nConflicts with: Corruption (hides its effects).",
+            "Zeroes memory on every allocation.\nPros: fixes crashes in games that assume new memory is empty.\nCons: slightly slower.\nConflicts with: none known.",
             "zeroMemoryOnAlloc:",
             picker_settings.zero_memory_on_alloc.unwrap_or(false),
             true,
@@ -7665,14 +7665,14 @@ fn setup_settings(
         ),
         SettingsRow::Toggle(
             "Force Composition",
-            "Sends the image through an extra layer.\nPros: may fix some graphics problems.\nCons: slower.\nConflicts with: Presentation mode.",
+            "Sends the image through an extra layer.\nPros: may fix some graphics problems.\nCons: slower.\nConflicts with: none known.",
             "forceComposition:",
             picker_settings.force_composition,
             true,
         ),
         SettingsRow::Segmented(
             "Presentation mode",
-            "How frames reach the screen. Default: Auto.\nPros: Direct is fastest; Readback helps broken drivers.\nCons: Readback is slow.\nConflicts with: Force Composition.",
+            "How frames reach the screen. Default: Auto.\nPros: Direct is fastest; Readback helps broken drivers.\nCons: Readback is slow.\nConflicts with: none known.",
             &[
                 ("Auto", "presentModeAuto"),
                 ("Direct", "presentModeDirect"),
@@ -7690,7 +7690,7 @@ fn setup_settings(
         ),
         SettingsRow::Segmented(
             "Presentation rotation",
-            "Forces the displayed image rotation.\nPros: fixes a wrongly turned picture.\nCons: wrong choice rotates a correct one.\nConflicts with: Orientation, Rotation fix.",
+            "Forces the displayed image rotation.\nPros: fixes a wrongly turned picture.\nCons: wrong choice rotates a correct one.\nConflicts with: none known.",
             &[
                 ("App", "presentRotateDefault"),
                 ("0°", "presentRotate0"),
@@ -7823,7 +7823,7 @@ fn setup_settings(
             let mut rows = vec![
             SettingsRow::Segmented(
                 "Corruption engine",
-                "Changes a few bytes of live game memory.\nPros: fun for glitch hunting.\nCons: glitches and crashes.\nConflicts with: Clear memory on allocation.",
+                "Changes a few bytes of live game memory.\nPros: fun for glitch hunting.\nCons: glitches and crashes.\nConflicts with: none known.",
                 &[("Off", "corruptionOff"), ("On", "corruptionOn")],
             ),
             SettingsRow::Segmented(
@@ -7888,7 +7888,7 @@ fn setup_settings(
         vec![
             SettingsRow::MemoryLimitDropdown(
                 "RAM Limiter",
-                "Caps game memory. Default follows the Device model.\nPros: tests low-memory behavior.\nCons: games may crash when the cap is hit.\nConflicts with: Device model (sets the default).",
+                "Caps game memory. Default follows the Device model.\nPros: tests low-memory behavior.\nCons: games may crash when the cap is hit.\nConflicts with: none known.",
             ),
             SettingsRow::Toggle(
                 "Cheat Engine",
@@ -7932,7 +7932,7 @@ fn setup_settings(
             ),
             SettingsRow::Toggle(
                 "Trace GL errors",
-                "Logs where OpenGL errors occur.\nPros: helps find graphics bugs.\nCons: changes what glGetError() returns to the game.\nConflicts with: Ignore GL errors.",
+                "Logs where OpenGL errors occur.\nPros: helps find graphics bugs.\nCons: changes what glGetError() returns to the game.\nConflicts with: none known.",
                 "traceGLErrors:",
                 picker_settings.trace_gl_errors,
                 true,
