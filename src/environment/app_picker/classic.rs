@@ -414,3 +414,33 @@ pub(super) fn remove_badge_image(env: &mut Environment) -> id {
     release(env, cg);
     image
 }
+
+/// The blue checkmark of a selected row in an option list, drawn rather than
+/// typeset because the picker font has no U+2713 glyph.
+pub(super) fn check_image(env: &mut Environment) -> id {
+    let scale = env.options.ui_scale.get() as f32;
+    let size = (20.0 * scale) as u32;
+    let segment = |px: f32, py: f32, (ax, ay): (f32, f32), (bx, by): (f32, f32)| {
+        let (dx, dy) = (bx - ax, by - ay);
+        let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        (px - ax - t * dx).hypot(py - ay - t * dy)
+    };
+    let [r, g, b] = VALUE;
+    let mut pixels = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let (px, py) = ((x as f32 + 0.5) / scale, (y as f32 + 0.5) / scale);
+            let d = segment(px, py, (3.0, 10.5), (7.5, 15.0))
+                .min(segment(px, py, (7.5, 15.0), (17.0, 4.0)));
+            let coverage = ((1.6 - d) * scale + 0.5).clamp(0.0, 1.0);
+            for c in [r, g, b] {
+                pixels.push((c as f32 * coverage).round() as u8);
+            }
+            pixels.push((255.0 * coverage).round() as u8);
+        }
+    }
+    let cg = cg_image::from_image(env, Image::from_pixels(size, size, pixels));
+    let image: id = msg_class![env; UIImage imageWithCGImage:cg scale:scale];
+    release(env, cg);
+    image
+}

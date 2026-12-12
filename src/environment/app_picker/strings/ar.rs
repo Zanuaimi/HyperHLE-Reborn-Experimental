@@ -81,4 +81,9 @@ arabic! {
     SystemLanguage = "لغة الهاتف",
     SwitchOn = "تشغيل",
     SwitchOff = "إيقاف",
+    Fixes = "الإصلاحات",
+    Input = "الإدخال",
+    Corruption = "التلف",
+    Debugging = "التصحيح",
+    Back = "رجوع",
 }

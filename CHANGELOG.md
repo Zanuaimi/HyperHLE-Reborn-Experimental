@@ -18,6 +18,7 @@ Changes are categorised as follows:
 
 Usability:
 
+- Settings is now laid out like iOS 6 Settings: a list of categories (Display, Graphics, Fixes, Performance Display, Input, Corruption, Device, Emulation, Debugging, General, Software Update, Reset), each opening a page of rows. Multi-choice settings and the dropdowns (device model, language, interface language, RAM limiter, renderer) show their current value and open a checkmark list, and numeric/text values open an input page with help text and Cancel/Done (the value is only applied on Done). Options and their defaults are unchanged.
 - Software Update (Android) has a Nightly/Stable channel row below Learn More. Nightly builds are published per platform to the `trunk-latest` prerelease on every push to trunk; Stable releases are manual only and need every build and the macOS tests to pass. The default is the channel of the installed build.
 
 Compatibility:

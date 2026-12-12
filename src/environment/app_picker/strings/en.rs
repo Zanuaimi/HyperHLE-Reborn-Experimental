@@ -107,4 +107,9 @@ english! {
     Chinese = "简体中文",
     SwitchOn = "ON",
     SwitchOff = "OFF",
+    Fixes = "Fixes",
+    Input = "Input",
+    Corruption = "Corruption",
+    Debugging = "Debugging",
+    Back = "Back",
 }
