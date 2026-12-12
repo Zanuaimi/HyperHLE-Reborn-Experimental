@@ -7594,11 +7594,6 @@ fn setup_settings(
             picker_settings.fix_movie_player.unwrap_or(false),
             true,
         ),
-        SettingsRow::Segmented(
-            "GLES 3 mode",
-            "Which OpenGL ES version the game is told this device supports. Off: leave it to the game's built-in defaults. No GLES3: hide OpenGL ES 3.0 so a game that also ships an ES 2.0 mode uses that; try it for a black screen, missing objects or garbled colors. GLES3: force real ES 3.0 support on, overriding a built-in default that hides it.",
-            &[("Off", "gles3Default"), ("No GLES3", "gles3Disabled"), ("GLES3", "gles3Enabled")],
-        ),
         SettingsRow::Toggle(
             "Fix text",
             "Uses the newer text drawing path.\nPros: fixes missing words in some Unity menus.\nCons: text can vanish in other games.\nConflicts with: none known.",
@@ -7655,6 +7650,11 @@ fn setup_settings(
                 ("Prefer context", "gles2Prefer"),
                 ("GL2.1", "gles2Compatibility"),
             ],
+        ),
+        SettingsRow::Segmented(
+            "GLES 3 mode",
+            "Which OpenGL ES version the game is told this device supports. Off: leave it to the game's built-in defaults. No GLES3: hide OpenGL ES 3.0 so a game that also ships an ES 2.0 mode uses that; try it for a black screen, missing objects or garbled colors. GLES3: force real ES 3.0 support on, overriding a built-in default that hides it.",
+            &[("Off", "gles3Default"), ("No GLES3", "gles3Disabled"), ("GLES3", "gles3Enabled")],
         ),
         SettingsRow::Toggle(
             "Legacy GLES buffers",
