@@ -318,7 +318,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         static REPORTED: std::sync::Once = std::sync::Once::new();
         REPORTED.call_once(|| {
             log!(
-                "TOUCHHLE_LANDSCAPE_UISCREEN_BOUNDS=1: UIScreen bounds reporting {}x{}",
+                "Landscape override: UIScreen bounds reporting {}x{}",
                 width,
                 height
             );
@@ -330,7 +330,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (CGRect)nativeBounds {
     // Native pixels stay in the device's portrait coordinate space.
     // https://developer.apple.com/documentation/uikit/uiscreen/nativebounds
-    let size = if crate::env_flag_cached!("TOUCHHLE_LANDSCAPE_UISCREEN_BOUNDS") {
+    let size = if env.options.landscape_uiscreen_bounds_enabled() {
         screen_size_for_current_orientation(env)
     } else {
         fixed_screen_size(env)

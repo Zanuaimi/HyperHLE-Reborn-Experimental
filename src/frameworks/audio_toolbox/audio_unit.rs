@@ -6,8 +6,7 @@
  */
 //! `AudioUnit.h` (Audio Unit Services)
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::audio::openal::al_types::{ALsizei, ALuint, ALvoid};
 use crate::audio::openal::{
@@ -1332,7 +1331,7 @@ fn AudioOutputUnitStart(env: &mut Environment, ci: AudioUnit) -> OSStatus {
         .map(|o| o.render_callback.is_some() || !o.mixer_buses.is_empty())
         .unwrap_or(false);
     log_once!(
-        "AudioOutputUnitStart({:?}) callback_or_buses={}, render_thread={}",
+        "AudioOutputUnitStart({:?}) callback_or_buses={}, render_thread_override={:?}",
         ci,
         has_callback,
         env.options.audio_unit_render_thread
@@ -1438,8 +1437,37 @@ pub fn setup_audio_unit_for_render(env: &mut Environment, ci: AudioUnit) {
     if !was_started {
         notify_audio_unit_is_running(env, ci);
     }
-    if env.options.audio_unit_render_thread {
+    let Some(unit) = audio_components::State::get(&mut env.framework_state)
+        .audio_component_instances
+        .get(&ci)
+    else {
+        return;
+    };
+    // Setting the stream format also creates a bus, even if the callback
+    // lives on the unit. RemoteIO can register it on input bus zero too.
+    let direct_output = unit.initialized
+        && !unit.mic_input_enabled
+        && unit
+            .component_desc
+            .is_some_and(|(_, subtype, _)| subtype == fourcc(b"rioc"))
+        && (unit.render_callback.is_some()
+            || unit
+                .mixer_buses
+                .get(&0)
+                .is_some_and(|bus| bus.render_callback.is_some()));
+    if env.options.audio_unit_render_thread.unwrap_or(direct_output) {
         start_audio_unit_render_thread(env, ci);
+    }
+}
+
+// A worker owns the callback even when the app spins a nested run loop.
+pub fn render_audio_unit_on_run_loop(env: &mut Environment, unit: AudioUnit) {
+    if audio_components::State::get(&mut env.framework_state)
+        .audio_component_instances
+        .get(&unit)
+        .is_some_and(|state| state.render_thread.is_none())
+    {
+        render_audio_unit(env, unit);
     }
 }
 
@@ -1477,18 +1505,39 @@ fn start_audio_unit_render_thread(env: &mut Environment, unit: AudioUnit) {
 
 /// Internal entry point for the guest audio worker, not an iOS API.
 fn touchHLE_audio_unit_render_thread(env: &mut Environment, unit: AudioUnit) -> MutVoidPtr {
-    // `while let` instead of `loop` + `break` keeps the exit condition where
-    // it belongs: the instance is gone (deallocated, or the handle was reused
-    // before this worker next ran).
-    while let Some(state) = audio_components::State::get(&mut env.framework_state)
-        .audio_component_instances
-        .get(&unit)
-        .filter(|state| state.render_thread == Some(env.current_thread))
-    {
-        if state.initialized && state.started {
-            render_audio_unit(env, unit);
+    let mut previous = Instant::now();
+    let mut peak_since = previous;
+    // Prime with the full six-buffer reserve until the first observation window ends.
+    let mut poll_delay = Duration::MAX;
+    loop {
+        let Some(state) = audio_components::State::get(&mut env.framework_state)
+            .audio_component_instances
+            .get(&unit)
+        else {
+            break;
+        };
+        // A disposed handle can be reused before this worker next runs.
+        if state.render_thread != Some(env.current_thread) {
+            break;
         }
-        env.sleep_guest(std::time::Duration::from_millis(5));
+        let now = Instant::now();
+        if state.initialized && state.started {
+            // A single slow presentation should not force three seconds
+            // of maximum queue depth. Size the reserve in PCM time for
+            // the longest recent delay, including time spent in callbacks.
+            let gap = now.duration_since(previous);
+            if gap >= poll_delay || now.duration_since(peak_since) >= Duration::from_secs(3) {
+                poll_delay = gap;
+                peak_since = now;
+            }
+            let schedule = RenderSchedule::Worker(poll_delay);
+            render_output(env, unit, schedule);
+        } else {
+            peak_since = now;
+            poll_delay = Duration::MAX;
+        }
+        previous = now;
+        env.sleep_guest(Duration::from_millis(5));
     }
     MutVoidPtr::null()
 }
@@ -1932,7 +1981,11 @@ pub(crate) fn alloc_render_timestamp(env: &mut Environment, sample_time: f64) ->
 /// callback на отдельные шины. Для каждой такой шины вызывает гостевой
 /// callback, получает PCM и складывает его в свой OpenAL-источник.
 /// OpenAL Soft сам микширует все источники вместе.
-fn render_audio_unit_buses(env: &mut Environment, audio_unit: AudioUnit) {
+fn render_audio_unit_buses(
+    env: &mut Environment,
+    audio_unit: AudioUnit,
+    schedule: RenderSchedule,
+) {
     use crate::frameworks::core_audio_types::{
         kAudioFormatFlagIsPacked, kAudioFormatFlagIsSignedInteger, kAudioFormatLinearPCM,
     };
@@ -2048,7 +2101,20 @@ fn render_audio_unit_buses(env: &mut Environment, audio_unit: AudioUnit) {
                 context.GetSourcei(al_source, AL_BUFFERS_PROCESSED, &mut processed);
             }
         }
-        if queued.saturating_sub(processed) > AUDIO_RENDER_TARGET_DEPTH {
+        let elapsed = now.duration_since(last_render_time);
+        let nominal_frames = ((env
+            .framework_state
+            .audio_toolbox
+            .audio_session
+            .current_hardware_io_buffer_duration as f64)
+            * bus_sr) as u32;
+        let mut frames = ((elapsed.as_secs_f64() * bus_sr) as u32).clamp(64, 4096);
+        if !matches!(schedule, RenderSchedule::RunLoop) {
+            frames = nominal_frames.clamp(64, 4096);
+        }
+        let remaining = (queued - processed).max(0);
+        let render_passes = schedule.refill_count(remaining, frames, bus_sr);
+        if render_passes == 0 {
             // Источник ещё не успел проиграть то, что уже в очереди.
             // Сливаем отыгранные буферы и пропускаем рендер на этот тик.
             let mut drained: Vec<ALuint> = Vec::new();
@@ -2081,14 +2147,6 @@ fn render_audio_unit_buses(env: &mut Environment, audio_unit: AudioUnit) {
             continue;
         }
 
-        let elapsed = now.duration_since(last_render_time);
-        let nominal_frames = ((env
-            .framework_state
-            .audio_toolbox
-            .audio_session
-            .current_hardware_io_buffer_duration as f64)
-            * bus_sr) as u32;
-        let mut frames = ((elapsed.as_secs_f64() * bus_sr) as u32).clamp(64, 4096);
         let is_planar_stereo = uses_planar_stereo_buffers(&fmt, has_in_fmt);
         let bytes_per_sample = (fmt.bits_per_channel / 8).max(1);
         let bytes_per_frame = if is_planar_stereo {
@@ -2120,14 +2178,6 @@ fn render_audio_unit_buses(env: &mut Environment, audio_unit: AudioUnit) {
                 }
             }
         }
-
-        // PERF OPTIMIZATION (audio): burst top-up — рендерим столько буферов,
-        // сколько нужно, чтобы довести очередь до AUDIO_RENDER_TARGET_DEPTH за
-        // один тик. После underrun дозаполнение по одному буферу за тик
-        // восстанавливало запас слишком медленно, и звук продолжал хрипеть на
-        // протяжённых хитчах главного потока.
-        let render_passes = (AUDIO_RENDER_TARGET_DEPTH - (queued - processed))
-            .max(1) as usize;
 
         let input_proc = callback.input_proc;
         let input_proc_ref = callback.input_proc_ref_con;
@@ -2344,15 +2394,33 @@ fn render_audio_unit_buses(env: &mut Environment, audio_unit: AudioUnit) {
     }
 }
 
-// Depth of the OpenAL queue we try to maintain for RemoteIO-style units.
-// Each buffer is one hardware I/O duration (~23ms), so 6 buffers give
-// ~140ms of ride-through for main-thread hitches (Unity scene loads, GC)
-// before an audible underrun. The throttle below still drains and re-syncs
-// if we ever run ahead of playback.
-const AUDIO_RENDER_TARGET_DEPTH: i32 = 6;
-/// Pumped ticks that found the queue empty, so the log reports the first one
-/// and then every hundredth instead of on every frame.
-static AUDIO_UNDERRUNS: AtomicU32 = AtomicU32::new(0);
+#[derive(Clone, Copy)]
+enum RenderSchedule {
+    RunLoop,
+    Worker(Duration),
+}
+
+impl RenderSchedule {
+    // Count the playing buffer too. Let excess buffers play out when the
+    // target falls, without discarding audio or altering the sample clock.
+    fn refill_count(self, remaining: i32, frames: u32, sample_rate: f64) -> usize {
+        let target = match self {
+            // Preserve the existing run-loop refill policy for other units.
+            Self::RunLoop if remaining == 6 => return 1,
+            Self::RunLoop => 6,
+            Self::Worker(delay) => {
+                // The current buffer can be almost empty. Keep another
+                // full buffer beyond the observed polling gap and never
+                // reduce the original steady-state reserve.
+                let buffers_per_second = sample_rate / f64::from(frames);
+                let steady = (0.120 * buffers_per_second).ceil();
+                let reserve = (delay.as_secs_f64() * buffers_per_second).ceil() + 2.0;
+                (steady.max(reserve) as i32).clamp(2, 6)
+            }
+        };
+        (target - remaining).max(0) as usize
+    }
+}
 
 /// `kAudioUnitRenderAction_PreRender` / `PostRender` flags passed to render
 /// notify callbacks (see AUComponent.h).
@@ -2467,6 +2535,10 @@ fn pump_render_notifies(
 }
 
 pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
+    render_output(env, audio_unit, RenderSchedule::RunLoop);
+}
+
+fn render_output(env: &mut Environment, audio_unit: AudioUnit, schedule: RenderSchedule) {
     if env.bundle.bundle_identifier().starts_with("com.ea.simcity") {
         // Применяем хак специфичный для SimCity: пропускаем рендеринг
         return;
@@ -2520,7 +2592,7 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
 
     // Прокачиваем все input-шины (3D Mixer / AUGraph / RemoteIO input):
     // каждой шине свой OpenAL-источник.
-    render_audio_unit_buses(env, audio_unit);
+    render_audio_unit_buses(env, audio_unit, schedule);
 
     if is_running {
         log_once!("render_audio_unit: skipped (already running handler)");
@@ -2601,47 +2673,17 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
         }
     }
 
-    // PERF OPTIMIZATION (audio): keep a few buffers queued ahead of playback
-    // instead of throttling at ~1. The old cap meant any main-thread hitch
-    // longer than a single buffer (~12-23ms) drained the OpenAL queue dry and
-    // produced an audible dropout/crackle. Allowing ~6 buffers of slack
-    // (~140ms) rides out hitches at the cost of imperceptible extra latency;
-    // the throttle below still reclaims buffers and re-syncs if we run ahead.
-    let remaining_buffers = queued_buffers.saturating_sub(processed_buffers);
-    let io_buffer_seconds = f64::from(
-        env.framework_state
+    let target_frames = (sample_rate
+        * env
+            .framework_state
             .audio_toolbox
             .audio_session
-            .current_hardware_io_buffer_duration,
-    );
-    let gap = now.duration_since(last_render_time);
-    if last_queued_buffers > 0 && remaining_buffers == 0 {
-        // The queue held buffers at the previous pump and is empty now, so
-        // the app's frame outlasted the audio queued ahead of it and the
-        // sound had already stopped. Report it so "the sound cuts out when
-        // the frame rate drops" can be told apart from a mixing bug, and so
-        // the size of the gap is known. A queue that was empty before this
-        // pump too (audio not started yet) is not an underrun.
-        let underruns = AUDIO_UNDERRUNS.fetch_add(1, Ordering::Relaxed) + 1;
-        if underruns == 1 || underruns % 100 == 0 {
-            log!(
-                "Audio underrun #{}: the OpenAL queue was empty when the run \
-                 loop pumped it, {} ms since the previous pump.",
-                underruns,
-                gap.as_millis()
-            );
-        }
-    }
-    if let Some(obj) = env
-        .framework_state
-        .audio_toolbox
-        .audio_components
-        .audio_component_instances
-        .get_mut(&audio_unit)
-    {
-        obj.last_queued_buffers = remaining_buffers;
-    }
-    if remaining_buffers > AUDIO_RENDER_TARGET_DEPTH {
+            .current_hardware_io_buffer_duration as f64)
+        .round() as u32;
+    let frames = target_frames.clamp(64, 2048);
+    let remaining_buffers = (queued_buffers - processed_buffers).max(0);
+    let render_passes = schedule.refill_count(remaining_buffers, frames, sample_rate);
+    if render_passes == 0 {
         let mut drained_buffers = Vec::new();
         {
             let context = env
@@ -2692,8 +2734,6 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
         }
     }
 
-    let target_frames = (sample_rate * io_buffer_seconds).round() as u32;
-    let frames = target_frames.clamp(64, 2048);
     let planar_stereo_buffers = uses_planar_stereo_buffers(&stream_format, has_input_format);
     let bytes_per_sample = stream_format.bits_per_channel / 8;
     let bytes_per_frame = if planar_stereo_buffers {
@@ -2712,14 +2752,6 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
     let interleaved_size = frames * stream_format.channels_per_frame * bytes_per_sample;
     let plane_alloc_size = buffer_size.max(interleaved_size);
     const PLANE_SLACK_CANARY: u8 = 0xA5;
-
-    // PERF OPTIMIZATION (audio): top the queue up to AUDIO_RENDER_TARGET_DEPTH
-    // in a single run-loop tick instead of exactly one buffer per tick. After
-    // an underrun, a one-buffer-per-tick refill took many frames to rebuild
-    // any slack, so sustained main-thread hitches kept the queue dry and the
-    // audio kept crackling. Burst-filling makes the pipeline self-heal on the
-    // very next tick.
-    let render_passes = (AUDIO_RENDER_TARGET_DEPTH - remaining_buffers).max(1) as usize;
 
     let action_flags = env.mem.alloc_and_write(0u32);
 
@@ -2902,6 +2934,12 @@ pub fn render_audio_unit(env: &mut Environment, audio_unit: AudioUnit) {
                 let mut state = 0;
                 context.GetSourcei(al_source, AL_SOURCE_STATE, &mut state);
                 if state != AL_PLAYING {
+                    if state == 0x1014 { // AL_STOPPED, not the initial play
+                        log_once!(
+                            "RemoteIO: stopped source restarted ({} frames at {} Hz, {} buffers remaining before refill)",
+                            frames, output_sample_rate, remaining_buffers
+                        );
+                    }
                     context.SourcePlay(al_source);
                 }
                 let err = context.GetError();
@@ -2988,6 +3026,27 @@ mod tests {
         kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked,
         kAudioFormatFlagIsSignedInteger, kAudioFormatLinearPCM, AudioStreamBasicDescription,
     };
+
+    #[test]
+    fn worker_depth_accounts_for_the_playing_buffer_and_sample_rate() {
+        use super::RenderSchedule::{RunLoop, Worker};
+        use std::time::Duration;
+        let priming = Worker(Duration::MAX);
+        let steady = Worker(Duration::from_millis(5));
+        let delayed = Worker(Duration::from_millis(50));
+        assert_eq!(delayed.refill_count(0, 1024, 24_000.0), 4);
+        assert_eq!(delayed.refill_count(6, 1024, 24_000.0), 0);
+        assert_eq!(Worker(Duration::from_millis(200)).refill_count(0, 1024, 24_000.0), 6);
+
+        assert_eq!(priming.refill_count(0, 1024, 24_000.0), 6);
+        assert_eq!(steady.refill_count(0, 1024, 24_000.0), 3);
+        assert_eq!(steady.refill_count(2, 1024, 24_000.0), 1);
+        assert_eq!(steady.refill_count(3, 1024, 24_000.0), 0);
+        assert_eq!(steady.refill_count(6, 1024, 24_000.0), 0);
+        assert_eq!(steady.refill_count(0, 1024, 48_000.0), 6);
+        assert_eq!(steady.refill_count(0, 64, 48_000.0), 6);
+        assert_eq!(RunLoop.refill_count(6, 1024, 24_000.0), 1);
+    }
 
     fn planar_f32_stereo_format() -> AudioStreamBasicDescription {
         AudioStreamBasicDescription {

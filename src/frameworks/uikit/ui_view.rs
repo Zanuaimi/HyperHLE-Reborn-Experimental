@@ -157,6 +157,7 @@ impl Default for State {
 }
 
 pub(crate) struct UIViewHostObject {
+    appearance_applied: bool,
     pub(crate) layer: id,
     pub(crate) subviews: Vec<id>,
     pub(crate) superview: id,
@@ -216,6 +217,7 @@ impl HostObject for UIViewHostObject {}
 impl Default for UIViewHostObject {
     fn default() -> UIViewHostObject {
         UIViewHostObject {
+            appearance_applied: false,
             layer: nil,
             subviews: Vec::new(),
             superview: nil,
@@ -370,6 +372,14 @@ fn layout_if_needed(env: &mut Environment, view: id) {
         return;
     }
     host.laying_out = true;
+    if !host.appearance_applied {
+        let window: id = msg![env; view window];
+        if window != nil {
+            env.objc.borrow_mut::<UIViewHostObject>(view).appearance_applied = true;
+            super::ui_appearance::apply(env, view);
+        }
+    }
+    let host = env.objc.borrow_mut::<UIViewHostObject>(view);
     if std::mem::take(&mut host.needs_layout) {
         let controller = host.view_controller;
         retain(env, controller);
@@ -2462,6 +2472,39 @@ completion:(MutPtr<()>)completion {
 // call is accepted instead of hitting the "does not respond" path.
 - (())setNeedsUpdateOfHomeIndicatorAutoHidden {
 }
+@end
+
+// Legacy transition container. Like transitionFromView:toView: above,
+// perform the hierarchy change synchronously without a visual effect.
+// https://github.com/MP0w/iOS-Headers/blob/master/iOS6.0/Frameworks/UIKit/UITransitionView.h
+@implementation UITransitionView: UIView
+
+- (bool)transition:(i32)kind toView:(id)to {
+    let from: id = env.objc.borrow::<UIViewHostObject>(this)
+        .subviews.last().copied().unwrap_or(nil);
+    msg![env; this transition:kind fromView:from toView:to]
+}
+
+- (bool)transition:(i32)kind fromView:(id)from toView:(id)to {
+    msg![env; this transition:kind fromView:from toView:to removeFromView:true]
+}
+
+- (bool)transition:(i32)_kind fromView:(id)from toView:(id)to removeFromView:(bool)remove {
+    if from != to {
+        if to != nil {
+            () = msg![env; this addSubview:to];
+        }
+        if remove && from != nil {
+            () = msg![env; from removeFromSuperview];
+        }
+    }
+    true
+}
+
+- (f64)durationForTransition:(i32)_kind {
+    0.0
+}
+
 @end
 
 };

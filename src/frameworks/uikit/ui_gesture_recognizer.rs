@@ -386,6 +386,13 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = Box::new(UIGestureRecognizerHostObject::new(GestureKind::Tap));
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
+- (CGFloat)allowableMovement { env.objc.borrow::<UIGestureRecognizerHostObject>(this).allowable_movement }
+- (())setAllowableMovement:(CGFloat)value {
+    if value.is_finite() && value >= 0.0 {
+        env.objc.borrow_mut::<UIGestureRecognizerHostObject>(this).allowable_movement = value;
+    }
+}
+
 - (NSUInteger)numberOfTapsRequired {
     env.objc.borrow::<UIGestureRecognizerHostObject>(this).number_of_taps_required
 }
@@ -401,6 +408,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 @end
 
+
+@implementation UITextTapRecognizer: UITapGestureRecognizer
+@end
 
 @implementation UISwipeGestureRecognizer: UIGestureRecognizer
 
@@ -555,21 +565,23 @@ pub(super) fn touches_moved(env: &mut Environment, view: id, touches: id) {
             two_finger_touches(env, recognizer, touches, 1);
             continue;
         }
-        let (tracking, recognizer_view, kind) = {
+        let (tracking, recognizer_view) = {
             let host = env.objc.borrow::<UIGestureRecognizerHostObject>(recognizer);
-            (host.tracking, host.view, host.kind)
+            (host.tracking, host.view)
         };
-        if !tracking {
-            continue;
+        if tracking {
+            let location: CGPoint = msg![env; touch locationInView:recognizer_view];
+            let host = env.objc.borrow_mut::<UIGestureRecognizerHostObject>(recognizer);
+            host.current_location = location;
+            if kind == GestureKind::Tap
+                && !movement_allowed(host.initial_location, location, host.allowable_movement)
+            {
+                host.tracking = false;
+                host.previous_tap = None;
+                host.completed_taps = 0;
+                host.state = UIGestureRecognizerStateFailed;
+            }
         }
-        if kind == GestureKind::Pan {
-            pan_touches_moved(env, recognizer, touch, recognizer_view);
-            continue;
-        }
-        let location: CGPoint = msg![env; touch locationInView:recognizer_view];
-        env.objc
-            .borrow_mut::<UIGestureRecognizerHostObject>(recognizer)
-            .current_location = location;
     }
     for recognizer in recognizers { release(env, recognizer); }
 }
@@ -622,11 +634,11 @@ pub(super) fn touches_ended(env: &mut Environment, view: id, touches: id) {
         }
 
         let recognized = {
-            let host = env.objc.borrow::<UIGestureRecognizerHostObject>(recognizer);
+            let host = env.objc.borrow_mut::<UIGestureRecognizerHostObject>(recognizer);
             let dx = host.current_location.x - host.initial_location.x;
             let dy = host.current_location.y - host.initial_location.y;
             match host.kind {
-                GestureKind::Tap => host.number_of_taps_required == 1 && dx * dx + dy * dy <= 100.0,
+                GestureKind::Tap => finish_tap(host, Instant::now()),
                 GestureKind::Swipe => {
                     let (direction, distance, cross_distance) = if dx.abs() >= dy.abs() {
                         (
@@ -1020,6 +1032,44 @@ fn pan_touches_ended(
     if active {
         send_action(env, recognizer);
     }
+}
+
+// Use the same inter-tap window as long presses preceded by taps.
+fn finish_tap(host: &mut UIGestureRecognizerHostObject, now: Instant) -> bool {
+    let location = host.current_location;
+    let limit = host.allowable_movement;
+    if !movement_allowed(host.initial_location, location, limit) {
+        host.previous_tap = None;
+        host.completed_taps = 0;
+        return false;
+    }
+    let follows = host.previous_tap.is_some_and(|(when, at)| {
+        now.duration_since(when) <= Duration::from_millis(300)
+            && movement_allowed(at, host.initial_location, limit)
+    });
+    host.completed_taps = if follows { host.completed_taps + 1 } else { 1 };
+    if host.completed_taps < host.number_of_taps_required {
+        host.previous_tap = Some((now, location));
+        return false;
+    }
+    host.completed_taps = 0;
+    host.previous_tap = None;
+    true
+}
+
+#[test]
+fn tap_movement_and_repetition() {
+    let mut tap = UIGestureRecognizerHostObject::new(GestureKind::Tap);
+    tap.number_of_taps_required = 2;
+    tap.allowable_movement = 3.0;
+    let now = Instant::now();
+    tap.current_location.x = 4.0;
+    assert!(!finish_tap(&mut tap, now));
+    tap.current_location.x = 2.0;
+    assert!(!finish_tap(&mut tap, now));
+    assert!(finish_tap(&mut tap, now + Duration::from_millis(100)));
+    assert!(!finish_tap(&mut tap, now + Duration::from_secs(1)));
+    assert!(!finish_tap(&mut tap, now + Duration::from_secs(2)));
 }
 
 fn movement_allowed(a: CGPoint, b: CGPoint, limit: CGFloat) -> bool {

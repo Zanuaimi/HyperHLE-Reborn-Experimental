@@ -259,7 +259,7 @@ impl CFDictionaryHostObject {
             key_retain_func.call_from_host(env, (nil, key))
         }
     }
-    fn release_key(&mut self, env: &mut Environment, key: id) {
+    fn release_key(&self, env: &mut Environment, key: id) {
         let key_release_func = self.key_callbacks.release;
         if !key_release_func.to_ptr().is_null() {
             // TODO: custom dict allocator
@@ -275,7 +275,7 @@ impl CFDictionaryHostObject {
             value_retain_func.call_from_host(env, (nil, value))
         }
     }
-    fn release_value(&mut self, env: &mut Environment, value: id) {
+    fn release_value(&self, env: &mut Environment, value: id) {
         let value_release_func = self.value_callbacks.release;
         if !value_release_func.to_ptr().is_null() {
             // TODO: custom dict allocator
@@ -1800,23 +1800,22 @@ pub const CLASSES: ClassExports = objc_classes! {
 // our custom init, not a part of API
 - (id)initWithKeyCallbacks:(ConstPtr<CFDictionaryKeyCallBacks>)key_callbacks
          andValueCallbacks:(ConstPtr<CFDictionaryValueCallBacks>)value_callbacks {
+    let host = env.objc.borrow_mut::<CFDictionaryHostObject>(this);
     if !key_callbacks.is_null() {
-        if value_callbacks.is_null() {
-            log!(
-                "Warning: _touchHLE_NSMutableDictionary_non_retaining initWithKeyCallbacks: \
-                 value_callbacks is NULL while key_callbacks is set; using default value callbacks."
-            );
-        } else {
-            let host_object = env.objc.borrow_mut::<CFDictionaryHostObject>(this);
-            host_object.value_callbacks = env.mem.read(value_callbacks);
-        }
-        let host_object = env.objc.borrow_mut::<CFDictionaryHostObject>(this);
-        host_object.key_callbacks = env.mem.read(key_callbacks);
+        host.key_callbacks = env.mem.read(key_callbacks);
+    }
+    if !value_callbacks.is_null() {
+        host.value_callbacks = env.mem.read(value_callbacks);
     }
     this
 }
 
 - (())dealloc {
+    let host: CFDictionaryHostObject = std::mem::take(env.objc.borrow_mut(this));
+    for &(key, value) in host.superclass.map.values().flatten() {
+        host.release_key(env, key);
+        host.release_value(env, value);
+    }
     env.objc.dealloc_object(this, &mut env.mem)
 }
 

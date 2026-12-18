@@ -104,6 +104,9 @@ pub(crate) struct UIViewControllerHostObject {
     /// controller (retained). `nil` when the VC was instantiated outside
     /// of a storyboard.
     pub(crate) storyboard: id,
+    segue_templates: id,
+    children: Vec<id>,
+    view_nib_external_objects: id,
     /// Backing store for `extendedLayoutIncludesOpaqueBars` (default `false`,
     /// matching UIKit). See
     /// <https://developer.apple.com/documentation/uikit/uiviewcontroller/1621515-extendedlayoutincludesopaquebars>.
@@ -265,12 +268,39 @@ pub const CLASSES: ClassExports = objc_classes! {
         release(env, old_bundle);
     }
 
+    let key = get_static_str(env, "UINavigationItem");
+    let item: id = msg![env; coder decodeObjectForKey:key];
+    if item != nil {
+        retain(env, item);
+        let host = env.objc.borrow_mut::<UIViewControllerHostObject>(this);
+        let old = std::mem::replace(&mut host.navigation_item, item);
+        release(env, old);
+    }
+    let key = get_static_str(env, "UITitle");
+    let title: id = msg![env; coder decodeObjectForKey:key];
+    if title != nil { () = msg![env; this setTitle:title]; }
+
     // View controllers inside a UITabBarController archive their tab item.
     let tab_bar_item_key = get_static_str(env, "UITabBarItem");
     let tab_bar_item: id = msg![env; coder decodeObjectForKey:tab_bar_item_key];
     if tab_bar_item != nil {
         () = msg![env; this setTabBarItem:tab_bar_item];
     }
+
+    let key = get_static_str(env, "UIStoryboardSegueTemplates");
+    let templates: id = msg![env; coder decodeObjectForKey:key];
+    let count: NSUInteger = msg![env; templates count];
+    for index in 0..count {
+        let template: id = msg![env; templates objectAtIndex:index];
+        () = msg![env; template setViewController:this];
+    }
+    let key = get_static_str(env, "UIExternalObjectsTableForViewLoading");
+    let external_objects: id = msg![env; coder decodeObjectForKey:key];
+    retain(env, templates);
+    retain(env, external_objects);
+    let host = env.objc.borrow_mut::<UIViewControllerHostObject>(this);
+    host.segue_templates = templates;
+    host.view_nib_external_objects = external_objects;
 
     this
 }
@@ -301,6 +331,20 @@ pub const CLASSES: ClassExports = objc_classes! {
     if refresh_control != nil { release(env, refresh_control); }
     if tab_bar_item != nil { release(env, tab_bar_item); }
     if storyboard != nil { release(env, storyboard); }
+    let host = env.objc.borrow::<UIViewControllerHostObject>(this);
+    let (templates, external_objects) = (host.segue_templates, host.view_nib_external_objects);
+    let count: NSUInteger = msg![env; templates count];
+    for index in 0..count {
+        let template: id = msg![env; templates objectAtIndex:index];
+        () = msg![env; template setViewController:nil];
+    }
+    release(env, templates);
+    release(env, external_objects);
+    let children = std::mem::take(&mut env.objc.borrow_mut::<UIViewControllerHostObject>(this).children);
+    for child in children {
+        env.objc.borrow_mut::<UIViewControllerHostObject>(child).parent_view_controller = nil;
+        release(env, child);
+    }
 
     env.objc.dealloc_object(this, &mut env.mem);
 }
@@ -333,6 +377,13 @@ pub const CLASSES: ClassExports = objc_classes! {
         .borrow::<UIViewControllerHostObject>(this)
         .storyboard_view_nib_dir
         .clone();
+    let external_objects = env.objc.borrow::<UIViewControllerHostObject>(this).view_nib_external_objects;
+    let options: id = if external_objects == nil {
+        nil
+    } else {
+        let key = get_static_str(env, crate::frameworks::uikit::ui_nib::UINibProxiedObjectsKey);
+        msg_class![env; NSDictionary dictionaryWithObject:external_objects forKey:key]
+    };
     if !storyboard_dir.is_empty() && nib_name != nil {
         let nib_name_rust = to_rust_string(env, nib_name).into_owned();
         // The compiled storyboardc stores per-device variants of the view
@@ -361,7 +412,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             let nib: id = msg_class![env; UINib nibWithNibName:candidate_ns bundle:bundle];
             release(env, candidate_ns);
             if nib != nil {
-                () = msg![env; nib instantiateWithOwner:this options:nil];
+                () = msg![env; nib instantiateWithOwner:this options:options];
                 if env.objc.borrow::<UIViewControllerHostObject>(this).view != nil {
                     return;
                 }
@@ -372,7 +423,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if nib_name != nil {
         let nib: id = msg_class![env; UINib nibWithNibName:nib_name bundle:bundle];
         if nib != nil {
-            () = msg![env; nib instantiateWithOwner:this options:nil];
+            () = msg![env; nib instantiateWithOwner:this options:options];
 
             // Если NIB загружен и outlet view инициализирован:
             if env.objc.borrow::<UIViewControllerHostObject>(this).view != nil {
@@ -439,7 +490,30 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)storyboard {
-    env.objc.borrow::<UIViewControllerHostObject>(this).storyboard
+    let host = env.objc.borrow::<UIViewControllerHostObject>(this);
+    let (storyboard, parent) = (host.storyboard, host.parent_view_controller);
+    if storyboard != nil { storyboard } else { msg![env; parent storyboard] }
+}
+
+- (())setStoryboard:(id)storyboard {
+    set_storyboard(env, this, storyboard);
+}
+
+- (bool)shouldPerformSegueWithIdentifier:(id)_identifier sender:(id)_sender { true }
+- (())prepareForSegue:(id)_segue sender:(id)_sender {}
+
+- (())performSegueWithIdentifier:(id)identifier sender:(id)sender {
+    let templates = env.objc.borrow::<UIViewControllerHostObject>(this).segue_templates;
+    let count: NSUInteger = msg![env; templates count];
+    for index in 0..count {
+        let template: id = msg![env; templates objectAtIndex:index];
+        let name: id = msg![env; template identifier];
+        if msg![env; name isEqual:identifier] {
+            super::ui_storyboard::perform_template(env, template, sender, false);
+            return;
+        }
+    }
+    log!("Warning: UIViewController has no segue with identifier {:?}", identifier);
 }
 
 - (id)view {
@@ -455,6 +529,10 @@ pub const CLASSES: ClassExports = objc_classes! {
     let view = env.objc.borrow::<UIViewControllerHostObject>(this).view;
     if view == nil {
         () = msg![env; this loadView];
+        let templates = env.objc.borrow::<UIViewControllerHostObject>(this).segue_templates;
+        if templates != nil {
+            super::ui_storyboard::perform_embed_segues(env, templates);
+        }
         () = msg![env; this viewDidLoad];
         env.objc.borrow::<UIViewControllerHostObject>(this).view
     } else {
@@ -820,9 +898,21 @@ pub const CLASSES: ClassExports = objc_classes! {
     // https://developer.apple.com/library/archive/featuredarticles/ViewControllerPGforiPhoneOS/PresentingaViewController.html
     let style: UIModalPresentationStyle = msg![env; modal_vc modalPresentationStyle];
     if is_full_screen(style) {
-        let bounds: CGRect = msg![env; window bounds];
+        let mut bounds: CGRect = msg![env; window bounds];
+        let fullscreen: bool = msg![env; modal_vc wantsFullScreenLayout];
+        if !fullscreen {
+            let inset = super::legacy::status_height(env, window);
+            bounds.origin.y += inset;
+            bounds.size.height = (bounds.size.height - inset).max(0.0);
+        }
         () = msg![env; modal_view setFrame:bounds];
     }
+    // OverFullScreen keeps the presenter visible throughout the transition.
+    if style == 0 {
+        () = msg![env; this viewWillDisappear:animated];
+    }
+    // A controller can dismiss itself in viewDidAppear:.
+    retain(env, modal_vc);
     () = msg![env; modal_vc viewWillAppear:animated];
     () = msg![env; window addSubview:modal_view];
     if is_full_screen(style) {
@@ -854,6 +944,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     crate::frameworks::uikit::ui_view::ui_web_view::retry_pending_loads_in_subtree(
         env, modal_view,
     );
+    release(env, modal_vc);
 }
 
 - (id)modalViewController {
@@ -1083,24 +1174,66 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)childViewControllers {
-    msg_class![env; NSArray new]
+    let children = env.objc.borrow::<UIViewControllerHostObject>(this).children.clone();
+    for &child in &children { retain(env, child); }
+    let array = crate::frameworks::foundation::ns_array::from_vec(env, children);
+    autorelease(env, array)
 }
 
-- (())addChildViewController:(id)_child {
-    log_dbg!("[(UIViewController*){:?} addChildViewController:]", this);
+- (())addChildViewController:(id)child {
+    if child == nil || child == this {
+        return;
+    }
+    let parent = env.objc.borrow::<UIViewControllerHostObject>(child).parent_view_controller;
+    if parent == this {
+        return;
+    }
+    retain(env, child);
+    if parent != nil {
+        () = msg![env; child willMoveToParentViewController:nil];
+        // The will-move hook may already have cleared the back-pointer.
+        let children = &mut env.objc.borrow_mut::<UIViewControllerHostObject>(parent).children;
+        if let Some(index) = children.iter().position(|&item| item == child) {
+            children.remove(index);
+            release(env, child);
+        }
+        () = msg![env; child didMoveToParentViewController:nil];
+    }
+    () = msg![env; child willMoveToParentViewController:this];
+    env.objc.borrow_mut::<UIViewControllerHostObject>(child).parent_view_controller = this;
+    env.objc.borrow_mut::<UIViewControllerHostObject>(this).children.push(child);
 }
 
 - (())removeFromParentViewController {
-    log_dbg!("[(UIViewController*){:?} removeFromParentViewController]", this);
+    let parent = env.objc.borrow::<UIViewControllerHostObject>(this).parent_view_controller;
+    if parent == nil { return; }
+    env.objc.borrow_mut::<UIViewControllerHostObject>(this).parent_view_controller = nil;
+    let children = &mut env.objc.borrow_mut::<UIViewControllerHostObject>(parent).children;
+    let contained = children.iter().position(|&item| item == this).map(|index| children.remove(index));
+    () = msg![env; this didMoveToParentViewController:nil];
+    if let Some(child) = contained { release(env, child); }
+}
+
+- (())showViewController:(id)controller sender:(id)_sender {
+    let navigation: id = msg![env; this navigationController];
+    if navigation != nil {
+        () = msg![env; navigation pushViewController:controller animated:true];
+    } else {
+        () = msg![env; this presentModalViewController:controller animated:true];
+    }
+}
+
+- (())showDetailViewController:(id)controller sender:(id)_sender {
+    () = msg![env; this presentModalViewController:controller animated:true];
 }
 
 - (())willMoveToParentViewController:(id)parent {
     // UIKit only allows nil (removal) or an actual view controller here.
     // touchHLE has no public way to query an object's class here, so trust
     // the caller (containers always pass a UIViewController subclass).
-    env.objc
-        .borrow_mut::<UIViewControllerHostObject>(this)
-        .parent_view_controller = parent;
+    if parent != nil {
+        env.objc.borrow_mut::<UIViewControllerHostObject>(this).parent_view_controller = parent;
+    }
 }
 
 - (())didMoveToParentViewController:(id)parent {

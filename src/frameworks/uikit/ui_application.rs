@@ -24,6 +24,7 @@ use std::collections::HashMap;
 pub struct State {
     /// [UIApplication sharedApplication]
     shared_application: Option<id>,
+    ui_app_slot: Option<MutPtr<id>>,
     pub(super) status_bar_hidden: bool,
     /// Whether shake to edit is enabled
     pub(super) application_supports_shake_to_edit: bool,
@@ -170,7 +171,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 // This should only be called by UIApplicationMain
 - (id)init {
     assert!(env.framework_state.uikit.ui_application.shared_application.is_none());
-    env.framework_state.uikit.ui_application.shared_application = Some(this);
+    let state = &mut env.framework_state.uikit.ui_application;
+    state.shared_application = Some(this);
+    if let Some(slot) = state.ui_app_slot {
+        env.mem.write(slot, this);
+    }
     this
 }
 
@@ -199,6 +204,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 - (())setStatusBarHidden:(bool)hidden {
     env.framework_state.uikit.ui_application.status_bar_hidden = hidden;
+    let window: id = msg![env; this keyWindow];
+    super::legacy::update_status(env, window);
 }
 - (())setStatusBarHidden:(bool)hidden
                 animated:(bool)_animated {
@@ -213,6 +220,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setStatusBarStyle:(UIStatusBarStyle)style {
     env.objc.borrow_mut::<UIApplicationHostObject>(this).status_bar_style = style;
+    let window: id = msg![env; this keyWindow];
+    super::legacy::update_status(env, window);
 }
 - (UIStatusBarStyle)statusBarStyle {
     env.objc.borrow::<UIApplicationHostObject>(this).status_bar_style
@@ -696,11 +705,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (CGRect)statusBarFrame {
-    // We don't render a status bar, so report what iOS reports for a hidden
-    // one: CGRectZero. A 320-wide frame breaks cocos2d's CCMenu, which in
-    // landscape subtracts the status bar's width (its height on screen) from
-    // the window height when centring itself, pushing menus such as Forlorn's
-    // Play button off the bottom of the screen.
+    if let Some(bar) = env.framework_state.uikit.ui_view.ui_window.status {
+        return msg![env; bar frame];
+    }
     CGRect {
         origin: crate::frameworks::core_graphics::CGPoint { x: 0.0, y: 0.0 },
         size: crate::frameworks::core_graphics::CGSize { width: 0.0, height: 0.0 },
@@ -923,11 +930,6 @@ pub(super) fn UIApplicationMain(
                 .borrow_mut::<UIApplicationHostObject>(ui_application)
                 .delegate_is_retained = true;
             retain(env, delegate);
-        } else if delegate_class_name != nil
-            && msg![env; delegate_class_name isEqual:principal_class_name]
-        {
-            // The app uses its principal class as its own delegate.
-            let _: () = msg![env; ui_application setDelegate:ui_application];
         } else {
             // The delegate is normally created from the class named by the
             // `delegate_class_name` argument. Some apps reach this point
@@ -960,7 +962,17 @@ pub(super) fn UIApplicationMain(
                 }
             }
             if delegate_class != nil {
-                let delegate: id = msg![env; delegate_class new];
+                // A legacy UIApplication subclass can implement its own
+                // launch callbacks without naming a separate delegate.
+                // Discovery must not construct a second application.
+                let application_class = env.objc.get_known_class("UIApplication", &mut env.mem);
+                let delegate: id = if env.objc.class_is_subclass_of(delegate_class, application_class)
+                    && env.objc.class_is_subclass_of(principal_class, delegate_class)
+                {
+                    ui_application
+                } else {
+                    msg![env; delegate_class new]
+                };
                 let _: () = msg![env; ui_application setDelegate:delegate];
             } else {
                 log!(
@@ -1075,7 +1087,13 @@ pub(super) fn UIApplicationMain(
     super::ui_device::publish_initial_orientation(env);
     super::orientation_diagnostics::did_finish_launching(env);
     let run_loop: id = msg_class![env; NSRunLoop mainRunLoop];
-    let _: () = msg![env; run_loop run];
+    // UIApplicationMain owns the event loop for the process lifetime.
+    // CFRunLoopStop ends one activation, not the application. Explicit
+    // termination still unwinds through the environment's exit path.
+    // https://developer.apple.com/documentation/uikit/uiapplicationmain(_:_:_:_:)
+    while !env.is_guest_termination_requested() {
+        () = msg![env; run_loop run];
+    }
 }
 
 /// Dispatches `applicationWillResignActive:` and posts
@@ -1310,7 +1328,21 @@ const UIApplicationOpenURLOptionsAnnotationKey: &str = "UIApplicationOpenURLOpti
 const UIApplicationOpenURLOptionsOpenInPlaceKey: &str = "UIApplicationOpenURLOptionsOpenInPlaceKey";
 const UIApplicationOpenURLOptionUniversalLinksOnly: &str =
     "UIApplicationOpenURLOptionUniversalLinksOnly";
+// Legacy UIKit exports UIApp as the address of a mutable singleton
+// pointer. It may be bound before UIApplicationMain or via dlsym later.
+fn ui_app(env: &mut Environment) -> crate::mem::ConstVoidPtr {
+    let state = &mut env.framework_state.uikit.ui_application;
+    let slot = env.mem.alloc_and_write(state.shared_application.unwrap_or(nil));
+    state.ui_app_slot = Some(slot);
+    slot.cast().cast_const()
+}
+
 pub const CONSTANTS: ConstantExports = &[
+    ("_UIApp", HostConstant::Custom(ui_app)),
+    (
+        "_UIApplicationStatusBarHeightChangedNotification",
+        HostConstant::NSString("UIApplicationStatusBarHeightChangedNotification"),
+    ),
     (
         "_UIApplicationDidFinishLaunchingNotification",
         HostConstant::NSString(UIApplicationDidFinishLaunchingNotification),
@@ -1323,6 +1355,8 @@ pub const CONSTANTS: ConstantExports = &[
         "_UIApplicationDidEnterBackgroundNotification",
         HostConstant::NSString(UIApplicationDidEnterBackgroundNotification),
     ),
+    ("_UISceneWillDeactivateNotification", HostConstant::NSString("UISceneWillDeactivateNotification")),
+    ("_UISceneWillEnterForegroundNotification", HostConstant::NSString("UISceneWillEnterForegroundNotification")),
     (
         "_UIApplicationWillEnterForegroundNotification",
         HostConstant::NSString(UIApplicationWillEnterForegroundNotification),

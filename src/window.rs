@@ -663,6 +663,10 @@ impl DeviceFamily {
         }
     }
 
+    pub fn is_armv6(self) -> bool {
+        matches!(self, Self::iPhone | Self::iPhone3G | Self::iPodTouch | Self::iPodTouch2)
+    }
+
     /// sysctl hw.machine / uname machine string.
     pub fn machine_name(&self) -> &'static str {
         match self {
@@ -1669,6 +1673,8 @@ pub struct Window {
     preserve_aspect_ratio: bool,
     scale_hack: NonZeroU32,
     host_screen_size: Option<(u32, u32)>,
+    landscape_uiscreen_bounds: bool,
+    landscape_readback: bool,
     interface_oriented_screen: bool,
     internal_gl_ins: Option<Box<dyn GLESContext>>,
     perf_context_token: usize,
@@ -2126,6 +2132,8 @@ impl Window {
             preserve_aspect_ratio,
             scale_hack,
             host_screen_size,
+            landscape_uiscreen_bounds: options.landscape_uiscreen_bounds_enabled(),
+            landscape_readback: false,
             interface_oriented_screen: options.interface_oriented_screen,
             internal_gl_ins: None,
             perf_context_token: crate::gles::perf_overlay::allocate_context_token(),
@@ -2390,8 +2398,11 @@ impl Window {
             // applies to the view, so the presented image is already in
             // interface space: the touch must be mapped into that same space,
             // without the portrait-space rotation below, and scaled by the
-            // interface size rather than the portrait one.
-            let interface_space = window.interface_oriented_screen || landscape_bounds_enabled;
+            // interface size rather than the portrait one. A landscape EAGL
+            // readback is interface-oriented as well.
+            let interface_space = window.interface_oriented_screen
+                || landscape_bounds_enabled
+                || window.landscape_readback;
             if landscape_bounds_enabled {
                 log_once!("TOUCHHLE_LANDSCAPE_UISCREEN_BOUNDS=1: mapping touches in interface space");
             }
@@ -2406,7 +2417,6 @@ impl Window {
             // touch event, and each std::env::var_os is a global-lock environ
             // scan with allocation.
             let [x, y] = if interface_space {
-                // Logged above; the presented frame is already in interface space.
                 [x, y]
             } else if crate::env_flag_cached!("TOUCHHLE_DISABLE_PRESENT_ROTATION")
                 || crate::env_flag_cached!("TOUCHHLE_DISABLE_TOUCH_ROTATION")
@@ -4052,6 +4062,7 @@ impl Window {
             }
         }
 
+        self.set_landscape_readback(false);
         self.device_orientation = new_orientation;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.aspect_ratio_constraint.set(
@@ -4199,7 +4210,7 @@ impl Window {
         let sx = vp_w as f32 / display_w;
         let sy = vp_h as f32 / display_h;
         // Rotate fixed-screen guest coordinates before scaling to the viewport.
-        let rotation = if self.interface_oriented_screen {
+        let rotation = if self.interface_oriented_screen || self.landscape_readback {
             DeviceOrientation::Portrait
         } else {
             self.device_orientation
@@ -4276,6 +4287,21 @@ impl Window {
             Matrix::identity()
         } else {
             self.rotation_matrix()
+        }
+    }
+
+    pub(crate) fn set_landscape_readback(&mut self, enabled: bool) {
+        if self.landscape_readback != enabled {
+            self.landscape_readback = enabled;
+            self.presentation_revision = self.presentation_revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn compositor_rotation_matrix(&self) -> Matrix<2> {
+        if self.landscape_readback {
+            Matrix::identity()
+        } else {
+            self.screen_rotation_matrix()
         }
     }
 

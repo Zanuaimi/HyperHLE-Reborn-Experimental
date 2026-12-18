@@ -66,6 +66,7 @@ pub mod ui_activity;
 pub mod ui_activity_indicator_view;
 pub mod ui_alert_controller;
 pub mod ui_application;
+mod ui_appearance;
 pub mod ui_color;
 pub mod ui_custom_object;
 pub mod ui_device;
@@ -84,6 +85,7 @@ pub mod ui_launch_delegate;
 pub mod ui_layout_placeholders;
 pub mod ui_local_notification;
 pub mod ui_menu;
+mod legacy;
 pub mod ui_navigation_bar;
 pub mod ui_nib;
 pub mod ui_page_view_controller;
@@ -134,11 +136,13 @@ fn ui_window_level_alert(env: &mut Environment) -> ConstVoidPtr {
     ptr.cast().cast_const()
 }
 
+const SCROLL_VIEW_DECELERATION_RATE_NORMAL: f32 = 0.998;
+
 /// UIScrollViewDecelerationRateNormal = 0.998 (CGFloat)
 /// https://developer.apple.com/documentation/uikit/uiscrollview/1619438-decelerationratenormal
 fn ui_scroll_view_deceleration_rate_normal(env: &mut Environment) -> ConstVoidPtr {
     let ptr: MutPtr<u32> = env.mem.alloc(4).cast();
-    env.mem.write(ptr, 0.998f32.to_bits());
+    env.mem.write(ptr, SCROLL_VIEW_DECELERATION_RATE_NORMAL.to_bits());
     ptr.cast().cast_const()
 }
 
@@ -985,6 +989,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         ui_search_bar::CLASSES,
         ui_split_view_controller::CLASSES,
         ui_storyboard::CLASSES,
+        ui_appearance::CLASSES,
         ui_layout_placeholders::CLASSES,
         ui_tab_bar_item::CLASSES,
         ui_tab_bar_controller::CLASSES,
@@ -1046,6 +1051,7 @@ pub struct State {
     ui_accelerometer: ui_accelerometer::State,
     ui_alert_view: ui_view::ui_alert_view::State,
     ui_application: ui_application::State,
+    ui_appearance: ui_appearance::State,
     ui_color: ui_color::State,
     ui_device: ui_device::State,
     ui_font: ui_font::State,
@@ -1075,6 +1081,7 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
     use crate::window::Event;
     use crate::window::TextInputEvent;
 
+    legacy::refresh_clock(env);
     let next_rotation = orientation_diagnostics::handle_events(env)
         .into_iter().chain(ui_device::sample_hardware_orientation(env)).min();
     ui_device::publish_initial_orientation(env);

@@ -123,6 +123,9 @@ pub type NSZonePtr = crate::mem::MutVoidPtr;
 
 /// Main type holding Objective-C runtime state.
 pub struct ObjC {
+    get_class_hook: crate::abi::GuestFunction,
+    get_image_name_hook: crate::abi::GuestFunction,
+    image_paths: FxHashMap<usize, crate::mem::ConstPtr<u8>>,
     /// Known selectors (interned method name strings).
     selectors: FxHashMap<String, SEL>,
 
@@ -136,6 +139,9 @@ pub struct ObjC {
     /// frame; without this set the log fills with thousands of identical
     /// "SUPER HACK!" lines. One warning per pair is enough for diagnosis.
     fake_borrow_warned: std::sync::Mutex<std::collections::HashSet<(id, std::any::TypeId)>>,
+
+    /// Report each stubbed method once per guest session. Some SDKs poll
+    /// their network and sign-in state every frame.
 
     /// Known classes.
     ///
@@ -248,6 +254,9 @@ pub struct ObjC {
 impl ObjC {
     pub fn new() -> ObjC {
         ObjC {
+            get_class_hook: crate::abi::GuestFunction::null_ptr(),
+            get_image_name_hook: crate::abi::GuestFunction::null_ptr(),
+            image_paths: FxHashMap::default(),
             selectors: FxHashMap::default(),
             objects: FxHashMap::default(),
             classes: FxHashMap::default(),
@@ -476,6 +485,16 @@ fn objc_loadClassref(env: &mut Environment, classref: MutVoidPtr) -> u32 {
     class_bits
 }
 
+use classes::{
+    _objc_realizeClassFromSwift, _touchHLE_default_imageNameHook, _touchHLE_empty_getClassHook,
+    class_getImageName, objc_destructInstance, objc_setHook_getClass, objc_setHook_getImageName,
+    object_dispose,
+};
+
+fn _objc_rootAutorelease(env: &mut crate::Environment, object: id) -> id {
+    autorelease(env, object)
+}
+
 const FUNCTIONS: FunctionExports = &[
     export_c_func!(objc_msgSend(_, _)),
     export_c_func!(objc_msgSend_stret(_, _, _)),
@@ -497,6 +516,15 @@ const FUNCTIONS: FunctionExports = &[
     export_c_func!(sel_getName(_)),
     export_c_func!(sel_isEqual(_, _)),
     export_c_func!(objc_getClass(_)),
+    export_c_func!(objc_setHook_getClass(_, _)),
+    export_c_func!(objc_setHook_getImageName(_, _)),
+    export_c_func!(class_getImageName(_)),
+    export_c_func!(_touchHLE_empty_getClassHook(_, _)),
+    export_c_func!(_touchHLE_default_imageNameHook(_, _)),
+    export_c_func!(_objc_realizeClassFromSwift(_, _)),
+    export_c_func!(objc_destructInstance(_)),
+    export_c_func!(object_dispose(_)),
+    export_c_func!(_objc_rootAutorelease(_)),
     export_c_func!(objc_getMetaClass(_)),
     export_c_func!(object_getClassName(_)),
     export_c_func!(object_getClass(_)),

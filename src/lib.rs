@@ -540,6 +540,7 @@ fn run_session<T: Iterator<Item = String>>(
     // also forces the 480x320 Cocos viewport used by the game on a real device.
     if app_id == "com.turner.mfm" {
         log!("Applying Mutant Fridge landscape screen and Cocos compatibility profile.");
+        options.landscape_uiscreen_bounds = Some(true);
         unsafe {
             std::env::set_var("TOUCHHLE_FORCE_LANDSCAPE_VIEWPORT", "1");
             std::env::set_var("TOUCHHLE_COCOS_TOUCH_REMAP", "1");

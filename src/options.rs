@@ -457,8 +457,8 @@ pub struct Options {
     /// setting; `Some(false)` lets a later profile or CLI argument undo it.
     pub landscape_uiscreen_bounds: Option<bool>,
     /// Drive Audio Unit rendering on a guest worker thread, independently of
-    /// the main run loop. Opt in for apps that block that loop during startup.
-    pub audio_unit_render_thread: bool,
+    /// the main run loop. By default only direct RemoteIO output uses it.
+    pub audio_unit_render_thread: Option<bool>,
     /// Break an otherwise-infinite `semaphore_wait()` by returning
     /// KERN_SUCCESS spuriously after this many milliseconds.
     ///
@@ -695,7 +695,7 @@ impl Default for Options {
                 .unwrap_or(true),
             prefer_gles2_context: false,
             landscape_uiscreen_bounds: None,
-            audio_unit_render_thread: false,
+            audio_unit_render_thread: None,
             mach_semaphore_spurious_wake_ms: None,
             present_rotate: None,
             rotation_fix: false,
@@ -1105,9 +1105,9 @@ impl Options {
         } else if arg == "--no-prefer-gles2-context" {
             self.prefer_gles2_context = false;
         } else if arg == "--audio-unit-render-thread" {
-            self.audio_unit_render_thread = true;
+            self.audio_unit_render_thread = Some(true);
         } else if arg == "--no-audio-unit-render-thread" {
-            self.audio_unit_render_thread = false;
+            self.audio_unit_render_thread = Some(false);
         } else if arg == "--force-gles1-context" {
             self.force_gles1_context = true;
             // GLES-native backend selection and EAGL both read this env var
@@ -1656,6 +1656,18 @@ mod option_parsing_tests {
             .parse_argument("--no-reverse-attrib-locations")
             .unwrap());
         assert!(!options.reverse_attrib_locations);
+    }
+
+    #[test]
+    fn landscape_bounds_do_not_leak_into_the_next_launch() {
+        let defaults = Options::default();
+        let mut game = defaults.clone();
+        assert!(game.parse_argument("--landscape-uiscreen-bounds").unwrap());
+        assert!(game.landscape_uiscreen_bounds_enabled());
+        assert_eq!(
+            Options::default().landscape_uiscreen_bounds,
+            defaults.landscape_uiscreen_bounds
+        );
     }
 
     #[test]

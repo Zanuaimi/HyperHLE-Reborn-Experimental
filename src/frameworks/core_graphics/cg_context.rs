@@ -1045,6 +1045,25 @@ pub fn CGContextClipToRect(env: &mut Environment, context: CGContextRef, rect: C
     CGContextClip(env, context);
 }
 
+fn CGContextFillRects(env: &mut Environment, context: CGContextRef, rects: ConstPtr<CGRect>, count: u32) {
+    for index in 0..count {
+        let rect = env.mem.read(rects + index);
+        CGContextFillRect(env, context, rect);
+    }
+}
+
+fn CGContextClipToRects(env: &mut Environment, context: CGContextRef, rects: ConstPtr<CGRect>, count: u32) {
+    if context.is_null() {
+        return;
+    }
+    CGContextBeginPath(env, context);
+    for index in 0..count {
+        let rect = env.mem.read(rects + index);
+        CGContextAddRect(env, context, rect);
+    }
+    CGContextClip(env, context);
+}
+
 pub fn CGContextConcatCTM(
     env: &mut Environment,
     context: CGContextRef,
@@ -1103,24 +1122,6 @@ pub(crate) fn draw_image_from_top_left(
     image: CGImageRef,
 ) {
     cg_bitmap_context::draw_image(env, context, rect, image, true);
-}
-
-/// Same as `CGContextDrawImage`, but only samples the `source` rectangle of
-/// the image (in image pixels). Nine-patch drawing uses it to blit one slice
-/// per call without a real clip path.
-pub(crate) fn draw_image_region(
-    env: &mut Environment,
-    context: CGContextRef,
-    rect: CGRect,
-    image: CGImageRef,
-    source: CGRect,
-) {
-    if context.is_null() {
-        log!("Warning: draw_image_region called with null context, skipping");
-        return;
-    }
-    // UIImage drawing samples from the top-left, like draw_image_from_top_left.
-    cg_bitmap_context::draw_image_impl(env, context, rect, image, Some(source), true);
 }
 
 /// `void CGContextDrawTiledImage(CGContextRef c, CGRect rect, CGImageRef image)`
@@ -1732,6 +1733,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CGContextClip(_)),
     export_c_func!(CGContextClipToRect(_, _)),
     export_c_func!(CGContextEOClip(_)),
+    export_c_func!(CGContextClipToRects(_, _, _)),
+    export_c_func!(CGContextFillRects(_, _, _)),
     export_c_func!(CGContextConcatCTM(_, _)),
     export_c_func!(CGContextGetCTM(_)),
     export_c_func!(CGContextRotateCTM(_, _)),

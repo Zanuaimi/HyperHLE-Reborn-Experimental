@@ -43,6 +43,7 @@ unsafe impl SafeRead for FILE {}
 pub struct State {
     file_streams: HashMap<MutPtr<FILE>, FILEHostObject>,
     next_temporary_file_id: u64,
+    tmpnam_buffer: Option<MutPtr<u8>>,
 }
 impl State {
     fn get_mut(env: &mut Environment) -> &mut Self {
@@ -400,6 +401,47 @@ fn fread(
             .error = true;
     }
     (total_read + already_read) / item_size
+}
+
+fn getline(env: &mut Environment, line: MutPtr<MutPtr<u8>>, cap: MutPtr<GuestUSize>, stream: MutPtr<FILE>) -> i32 {
+    if line.is_null() || cap.is_null() || stream.is_null() {
+        set_errno(env, crate::libc::errno::EINVAL);
+        return -1;
+    }
+    let mut buf = env.mem.read(line);
+    let mut capacity = env.mem.read(cap);
+    let mut length = 0u32;
+    loop {
+        let c = fgetc(env, stream);
+        if c == EOF {
+            if length == 0 || ferror(env, stream) != 0 { return -1; }
+            break;
+        }
+        if buf.is_null() || length + 1 >= capacity {
+            let new_capacity = if buf.is_null() { 128 } else { capacity.saturating_mul(2).max(128) };
+            if new_capacity > i32::MAX as u32 {
+                set_errno(env, crate::libc::errno::ENOMEM);
+                return -1;
+            }
+            buf = if buf.is_null() {
+                env.mem.alloc(new_capacity).cast()
+            } else {
+                env.mem.realloc(buf.cast(), new_capacity).cast()
+            };
+            capacity = new_capacity;
+            env.mem.write(line, buf);
+            env.mem.write(cap, capacity);
+        }
+        env.mem.write(buf + length, c as u8);
+        length += 1;
+        if c == i32::from(b'\n') { break; }
+    }
+    env.mem.write(buf + length, 0u8);
+    length as i32
+}
+
+fn __swbuf(env: &mut Environment, c: i32, stream: MutPtr<FILE>) -> i32 {
+    fputc(env, c & 0xff, stream)
 }
 
 fn fgetc(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
@@ -869,6 +911,28 @@ fn remove(env: &mut Environment, path: ConstPtr<u8>) -> i32 {
     }
 }
 
+// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/tmpnam.3.html
+// tmpnam returns an unused guest path without creating a file. A null
+// argument requests storage reused on the next call.
+fn tmpnam(env: &mut Environment, buffer: MutPtr<u8>) -> MutPtr<u8> {
+    let dst = if buffer.is_null() {
+        *env.libc_state.stdio.tmpnam_buffer.get_or_insert_with(|| env.mem.alloc(1024).cast())
+    } else {
+        buffer
+    };
+    loop {
+        let counter = &mut State::get_mut(env).next_temporary_file_id;
+        *counter = counter.wrapping_add(1);
+        let name = format!("/tmp/tmp.{:016x}", *counter);
+        if !env.fs.exists(GuestPath::new(&name)) {
+            let len = name.len() as GuestUSize;
+            env.mem.bytes_at_mut(dst, len).copy_from_slice(name.as_bytes());
+            env.mem.write(dst + len, 0);
+            return dst;
+        }
+    }
+}
+
 fn tmpfile(env: &mut Environment) -> MutPtr<FILE> {
     // errno is cleared at entry; posix_io (and explicit error paths)
     // set the real errno when an operation fails.
@@ -1047,6 +1111,8 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(freopen(_, _, _)),
     export_c_func!(fread(_, _, _, _)),
     export_c_func!(fgetc(_)),
+    export_c_func!(getline(_, _, _)),
+    export_c_func!(__swbuf(_, _)),
     export_c_func!(getc(_)),
     export_c_func!(ungetc(_, _)),
     export_c_func!(fgets(_, _, _)),
@@ -1069,6 +1135,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(puts(_)),
     export_c_func!(putchar(_)),
     export_c_func!(remove(_)),
+    export_c_func!(tmpnam(_)),
     export_c_func!(tmpfile()),
     export_c_func!(setbuf(_, _)),
     export_c_func!(setvbuf(_, _, _, _)),

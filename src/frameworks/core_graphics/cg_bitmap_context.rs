@@ -654,50 +654,48 @@ pub(super) fn draw_image(
     image: CGImageRef,
     top_left_origin: bool,
 ) {
-    draw_image_impl(env, context, rect, image, None, top_left_origin);
+    draw_image_region(env, context, rect, image, top_left_origin, None, (None, None));
 }
 
-/// Blits `rect` of `image`, optionally restricted to the `source` region of
-/// the image (in image pixels), applied while sampling. Used by nine-patch
-/// drawing, which draws individual slices.
-pub(super) fn draw_image_impl(
+/// Draw a pixel-aligned image region, optionally repeating it at a scale.
+pub(crate) fn draw_image_region(
     env: &mut Environment,
     context: CGContextRef,
     rect: CGRect,
     image: CGImageRef,
-    source: Option<CGRect>,
     top_left_origin: bool,
+    source: Option<CGRect>,
+    tile_scale: (Option<f32>, Option<f32>),
 ) {
     let image = cg_image::borrow_image(&env.objc, image);
     let alpha = env.objc.borrow::<CGContextHostObject>(context).alpha;
     let mut drawer = CGBitmapContextDrawer::new(&env.objc, &mut env.mem, context);
 
     let (image_width, image_height) = image.dimensions();
-    let (src_x, src_y, src_width, src_height) = match source {
-        Some(source) => (
-            source.origin.x,
-            source.origin.y,
-            source.size.width,
-            source.size.height,
-        ),
-        None => (0.0, 0.0, image_width as f32, image_height as f32),
-    };
+    let source = source.unwrap_or(CGRect {
+        origin: super::CGPoint::default(),
+        size: super::CGSize {
+            width: image_width as f32,
+            height: image_height as f32,
+        },
+    });
     let destination_is_premultiplied = matches!(
         drawer.bitmap_info.alpha_info,
         kCGImageAlphaPremultipliedFirst | kCGImageAlphaPremultipliedLast
     );
     for ((x, y), (texel_x, texel_y)) in drawer.iter_transformed_pixels(rect) {
-        let texel_x = src_x + src_width * texel_x;
         let texel_y = if top_left_origin { texel_y } else { 1.0 - texel_y };
-        let texel_y = src_y + src_height * texel_y;
-        if texel_x < src_x
-            || texel_x >= src_x + src_width
-            || texel_y < src_y
-            || texel_y >= src_y + src_height
-        {
-            continue;
-        }
-        let Some([r, g, b, a]) = image.get_pixel((texel_x as u32, texel_y as u32)) else {
+        let x_offset = match tile_scale.0 {
+            Some(scale) => (texel_x * rect.size.width * scale) % source.size.width,
+            None => source.size.width * texel_x,
+        };
+        let y_offset = match tile_scale.1 {
+            Some(scale) => (texel_y * rect.size.height * scale) % source.size.height,
+            None => source.size.height * texel_y,
+        };
+        let texel_x = (source.origin.x + x_offset) as u32;
+        let texel_y = (source.origin.y + y_offset) as u32;
+        let Some([r, g, b, a]) = image.get_pixel((texel_x, texel_y)) else {
             continue;
         };
         if a == 0 || alpha == 0.0 {

@@ -30,6 +30,8 @@ pub struct State {
     /// The most recent window which received `makeKeyAndVisible` message.
     /// Non-retaining!
     pub key_window: Option<id>,
+    pub(in crate::frameworks::uikit) status: Option<id>,
+    pub(in crate::frameworks::uikit) status_minute: i64,
     /// Per-window `rootViewController` association (iOS 4+).
     ///
     /// `UIWindow` itself derives from `UIView` whose host object is shared
@@ -116,7 +118,7 @@ pub(in crate::frameworks::uikit) fn layout_oriented_view(
     if view == nil || env.objc.borrow::<UIViewHostObject>(view).superview != window {
         return;
     }
-    if crate::env_flag_cached!("TOUCHHLE_LANDSCAPE_UISCREEN_BOUNDS")
+    if env.options.landscape_uiscreen_bounds_enabled()
         && env.options.present_rotate == Some(0)
     {
         return;
@@ -180,6 +182,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 // for API compatibility without changing the single-screen ordering.
 - (())setWindowLevel:(f32)_level { }
 - (f32)windowLevel { 0.0 }
+
+// Early UIKit paired this initializer with setContentView:.
+- (id)initWithContentRect:(CGRect)rect {
+    msg![env; this initWithFrame:rect]
+}
 
 - (id)initWithFrame:(CGRect)frame {
     let this = msg_super![env; this initWithFrame:frame];
@@ -312,6 +319,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())setHidden:(bool)is_hidden {
     () = msg_super![env; this setHidden:is_hidden];
+    if is_hidden || env.objc.borrow::<UIViewHostObject>(this).subviews.iter()
+        .any(|&view| env.objc.borrow::<UIViewHostObject>(view).view_controller != nil)
+    {
+        crate::frameworks::uikit::legacy::update_status(env, this);
+    }
 
     let notif_name = ns_string::get_static_str(
         env,
@@ -327,22 +339,38 @@ pub const CLASSES: ClassExports = objc_classes! {
     log_dbg!("[(UIWindow*){:?} setHidden:{:?}]", this, is_hidden);
 }
 
-- (())makeKeyWindow {
-    let center: id = msg_class![env; NSNotificationCenter defaultCenter];
+// UIKit dispatches these hooks separately from the notifications.
+// https://developer.apple.com/documentation/uikit/uiwindow/resignkey()
+- (())resignKeyWindow {}
 
-    if let Some(previous) = env.framework_state.uikit.ui_view.ui_window.key_window {
-        if previous != this {
-            let notif_name =
-                ns_string::get_static_str(env, UIWindowDidResignKeyNotification);
-            () = msg![env; center postNotificationName:notif_name object:previous userInfo:nil];
+- (())becomeKeyWindow {}
+
+- (())makeKeyWindow {
+    let key = &mut env.framework_state.uikit.ui_view.ui_window.key_window;
+    if *key == Some(this) {
+        return;
+    }
+    let previous = key.take();
+    let center: id = msg_class![env; NSNotificationCenter defaultCenter];
+    if let Some(previous) = previous {
+        retain(env, previous);
+        () = msg![env; previous resignKeyWindow];
+        let name = ns_string::get_static_str(env, UIWindowDidResignKeyNotification);
+        () = msg![env; center postNotificationName:name object:previous userInfo:nil];
+        release(env, previous);
+        // A callback may have made another window key.
+        if env.framework_state.uikit.ui_view.ui_window.key_window.is_some() {
+            return;
         }
     }
 
     env.framework_state.uikit.ui_view.ui_window.key_window = Some(this);
     ui_orientation::controller_attached(env, this);
-
-    let notif_name = ns_string::get_static_str(env, UIWindowDidBecomeKeyNotification);
-    () = msg![env; center postNotificationName:notif_name object:this userInfo:nil];
+    () = msg![env; this becomeKeyWindow];
+    if env.framework_state.uikit.ui_view.ui_window.key_window == Some(this) {
+        let name = ns_string::get_static_str(env, UIWindowDidBecomeKeyNotification);
+        () = msg![env; center postNotificationName:name object:this userInfo:nil];
+    }
 }
 
 - (bool)isKeyWindow {
@@ -492,6 +520,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     if notify_appearance {
         () = msg![env; vc viewDidAppear:false];
+    }
+    if !view_hidden {
+        crate::frameworks::uikit::legacy::update_status(env, this);
     }
 }
 

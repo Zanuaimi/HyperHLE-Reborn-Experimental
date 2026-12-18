@@ -1455,13 +1455,15 @@ Type mismatch when sending message {} to {:?}!
                 env.cpu.regs_mut()[0..2].fill(0);
                 return;
             }
-            log!(
-                "Class \"{}\" ({:?}) is unimplemented. Call to {} method \"{}\".",
-                class_name_for_log,
-                class,
-                if is_metaclass { "class" } else { "instance" },
-                sel_name,
-            );
+            if should_log_faked_class_call(&class_name_for_log, &sel_name) {
+                log!(
+                    "Class \"{}\" ({:?}) is unimplemented. Call to {} method \"{}\".",
+                    class_name_for_log,
+                    class,
+                    if is_metaclass { "class" } else { "instance" },
+                    sel_name,
+                );
+            }
             env.cpu.regs_mut()[0..2].fill(0);
             return;
         } else if let Some((class_name_for_log, is_metaclass)) = host_object

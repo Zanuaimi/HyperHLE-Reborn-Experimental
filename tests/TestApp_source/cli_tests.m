@@ -58,6 +58,7 @@
 
 #import "SyncTester.h"
 
+int test_table_touch_and_progress(void);
 int test_UITableViewCell_nib_controls(void);
 int test_ObjC_exception_catch_rethrow_cleanup(void);
 int test_ObjC_exception_nested_message_dispatch(void);
@@ -188,6 +189,58 @@ int test_AVPlayerItem_preparation(void) {
   [observer release];
   [pool drain];
   unlink(path);
+  return result;
+}
+
+// NSDecimal.h on 32-bit iOS. Exercise the structure return, by-value
+// argument and in-place rounding through the guest ABI.
+typedef struct {
+  uint32_t flags;
+  uint16_t limbs[8];
+} GuestDecimal;
+
+@interface NSNumber (DecimalProbe)
++ (id)decimalNumberWithString:(NSString *)value;
++ (id)decimalNumberWithDecimal:(GuestDecimal)value;
+- (GuestDecimal)decimalValue;
+@end
+
+static int test_calculate_expression(void) {
+  void *library = dlopen("/System/Library/PrivateFrameworks/Calculate.framework/"
+                         "Calculate", RTLD_LAZY);
+  if (!library)
+    return -1;
+  int (*evaluate)(const char *, int, int, char *) =
+      dlsym(library, "CalculatePerformExpression");
+  char answer[1024] = {0};
+  int result = 0;
+  if (!evaluate || !evaluate("(2+3)*4", 12, 1, answer) ||
+      strcmp(answer, "20") != 0)
+    result = -2;
+  else if (evaluate("1/0", 12, 1, answer) || answer[0] != 0)
+    result = -3;
+  dlclose(library);
+  return result;
+}
+
+static int test_decimal_round_trip(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  Class cls = objc_getClass("NSDecimalNumber");
+  void (*roundDecimal)(GuestDecimal *, const GuestDecimal *, int, unsigned) =
+      dlsym(RTLD_DEFAULT, "NSDecimalRound");
+  NSString *(*stringDecimal)(const GuestDecimal *, id) =
+      dlsym(RTLD_DEFAULT, "NSDecimalString");
+  int result = -1;
+  if (cls && roundDecimal && stringDecimal) {
+    NSNumber *number = [cls decimalNumberWithString:@"123456789012345678.125"];
+    GuestDecimal decimal = [number decimalValue];
+    roundDecimal(&decimal, &decimal, 2, 3);
+    NSNumber *copy = [cls decimalNumberWithDecimal:decimal];
+    if ([stringDecimal(&decimal, nil) isEqual:@"123456789012345678.12"] &&
+        [[copy stringValue] isEqual:@"123456789012345678.12"])
+      result = 0;
+  }
+  [pool drain];
   return result;
 }
 
@@ -351,13 +404,27 @@ int test_UINib_top_level_objects_exclude_proxies(void) {
 @end
 @interface UIWindow (NibWindowTest)
 - (BOOL)isKeyWindow;
+- (void)makeKeyWindow;
+- (void)becomeKeyWindow;
+- (void)resignKeyWindow;
 @end
 
+static int windowBecameKey, windowResignedKey;
 static int nibWindowAwakes;
 static int nibWindowAwakeVisible;
 @interface NibWindowProbe : UIWindow
 @end
 @implementation NibWindowProbe
+- (void)becomeKeyWindow {
+  [super becomeKeyWindow];
+  if ([self isKeyWindow])
+    windowBecameKey++;
+}
+- (void)resignKeyWindow {
+  [super resignKeyWindow];
+  if (![self isKeyWindow])
+    windowResignedKey++;
+}
 - (void)awakeFromNib {
   nibWindowAwakes++;
   if (![self isHidden] || [self isKeyWindow])
@@ -371,6 +438,7 @@ static int nibWindowAwakeVisible;
 int test_UINib_visible_windows_become_key(void) {
   NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
   NSObject *owner = [NSObject new];
+  windowBecameKey = windowResignedKey = 0;
   nibWindowAwakes = nibWindowAwakeVisible = 0;
   NSArray *objects = [[NSBundle mainBundle] loadNibNamed:@"LaunchWindows" owner:owner options:nil];
   int result = 0;
@@ -387,6 +455,18 @@ int test_UINib_visible_windows_become_key(void) {
       result = -4;
     else if (nibWindowAwakes != 2 || nibWindowAwakeVisible != 0)
       result = -5;
+    else {
+      // https://developer.apple.com/documentation/uikit/uiwindow/resignkey()
+      [visible makeKeyWindow];
+      if (windowBecameKey != 1 || windowResignedKey != 0)
+        result = -6;
+      [hidden setHidden:NO];
+      [hidden makeKeyWindow];
+      if (windowBecameKey != 2 || windowResignedKey != 1)
+        result = -7;
+      [visible makeKeyWindow];
+      [hidden setHidden:YES];
+    }
   }
   [owner release];
   [pool drain];
@@ -407,6 +487,19 @@ int test_UINib_visible_windows_become_key(void) {
 - (void)setWantsFullScreenLayout:(BOOL)wants;
 - (void)presentModalViewController:(UIViewController *)controller animated:(BOOL)animated;
 - (void)dismissModalViewControllerAnimated:(BOOL)animated;
+@end
+
+@interface ModalAppearanceProbe : UIViewController {
+@public
+  int transitions;
+}
+@end
+
+@implementation ModalAppearanceProbe
+- (void)viewWillDisappear:(BOOL)animated { transitions = 1; }
+- (void)viewDidDisappear:(BOOL)animated { transitions = transitions * 10 + 2; }
+- (void)viewWillAppear:(BOOL)animated { transitions = transitions * 10 + 3; }
+- (void)viewDidAppear:(BOOL)animated { transitions = transitions * 10 + 4; }
 @end
 
 @interface UINavigationController : UIViewController
@@ -443,7 +536,7 @@ int test_UINib_visible_windows_become_key(void) {
 int test_UINavigationController_modal_layout(void) {
   NSAutoreleasePool *pool = [NSAutoreleasePool new];
   UIWindow *window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 480, 320)];
-  UIViewController *presenter = [[UIViewController alloc] initWithNibName:nil bundle:nil];
+  ModalAppearanceProbe *presenter = [[ModalAppearanceProbe alloc] initWithNibName:nil bundle:nil];
   UIView *presenterView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 480, 320)];
   [presenter setView:presenterView];
   [presenterView release];
@@ -500,6 +593,8 @@ int test_UINavigationController_modal_layout(void) {
   [presenter dismissModalViewControllerAnimated:NO];
   if (!result && [[navigation view] superview] != nil)
     result = -10;
+  if (!result && presenter->transitions != 1234)
+    result = -11;
   [second release];
   [done release];
   [navigation release];
@@ -1194,7 +1289,12 @@ int test_performSelectorOnMainThread_mainThreadDeferred(void) {
 
 int test_UIApplication_canOpenURL_own_registered_scheme(void) {
   NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+  UIApplication **slot = dlsym(RTLD_DEFAULT, "UIApp");
   UIApplication *application = [[UIApplication alloc] init];
+  if (!slot || *slot != application || [UIApplication sharedApplication] != application) {
+    [pool drain];
+    return -4;
+  }
   NSURL *registered = [NSURL URLWithString:@"HYPERHLE-TEST://callback"];
   NSURL *unregistered =
       [NSURL URLWithString:@"hyperhle-unregistered://callback"];
@@ -3824,6 +3924,28 @@ int test_strlcpy() {
 
   return 0;
 }
+// XNU's ARM HW_VECTORUNIT is distinct from hw.optional.neon.
+// https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/arm/machine_routines_common.c
+int test_arm_cpu_capabilities(void) {
+  int vector = -1;
+  size_t size = sizeof(vector);
+  if (sysctlbyname("hw.vectorunit", &vector, &size, NULL, 0) || vector != 0)
+    return -1;
+  int mib[] = {6, 13};
+  vector = -1;
+  if (sysctl(mib, 2, &vector, &size, NULL, 0) || vector != 0)
+    return -2;
+  char arch[16] = {0};
+  size = sizeof(arch);
+  if (sysctlbyname("hw.machine_arch", arch, &size, NULL, 0))
+    return -3;
+  size = sizeof(vector);
+  if (sysctlbyname("hw.optional.neon", &vector, &size, NULL, 0) ||
+      vector != (strcmp(arch, "armv6") != 0))
+    return -4;
+  return 0;
+}
+
 
 // https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/uname.3.html
 int test_uname_reports_guest_platform(void) {
@@ -4951,6 +5073,22 @@ int test_fwrite() {
   if (res != 0) {
     return -1;
   }
+  return 0;
+}
+
+// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/tmpnam.3.html
+int test_tmpnam_buffers(void) {
+  char *(*generate)(char *) = dlsym(RTLD_DEFAULT, "tmpnam");
+  char path[L_tmpnam];
+  if (!generate || generate(path) != path || !path[0])
+    return -1;
+  if (access(path, F_OK) == 0 || errno != ENOENT)
+    return -2;
+  char *shared = generate(NULL);
+  if (!shared || !*shared || !strcmp(shared, path))
+    return -3;
+  if (generate(NULL) != shared)
+    return -4;
   return 0;
 }
 
@@ -8638,6 +8776,64 @@ static int test_pipe_blocking_read(void) {
 // FUNC_DEF table, so they have to be declared before it, like they were
 // before the revert.
 
+// The 3.0 SDK stubs omit several CFRunLoopSource symbols. Resolve them as
+// older apps do when supporting multiple OS versions.
+// https://developer.apple.com/documentation/corefoundation/cfrunloopstop(_:)
+struct NestedLoopProbe {
+  void *source;
+  void (*signal)(void *);
+  void (*stop)(CFRunLoopRef);
+  int (*run)(CFStringRef, double, Boolean);
+  int calls, inner;
+};
+
+static void nested_loop_perform(void *info) {
+  struct NestedLoopProbe *probe = info;
+  if (++probe->calls == 1) {
+    probe->signal(probe->source);
+    probe->inner = probe->run(CFSTR("NestedProbe"), 0, false);
+  } else {
+    probe->stop(CFRunLoopGetCurrent());
+  }
+}
+
+int test_CFRunLoop_nested_stop(void) {
+  struct NestedLoopProbe probe = {0};
+  probe.signal = dlsym(RTLD_DEFAULT, "CFRunLoopSourceSignal");
+  probe.stop = dlsym(RTLD_DEFAULT, "CFRunLoopStop");
+  probe.run = dlsym(RTLD_DEFAULT, "CFRunLoopRunInMode");
+  void *(*create)(CFAllocatorRef, CFIndex, void *) =
+      dlsym(RTLD_DEFAULT, "CFRunLoopSourceCreate");
+  void (*add)(CFRunLoopRef, void *, CFStringRef) =
+      dlsym(RTLD_DEFAULT, "CFRunLoopAddSource");
+  void (*removeSource)(CFRunLoopRef, void *, CFStringRef) =
+      dlsym(RTLD_DEFAULT, "CFRunLoopRemoveSource");
+  if (!create || !add || !removeSource || !probe.signal || !probe.stop ||
+      !probe.run)
+    return -1;
+  // Version zero CFRunLoopSourceContext, with no ownership callbacks.
+  struct {
+    CFIndex version;
+    void *info;
+    void *callbacks[7];
+    void (*perform)(void *);
+  } context = {0, &probe, {0}, nested_loop_perform};
+  probe.source = create(NULL, 0, &context);
+  if (!probe.source)
+    return -2;
+  CFRunLoopRef loop = CFRunLoopGetCurrent();
+  CFStringRef mode = CFSTR("NestedProbe");
+  add(loop, probe.source, mode);
+  probe.signal(probe.source);
+  int outer = probe.run(mode, 0, true);
+  int next = probe.run(mode, 0, false);
+  removeSource(loop, probe.source, mode);
+  CFRelease(probe.source);
+  // The inner activation stopped, the outer handled its source, and
+  // the next zero-duration poll timed out.
+  return probe.calls == 2 && probe.inner == 2 && outer == 4 && next == 3 ? 0 : -3;
+}
+
 int test_CFRunLoopTimerCreate_callout(void);
 int test_libxml_xpath_public_structs(void);
 int test_libxml_xpath_scalar_layouts(void);
@@ -8930,6 +9126,7 @@ struct {
     FUNC_DEF(test_strncat),
     FUNC_DEF(test_strlcpy),
     FUNC_DEF(test_uname_reports_guest_platform),
+    FUNC_DEF(test_arm_cpu_capabilities),
     FUNC_DEF(test_setlocale),
     FUNC_DEF(test_strtoul),
     FUNC_DEF(test_strtol),
@@ -8947,6 +9144,8 @@ struct {
     FUNC_DEF(test_CFStringFind),
     FUNC_DEF(test_strcspn),
     FUNC_DEF(test_mbstowcs),
+    FUNC_DEF(test_calculate_expression),
+    FUNC_DEF(test_decimal_round_trip),
     FUNC_DEF(test_UIApplication_subclass_storage),
     FUNC_DEF(test_AVPlayerItem_preparation),
     FUNC_DEF(test_UITextField_return_in_alert),
@@ -8955,6 +9154,7 @@ struct {
     FUNC_DEF(test_wide_numeric_prefixes),
     FUNC_DEF(test_CFMutableString),
     FUNC_DEF(test_fwrite),
+    FUNC_DEF(test_tmpnam_buffers),
     XFUNC_DEF(test_tmpfile),
     FUNC_DEF(test_flockfile_basic),
     FUNC_DEF(test_flockfile_recursive),
@@ -9080,10 +9280,12 @@ struct {
     FUNC_DEF(test_UINavigationController_modal_layout),
     FUNC_DEF(test_UINib_top_level_objects_exclude_proxies),
     FUNC_DEF(test_UINib_visible_windows_become_key),
+    FUNC_DEF(test_table_touch_and_progress),
     FUNC_DEF(test_UITableViewCell_nib_controls),
     XFUNC_DEF(test_CFRunLoopTimerCreate_callout),
     XFUNC_DEF(test_CFRunLoopTimerSetNextFireDate_NSTimer),
     FUNC_DEF(test_CFRunLoopContainsTimer),
+    FUNC_DEF(test_CFRunLoop_nested_stop),
     FUNC_DEF(test_CFURLCreatePropertyFromResource),
     FUNC_DEF(test_stat_inode_identifies_file),
     FUNC_DEF(test_sandbox_file_permissions),

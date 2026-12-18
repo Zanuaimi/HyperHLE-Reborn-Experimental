@@ -5,6 +5,7 @@
  */
 //! `UINavigationBar`.
 
+use crate::frameworks::uikit::legacy::{self, Surface};
 use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::get_static_str;
 use crate::frameworks::foundation::NSInteger;
@@ -14,6 +15,7 @@ use crate::objc::{
     retain, ClassExports, HostObject, NSZonePtr,
 };
 use crate::Environment;
+use std::collections::HashMap;
 
 type UIBarStyle = NSInteger;
 const UIBarStyleDefault: UIBarStyle = 0;
@@ -40,7 +42,9 @@ struct UINavigationBarHostObject {
     /// UIImage* — retained
     shadow_image: id,
     /// UIImage* background — retained
-    background_image: id,
+    background_images: HashMap<NSInteger, id>,
+    background_view: id,
+    title_adjustments: HashMap<NSInteger, f32>,
     title_label: id,
     prompt_label: id,
     back_button: id,
@@ -109,7 +113,8 @@ fn layout_buttons(
     } else {
         bounds.origin.x + bounds.size.width - 5.0
     };
-    let height = (bounds.size.height - 8.0).max(0.0);
+    let mut height = (bounds.size.height - 8.0).max(0.0);
+    if legacy::enabled(env) { height = height.min(30.0); }
     for button in buttons {
         let fitting = CGSize {
             width: bounds.size.width,
@@ -121,7 +126,7 @@ fn layout_buttons(
         let frame = CGRect {
             origin: CGPoint {
                 x,
-                y: bounds.origin.y + 4.0,
+                y: bounds.origin.y + (bounds.size.height - height) * 0.5,
             },
             size: CGSize { width, height },
         };
@@ -143,6 +148,11 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 @implementation UINavigationBar: UIView
 
++ (id)appearance {
+    crate::frameworks::uikit::ui_appearance::proxy(env, this)
+}
+
+
 + (id)allocWithZone:(NSZonePtr)_zone {
     let items = msg_class![env; NSMutableArray new];
     let host_object = Box::new(UINavigationBarHostObject {
@@ -156,7 +166,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         title_text_attributes: nil,
         items,
         shadow_image: nil,
-        background_image: nil,
+        background_images: HashMap::new(),
+        background_view: nil,
+        title_adjustments: HashMap::new(),
         title_label: nil,
         prompt_label: nil,
         back_button: nil,
@@ -180,7 +192,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithCoder:(id)coder {
     let this: id = msg_super![env; this initWithCoder:coder];
     let key = get_static_str(env, "UIBarStyle");
-    let style: NSInteger = msg![env; coder decodeIntForKey:key];
+    let style: NSInteger = msg![env; coder decodeIntegerForKey:key];
     () = msg![env; this setBarStyle:style];
     let key = get_static_str(env, "UITranslucent");
     let has: bool = msg![env; coder containsValueForKey:key];
@@ -200,6 +212,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())dealloc {
     let host = env.objc.borrow::<UINavigationBarHostObject>(this);
+    let images = host.background_images.values().copied().collect::<Vec<_>>();
     let (
         tint_color,
         bar_tint_color,
@@ -216,7 +229,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         host.title_text_attributes,
         host.items,
         host.shadow_image,
-        host.background_image,
+        host.background_view,
         host.title_label,
         host.prompt_label,
         host.back_button,
@@ -233,6 +246,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, items);
     release(env, shadow);
     release(env, bg);
+    for image in images { release(env, image); }
     release(env, title_label);
     release(env, prompt_label);
     release(env, back_button);
@@ -260,7 +274,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setBarStyle:(UIBarStyle)style {
     env.objc.borrow_mut::<UINavigationBarHostObject>(this).bar_style = style;
     let color: id = if style == UIBarStyleDefault {
-        msg_class![env; UIColor darkGrayColor]
+        msg_class![env; UIColor colorWithRed:0.35f32 green:0.47f32 blue:0.62f32 alpha:1.0f32]
     } else {
         msg_class![env; UIColor blackColor]
     };
@@ -310,6 +324,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, old);
     retain(env, attrs);
     env.objc.borrow_mut::<UINavigationBarHostObject>(this).title_text_attributes = attrs;
+    () = msg![env; this setNeedsLayout];
 }
 
 // MARK: - Background / shadow images
@@ -325,15 +340,27 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.objc.borrow_mut::<UINavigationBarHostObject>(this).shadow_image = image;
 }
 
-- (id)backgroundImageForBarMetrics:(NSInteger)_metrics {
-    env.objc.borrow::<UINavigationBarHostObject>(this).background_image
+- (id)backgroundImageForBarMetrics:(NSInteger)metrics {
+    env.objc.borrow::<UINavigationBarHostObject>(this).background_images
+        .get(&metrics).copied().unwrap_or(nil)
 }
 
-- (())setBackgroundImage:(id)image forBarMetrics:(NSInteger)_metrics {
-    let old = env.objc.borrow::<UINavigationBarHostObject>(this).background_image;
-    release(env, old);
+- (())setBackgroundImage:(id)image forBarMetrics:(NSInteger)metrics {
     retain(env, image);
-    env.objc.borrow_mut::<UINavigationBarHostObject>(this).background_image = image;
+    let host = env.objc.borrow_mut::<UINavigationBarHostObject>(this);
+    let old = host.background_images.insert(metrics, image).unwrap_or(nil);
+    release(env, old);
+    () = msg![env; this setNeedsLayout];
+}
+
+- (f32)titleVerticalPositionAdjustmentForBarMetrics:(NSInteger)metrics {
+    env.objc.borrow::<UINavigationBarHostObject>(this).title_adjustments
+        .get(&metrics).copied().unwrap_or(0.0)
+}
+
+- (())setTitleVerticalPositionAdjustment:(f32)offset forBarMetrics:(NSInteger)metrics {
+    env.objc.borrow_mut::<UINavigationBarHostObject>(this).title_adjustments.insert(metrics, offset);
+    () = msg![env; this setNeedsLayout];
 }
 
 - (())setBackgroundImage:(id)image
@@ -472,9 +499,30 @@ pub const CLASSES: ClassExports = objc_classes! {
     for view in old_views {
         () = msg![env; view removeFromSuperview];
     }
+    let bounds: CGRect = msg![env; this bounds];
+    let metrics = i32::from(bounds.size.height <= 32.0);
+    let host = env.objc.borrow::<UINavigationBarHostObject>(this);
+    let image = host.background_images.get(&metrics)
+        .or_else(|| host.background_images.get(&0)).copied().unwrap_or(nil);
+    let mut background = host.background_view;
+    if image != nil {
+        if background == nil {
+            background = msg_class![env; UIImageView new];
+            env.objc.borrow_mut::<UINavigationBarHostObject>(this).background_view = background;
+            () = msg![env; this insertSubview:background atIndex:0i32];
+        }
+        () = msg![env; background setHidden:false];
+        () = msg![env; background setImage:image];
+        () = msg![env; background setFrame:bounds];
+    } else {
+        () = msg![env; background setHidden:true];
+        let host = env.objc.borrow::<UINavigationBarHostObject>(this);
+        if legacy::enabled(env) && host.bar_style == UIBarStyleDefault && host.bar_tint_color == nil {
+            legacy::paint(env, this, Surface::Bar);
+        }
+    }
     let top: id = msg![env; this topItem];
     if top == nil { return; }
-    let bounds: CGRect = msg![env; this bounds];
     // A prompt occupies its own 30-point row above the bar's content.
     let prompt: id = msg![env; top prompt];
     let prompt_height = if prompt != nil { 30.0 } else { 0.0 };
@@ -485,19 +533,6 @@ pub const CLASSES: ClassExports = objc_classes! {
             height: (bounds.size.height - prompt_height).max(0.0),
         },
     };
-    // A custom barTintColor wins; otherwise the bar style picks the colour.
-    let (bar_tint, style) = {
-        let host = env.objc.borrow::<UINavigationBarHostObject>(this);
-        (host.bar_tint_color, host.bar_style)
-    };
-    let background: id = if bar_tint != nil {
-        bar_tint
-    } else if style == UIBarStyleDefault {
-        msg_class![env; UIColor darkGrayColor]
-    } else {
-        msg_class![env; UIColor blackColor]
-    };
-    () = msg![env; this setBackgroundColor:background];
     let mut left = button_items(env, top, true);
     let back: id = msg![env; this backItem];
     let hides_back: bool = msg![env; top hidesBackButton];
@@ -510,6 +545,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             let action = env.objc.register_host_selector("touchHLEBackButtonPressed".to_owned(), &mut env.mem);
             button = msg_class![env; UIBarButtonItem alloc];
             button = msg![env; button initWithTitle:title style:0i32 target:nil action:action];
+            crate::frameworks::uikit::ui_view::ui_control::ui_bar_button_item::mark_back(env, button);
             // UIControl keeps its targets weak. Avoid a bar/item retain cycle
             // in the emulator's existing UIBarButtonItem implementation.
             () = msg![env; button addTarget:this action:action forControlEvents:(1u32 << 6)];
@@ -529,7 +565,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         let mut label = env.objc.borrow::<UINavigationBarHostObject>(this).title_label;
         if label == nil {
             label = msg_class![env; UILabel new];
-            let font: id = msg_class![env; UIFont boldSystemFontOfSize:17.0f32];
+            let size = if legacy::enabled(env) {
+                legacy::shadow(env, label, false);
+                20.0f32
+            } else { 17.0f32 };
+            let font: id = msg_class![env; UIFont boldSystemFontOfSize:size];
             let color: id = msg_class![env; UIColor whiteColor];
             let clear: id = msg_class![env; UIColor clearColor];
             () = msg![env; label setFont:font];
@@ -540,45 +580,21 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
         let title: id = msg![env; top title];
         () = msg![env; label setText:title];
-        // `titleTextAttributes` is how an app restyles its title, usually to
-        // white or black to suit a custom barTintColor. Reset to the defaults
-        // first so clearing the attributes restores them.
         let attrs = env.objc.borrow::<UINavigationBarHostObject>(this).title_text_attributes;
-        let default_font: id = msg_class![env; UIFont boldSystemFontOfSize:17.0f32];
-        let default_color: id = msg_class![env; UIColor whiteColor];
-        () = msg![env; label setFont:default_font];
-        () = msg![env; label setTextColor:default_color];
-        if attrs != nil {
-            for key in ["UITextAttributeTextColor", "NSForegroundColorAttributeName"] {
-                let name = get_static_str(env, key);
-                let value: id = msg![env; attrs objectForKey:name];
-                if value != nil {
-                    () = msg![env; label setTextColor:value];
-                    break;
-                }
-            }
-            for key in ["UITextAttributeFont", "NSFontAttributeName"] {
-                let name = get_static_str(env, key);
-                let value: id = msg![env; attrs objectForKey:name];
-                if value != nil {
-                    () = msg![env; label setFont:value];
-                    break;
-                }
-            }
-        }
+        let (font, color) = super::ui_appearance::title_font_and_color(env, attrs);
+        let default_size = if legacy::enabled(env) { 20.0f32 } else { 17.0f32 };
+        let font = if font == nil { msg_class![env; UIFont boldSystemFontOfSize:default_size] } else { font };
+        let color = if color == nil { msg_class![env; UIColor whiteColor] } else { color };
+        () = msg![env; label setFont:font];
+        () = msg![env; label setTextColor:color];
         label
     };
     let margin = (left_edge - content.origin.x)
         .max(content.origin.x + content.size.width - right_edge);
+    let y_adjustment: f32 = msg![env; this titleVerticalPositionAdjustmentForBarMetrics:metrics];
     let frame = CGRect {
-        origin: CGPoint {
-            x: content.origin.x + margin,
-            y: content.origin.y,
-        },
-        size: CGSize {
-            width: (content.size.width - margin * 2.0).max(0.0),
-            height: content.size.height,
-        },
+        origin: CGPoint { x: content.origin.x + margin, y: content.origin.y + y_adjustment },
+        size: CGSize { width: (content.size.width - margin * 2.0).max(0.0), height: content.size.height },
     };
     () = msg![env; title_view setFrame:frame];
     () = msg![env; this addSubview:title_view];

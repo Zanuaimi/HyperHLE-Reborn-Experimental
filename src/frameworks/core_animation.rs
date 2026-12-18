@@ -25,6 +25,7 @@ mod animation;
 mod composition;
 pub mod view_transition;
 
+pub(crate) use composition::note_eagl_readback;
 pub use composition::{recomposite_if_necessary, request_recomposite};
 
 use crate::abi::{impl_GuestRet_for_large_struct, GuestArg};
