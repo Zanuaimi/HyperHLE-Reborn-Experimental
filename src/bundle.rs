@@ -545,13 +545,11 @@ impl Bundle {
     pub fn initial_interface_orientation(&self, family: DeviceFamily) -> DeviceOrientation {
         let supported = self.supported_interface_orientations(family);
         let legacy = orientations_for_key(&self.plist, "UIInterfaceOrientation", family);
-        // Pose of the virtual device at launch. A landscape-only app can
-        // launch from the default landscape pose when it supports that side.
-        let default_pose = if !supported.is_empty() && supported.iter().all(|pose| pose.is_landscape()) {
-            DeviceOrientation::LandscapeRight
-        } else {
-            DeviceOrientation::Portrait
-        };
+        // The virtual device starts upright; select_initial_orientation then
+        // uses the first declared orientation, which Apple documents as the
+        // launch orientation:
+        // https://developer.apple.com/documentation/bundleresources/information-property-list/uisupportedinterfaceorientations
+        let default_pose = DeviceOrientation::Portrait;
         select_initial_orientation(&supported, &legacy, default_pose)
     }
 
@@ -666,5 +664,8 @@ mod orientation_tests {
         assert_eq!(select_initial_orientation(&ipad, &[], Portrait), LandscapeRight);
         assert_eq!(select_initial_orientation(&ipad, &[], LandscapeLeft), LandscapeLeft);
         assert_eq!(select_initial_orientation(&[], &[PortraitUpsideDown], Portrait), PortraitUpsideDown);
+        // Landscape-only iPhone app: the first declared orientation wins and
+        // the virtual device starts from portrait (Epic Island's plist).
+        assert_eq!(select_initial_orientation(&[LandscapeLeft, LandscapeRight], &[], Portrait), LandscapeLeft);
     }
 }
