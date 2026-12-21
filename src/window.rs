@@ -3891,7 +3891,24 @@ impl Window {
             self.rotation_matrix().multiply(&Matrix::y_flip())
         };
         let (vx, vy, vw, vh) = self.gl_viewport();
-        let viewport = (vx, vy + self.viewport_y_offset(), vw, vh);
+        let mut viewport = (vx, vy + self.viewport_y_offset(), vw, vh);
+        // A portrait launch image turned a quarter into a landscape window
+        // must keep its aspect ratio: the quad otherwise fills the viewport
+        // and the image is stretched. Letterbox it instead.
+        let turned = !(self.splash_image_is_orientation_specific || already_upright)
+            && window_is_landscape;
+        if turned && vw > 0 && vh > 0 {
+            let aspect = image_height as f32 / image_width as f32;
+            let (fw, fh) = if vw as f32 / vh as f32 > aspect {
+                ((vh as f32 * aspect).round() as u32, vh)
+            } else {
+                (vw, (vw as f32 / aspect).round() as u32)
+            };
+            viewport.0 += (vw - fw) / 2;
+            viewport.1 += (vh - fh) / 2;
+            viewport.2 = fw;
+            viewport.3 = fh;
+        }
 
         unsafe {
             let mut gl_ctx = self

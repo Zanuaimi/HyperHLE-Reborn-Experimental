@@ -1168,6 +1168,23 @@ fn getsectdatafromheader(
     data.cast_void()
 }
 
+/// `char *getsectdatafromheader_64(const struct mach_header_64 *, ...)`
+///
+/// Guest processes are 32-bit armv7, so no valid 64-bit header exists; like
+/// cctools for a missing section, return NULL and zero `*size`.
+fn getsectdatafromheader_64(
+    env: &mut Environment,
+    _header: ConstVoidPtr,
+    _segname: ConstPtr<u8>,
+    _sectname: ConstPtr<u8>,
+    size_out: MutPtr<u64>,
+) -> MutVoidPtr {
+    if !size_out.is_null() {
+        env.mem.write(size_out, 0);
+    }
+    Ptr::null()
+}
+
 /// `int NSVersionOfLinkTimeLibrary(const char *libraryName)` — version of
 /// the SDK library the app was linked against. HyperHLE resolves frameworks
 /// dynamically and does not record per-library link versions; 0 means
@@ -1186,6 +1203,7 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(_NSGetMachExecuteHeader()),
     export_c_func!(getsectbynamefromheader(_, _, _)),
     export_c_func!(getsectdatafromheader(_, _, _, _)),
+    export_c_func!(getsectdatafromheader_64(_, _, _, _)),
     export_c_func!(_dyld_image_count()),
     export_c_func!(_dyld_get_image_header(_)),
     export_c_func!(getsectbynamefromheader_64(_, _, _)),
