@@ -1542,13 +1542,19 @@ fn request_with_user_agent(env: &mut Environment, request: id) -> id {
 
 /// Ask the delegate before `loadHTMLString:baseURL:` or
 /// `loadData:MIMEType:textEncodingName:baseURL:`, which hand it a request for
-/// the base URL.
+/// the base URL (`about:blank` when the app passes none).
 fn delegate_allows_base_url(env: &mut Environment, this: id, base_url: id) -> bool {
-    let request: id = if base_url != nil {
-        msg_class![env; NSURLRequest requestWithURL:base_url]
+    // With no base URL a real UIWebView loads the string as about:blank, and
+    // the delegate still gets a request (with a User-Agent header). Apps such
+    // as Epic Island read that header from the request and wait for it.
+    let base_url: id = if base_url != nil {
+        base_url
     } else {
-        nil
+        let blank = ns_string::from_rust_string(env, "about:blank".to_string());
+        let blank = autorelease(env, blank);
+        msg_class![env; NSURL URLWithString:blank]
     };
+    let request: id = msg_class![env; NSURLRequest requestWithURL:base_url];
     delegate_should_start_load(env, this, request, UIWebViewNavigationTypeOther)
 }
 
