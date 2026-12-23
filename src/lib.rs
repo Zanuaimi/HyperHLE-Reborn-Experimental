@@ -401,6 +401,7 @@ fn run_session<T: Iterator<Item = String>>(
     let mut bundle_path: Option<PathBuf> = None;
     let mut just_info = false;
     let mut option_args = Vec::new();
+    // Global picker settings are defaults, not explicit command-line arguments.
     let mut picker_option_args = Vec::new();
     let mut options = options::Options::default();
     let mut app_args = None::<Vec<String>>;
@@ -429,6 +430,12 @@ fn run_session<T: Iterator<Item = String>>(
         }
     }
 
+    // Reset debug logging on every invocation, including a return to the picker.
+    crate::log::set_debug_log_enabled(options.debug_log);
+    if bundle_path.is_some() {
+        crate::log::start_log_filter(options.log_filter);
+    }
+
     if options.dumping_options.symbols {
         let mut file = std::fs::File::create(&options.dumping_file).map_err(|e| e.to_string())?;
         dyld::Dyld::dump_host_symbols(&mut file).unwrap();
@@ -452,9 +459,9 @@ fn run_session<T: Iterator<Item = String>>(
         echo!(
             "No app specified, opening app picker. Use the --help flag to see command-line usage."
         );
-        let (bundle_path, mut extra_options) =
+        let (bundle_path, extra_options) =
             environment::app_picker::app_picker(options, !returning_to_picker)?;
-        picker_option_args.append(&mut extra_options);
+        picker_option_args = extra_options;
         bundle_path
     };
     // When PowerShell does tab-completion on a directory, for some reason it
@@ -630,6 +637,14 @@ fn run_session<T: Iterator<Item = String>>(
         return Ok(None);
     }
 
+    // Apply global Settings first. The app-specific bundled and user profiles
+    // must be able to override these values, even if an old saved Settings
+    // file contains the opposite switch state. Real CLI arguments go last.
+    for option_arg in &picker_option_args {
+        let parse_result = options.parse_argument(option_arg);
+        assert!(parse_result == Ok(true));
+    }
+
     // Apply options from files
     fn apply_options<F: std::io::Read, P: std::fmt::Display>(
         file: F,
@@ -661,18 +676,17 @@ fn run_session<T: Iterator<Item = String>>(
         }
         Ok(())
     }
-    // App picker choices are applied before the file options, so this app's
-    // bundled compatibility defaults override them. Command-line options are
-    // reapplied last and still win.
-    for option_arg in &picker_option_args {
-        let parse_result = options.parse_argument(option_arg);
-        assert!(parse_result == Ok(true));
-    }
     let default_options_file = paths::default_options_file();
     let default_options_path = default_options_file.as_str();
     match paths::ResourceFile::open(default_options_path) {
         Ok(mut file) => apply_options(file.get(), default_options_path, &mut options, app_id)?,
         Err(err) => echo!("Warning: Could not open {}: {}", default_options_path, err),
+    }
+    // Do not let a bundled profile silently grant guest network access when
+    // the user has disabled it in Settings. Explicit user profiles and actual
+    // command-line arguments can still opt in below.
+    if picker_option_args.iter().any(|arg| arg == "--no-network-access") {
+        options.network_access = false;
     }
     let user_options_path = paths::user_data_base_path().join(paths::USER_OPTIONS_FILE);
     match std::fs::File::open(&user_options_path) {
@@ -690,6 +704,18 @@ fn run_session<T: Iterator<Item = String>>(
         let parse_result = options.parse_argument(&option_arg);
         assert!(parse_result == Ok(true));
     }
+    // Publish the final merged options before dyld and the guest environment
+    // initialise (including on a return to the picker).
+    crate::log::set_debug_log_enabled(options.debug_log);
+    if crate::log::log_filter() != options.log_filter {
+        crate::log::start_log_filter(options.log_filter);
+    }
+    log!(
+        "Effective compatibility options for {}: dladdr={}, rotation_fix={}, fix_movie_player={}, skip_movie_player={}, fix_text={}, force_composition={}, no_gles3={}, legacy_gles_buffers={}",
+        app_id, options.dladdr, options.rotation_fix, options.fix_movie_player,
+        options.skip_movie_player, options.fix_text, options.force_composition,
+        options.no_gles3, options.legacy_gles_buffers
+    );
     // Some options update `TOUCHHLE_*` environment flags, and the app picker
     // may have cached them before these options were applied. Refresh caches so
     // consumers see the final app-specific settings.

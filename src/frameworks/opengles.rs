@@ -13,6 +13,7 @@ mod draw_stats;
 mod buffer_mapping;
 mod eagl;
 mod gles_guest;
+mod paletted_texture;
 mod software_vao;
 
 pub(crate) use buffer_mapping::set_legacy as set_legacy_gles_buffers;

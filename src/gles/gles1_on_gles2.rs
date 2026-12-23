@@ -16,7 +16,7 @@ use super::gles2_raw::types::*;
 use super::gles_generic::{GLchar, GLES};
 use super::util::{
     base_min_filter, fix_texture_min_filter_enabled, fixed_to_float, float_to_fixed,
-    npot_upload_workaround_enabled, tex_parameter_target, try_decode_pvrtc, PalettedTextureFormat,
+    npot_upload_workaround_enabled, tex_parameter_target, try_decode_pvrtc,
 };
 use super::GLESContext;
 use crate::window::{GLContext, GLVersion, Window};
@@ -2681,22 +2681,6 @@ impl GLES for GLES1OnGLES2<'_> {
                 border,
                 payload,
             ) {
-                return;
-            }
-            if let Some(decoded) =
-                PalettedTextureFormat::decode_rgba8(internalformat, width, height, payload)
-            {
-                gl::TexImage2D(
-                    target,
-                    level,
-                    es1::RGBA as GLint,
-                    width,
-                    height,
-                    border,
-                    es1::RGBA,
-                    es1::UNSIGNED_BYTE,
-                    decoded.as_ptr().cast(),
-                );
                 return;
             }
         }

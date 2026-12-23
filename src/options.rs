@@ -363,6 +363,9 @@ pub struct Options {
     /// keep working; enable per app in the options file.
     pub ios_es2_direct_present: bool,
     pub scale_hack: NonZeroU32,
+    /// Scales the tangent of the half field of view of ES1 perspective
+    /// projections (1.0 = unchanged).
+    pub fov_scale: f32,
     /// `--ui-scale=N`: resolution multiplier for UIKit/Core Animation UI
     /// (app picker, in-game UIKit HUDs). Layer bitmaps and the compositor
     /// framebuffer are rendered at N times their point size.
@@ -388,6 +391,9 @@ pub struct Options {
     pub preserve_dyld_stubs: bool,
     /// Resolve mapped image addresses for dladdr().
     pub dladdr: bool,
+    /// Enable all log_dbg! messages, including in release builds.
+    pub debug_log: bool,
+    pub log_filter: crate::log::LogFilter,
     /// Use Linux ARM numbering for dynamically resolved libSystem syscall().
     pub linux_arm_syscalls: bool,
     /// CPU affinity policy for the emulator thread on Android
@@ -605,6 +611,8 @@ pub struct Options {
     /// enable it for GTA III. Off globally because some other games rely on
     /// the legacy eager-load and automatic fullscreen presentation behaviour.
     pub fix_movie_player: bool,
+    /// Skip video playback and deliver normal completion notifications.
+    pub skip_movie_player: bool,
     /// Use the newer Core Text/Core Graphics text stack with `--fix-text`:
     /// process-registered fonts are looked up by name, descriptors are matched,
     /// and glyph metrics are measured in em units like Core Text does. This is
@@ -645,6 +653,7 @@ impl Default for Options {
             interface_oriented_screen: false,
             ios_es2_direct_present: false,
             scale_hack: NonZeroU32::new(1).unwrap(),
+            fov_scale: 1.0,
             ui_scale: NonZeroU32::new(2).unwrap(),
             analog_stick_tilt_controls: true,
             deadzone: 0.1,
@@ -662,6 +671,8 @@ impl Default for Options {
             direct_memory_access: true,
             preserve_dyld_stubs: true,
             dladdr: true,
+            debug_log: false,
+            log_filter: crate::log::LogFilter::Default,
             linux_arm_syscalls: false,
             affinity: None,
             gdb_listen_addrs: None,
@@ -751,6 +762,7 @@ impl Default for Options {
                 .map(|value| value != "0")
                 .unwrap_or(false),
             fix_movie_player: false,
+            skip_movie_player: false,
             fix_text: false,
             reverse_attrib_locations: false,
         }
@@ -792,6 +804,10 @@ impl Options {
             self.fix_movie_player = true;
         } else if arg == "--no-fix-movie-player" {
             self.fix_movie_player = false;
+        } else if arg == "--skip-movie-player" {
+            self.skip_movie_player = true;
+        } else if arg == "--no-skip-movie-player" {
+            self.skip_movie_player = false;
         } else if arg == "--fix-text" {
             self.fix_text = true;
         } else if arg == "--no-fix-text" {
@@ -861,6 +877,14 @@ impl Options {
             self.scale_hack = value
                 .parse()
                 .map_err(|_| "Invalid scale hack factor".to_string())?;
+        } else if let Some(value) = arg.strip_prefix("--fov-scale=") {
+            let v: f32 = value
+                .parse()
+                .map_err(|_| "Invalid FOV scale factor".to_string())?;
+            if !v.is_finite() || !(0.25..=4.0).contains(&v) {
+                return Err("--fov-scale= must be between 0.25 and 4.0".to_string());
+            }
+            self.fov_scale = v;
         } else if let Some(value) = arg.strip_prefix("--ui-scale=") {
             self.ui_scale = value
                 .parse()
@@ -992,6 +1016,13 @@ impl Options {
             self.dladdr = true;
         } else if arg == "--no-dladdr" {
             self.dladdr = false;
+        } else if arg == "--debug-log" {
+            self.debug_log = true;
+        } else if arg == "--no-debug-log" {
+            self.debug_log = false;
+        } else if let Some(value) = arg.strip_prefix("--log-filter=") {
+            self.log_filter = crate::log::LogFilter::from_name(value)
+                .ok_or_else(|| format!("Unknown log filter: {value}"))?;
         } else if arg == "--linux-arm-syscalls" {
             self.linux_arm_syscalls = true;
         } else if arg == "--no-linux-arm-syscalls" {
@@ -1412,6 +1443,22 @@ mod option_parsing_tests {
     }
 
     #[test]
+    fn fov_scale_defaults_to_one_and_rejects_invalid_values() {
+        let mut options = Options::default();
+        assert_eq!(options.fov_scale, 1.0);
+        for (arg, value) in [("0.25", 0.25), ("2", 2.0), ("4", 4.0)] {
+            assert!(options.parse_argument(&format!("--fov-scale={arg}")).unwrap());
+            assert_eq!(options.fov_scale, value);
+        }
+        for arg in ["0", "-1", "0.24", "4.01", "NaN", "inf", "bad"] {
+            assert!(options.parse_argument(&format!("--fov-scale={arg}")).is_err());
+            assert_eq!(options.fov_scale, 4.0);
+        }
+        assert!(options.parse_argument("--fov-scale=1").unwrap());
+        assert_eq!(options.fov_scale, 1.0);
+    }
+
+    #[test]
     fn preserving_freed_memory_is_default_and_can_be_disabled() {
         let mut options = Options::default();
         assert!(options.zero_memory_on_alloc);
@@ -1419,6 +1466,16 @@ mod option_parsing_tests {
         assert!(!options.zero_memory_on_alloc);
         assert!(options.parse_argument("--zero-memory-on-alloc").unwrap());
         assert!(options.zero_memory_on_alloc);
+    }
+
+    #[test]
+    fn debug_logging_is_opt_in_and_can_be_disabled() {
+        let mut options = Options::default();
+        assert!(!options.debug_log);
+        assert!(options.parse_argument("--debug-log").unwrap());
+        assert!(options.debug_log);
+        assert!(options.parse_argument("--no-debug-log").unwrap());
+        assert!(!options.debug_log);
     }
 
     #[test]

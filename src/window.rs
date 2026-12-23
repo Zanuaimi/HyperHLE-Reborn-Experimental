@@ -3866,15 +3866,17 @@ impl Window {
         let image = self.splash_image.as_ref().unwrap();
         let (image_width, image_height) = image.dimensions();
 
-        // A launch image the bundle marked as orientation-specific is never
-        // turned. Otherwise, turn it only when its shape disagrees with the
-        // window.
+        // A portrait-sized Default.png uses the same device coordinates
+        // as the first guest framebuffer. An orientation-specific image
+        // already matches the window and needs no rotation.
         // A landscape image in a landscape window is already the right way up,
         // and turning it would show the splash a quarter turn away from the
         // app; a portrait image in a landscape window needs the quarter turn.
+        // Upside-down windows still need the half turn.
         //
         // OpenGL ES expects bottom-to-top row order for image data, but our
         // image data will be top-to-bottom. A reflection transform compensates.
+        // https://github.com/touchHLE/touchHLE/blob/trunk/src/window.rs
         let image_is_landscape = image_width > image_height;
         let window_is_landscape = matches!(
             self.device_orientation,

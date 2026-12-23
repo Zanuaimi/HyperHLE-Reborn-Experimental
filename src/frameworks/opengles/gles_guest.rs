@@ -10,6 +10,7 @@ use super::buffer_mapping::{self, BufferObjects};
 use crate::dyld::{export_c_func, export_c_func_aliased, FunctionExports};
 use crate::frameworks::opengles::eagl::{EAGLContextHostObject, GLShadowState};
 use crate::frameworks::opengles::software_vao::{self, ArrayPointer, FixedArray};
+use crate::gles::util::PalettedTextureFormat;
 use crate::gles::{gles11_raw as gles11, GuestGlesCallGuard, GLES};
 use crate::mem::{ConstPtr, ConstVoidPtr, GuestISize, GuestUSize, Mem, MutPtr, MutVoidPtr, Ptr};
 use crate::window::DeviceFamily;
@@ -123,7 +124,7 @@ fn texture_binding_query_supported(is_native_es1: bool, pname: GLenum) -> bool {
     !(is_native_es1 && pname == TEXTURE_BINDING_CUBE_MAP)
 }
 
-unsafe fn current_bound_texture(gles: &mut dyn GLES, target: GLenum) -> Option<GLuint> {
+pub(super) unsafe fn current_bound_texture(gles: &mut dyn GLES, target: GLenum) -> Option<GLuint> {
     let pname = texture_binding_pname(target)?;
     // The guest GLES 1.1 extension list does not advertise cube maps. This
     // bookkeeping query can enqueue GL_INVALID_ENUM on strict native ES 1.1
@@ -657,6 +658,12 @@ fn glClientActiveTexture(env: &mut Environment, texture: GLenum) {
 }
 fn glEnableClientState(env: &mut Environment, array: GLenum) {
     with_ctx_mem_and_shadow(env, |gles, _mem, shadow| unsafe {
+        // Fixed-function client arrays do not exist on ES 2/3.
+        // Do not mutate the ES 1 shadow or shader attribute bindings.
+        if gles.is_es2() {
+            shadow.record_error(gles11::INVALID_OPERATION);
+            return;
+        }
         let unit = shadow.client_active_texture;
         shadow
             .vertex_array_state
@@ -666,6 +673,12 @@ fn glEnableClientState(env: &mut Environment, array: GLenum) {
 }
 fn glDisableClientState(env: &mut Environment, array: GLenum) {
     with_ctx_mem_and_shadow(env, |gles, _mem, shadow| unsafe {
+        // Fixed-function client arrays do not exist on ES 2/3.
+        // Do not mutate the ES 1 shadow or shader attribute bindings.
+        if gles.is_es2() {
+            shadow.record_error(gles11::INVALID_OPERATION);
+            return;
+        }
         let unit = shadow.client_active_texture;
         shadow
             .vertex_array_state
@@ -2002,22 +2015,13 @@ fn glCompressedTexSubImage2D(
     data: ConstVoidPtr,
 ) {
     with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
-        let image_size_usize = match usize::try_from(image_size) {
-            Ok(size) => size,
-            Err(_) => {
-                gles.CompressedTexSubImage2D(
-                    target,
-                    level,
-                    xoffset,
-                    yoffset,
-                    width,
-                    height,
-                    format,
-                    image_size,
-                    std::ptr::null(),
-                );
-                return;
-            }
+        if PalettedTextureFormat::get_info(format).is_some() {
+            shadow.record_error(gles11::INVALID_OPERATION);
+            return;
+        }
+        let Ok(image_size_usize) = usize::try_from(image_size) else {
+            shadow.record_error(gles11::INVALID_VALUE);
+            return;
         };
         let bound_texture = current_bound_texture(gles, target);
         let texture_level =
@@ -3647,26 +3651,128 @@ fn glMatrixMode(env: &mut Environment, mode: GLenum) {
 fn glLoadIdentity(env: &mut Environment) {
     with_ctx_and_mem(env, |gles, _mem| unsafe { gles.LoadIdentity() });
 }
+// A standard OpenGL perspective matrix has a -1 in row 4, column 3.
+// Preserve the depth mapping and off-axis projection center.
+fn fov_adjusted_matrix(mut matrix: [GLfloat; 16], scale: f32) -> Option<[GLfloat; 16]> {
+    if scale == 1.0
+        || !matrix.iter().all(|v| v.is_finite())
+        || matrix[11] != -1.0
+        || [1, 2, 3, 4, 6, 7, 12, 13, 15].iter().any(|&i| matrix[i] != 0.0)
+        || matrix[0] == 0.0
+        || matrix[5] == 0.0
+    {
+        return None;
+    }
+    matrix[0] /= scale;
+    matrix[5] /= scale;
+    if !matrix[0].is_finite() || !matrix[5].is_finite() {
+        return None;
+    }
+    Some(matrix)
+}
+
+#[test]
+fn fov_scaling_preserves_projection_center_and_depth() {
+    let perspective = [
+        4.0, 0.0, 0.0, 0.0,
+        0.0, 6.0, 0.0, 0.0,
+        0.25, -0.5, -1.1, -1.0,
+        0.0, 0.0, -2.0, 0.0,
+    ];
+    let mut expected = perspective;
+    expected[0] = 2.0;
+    expected[5] = 3.0;
+    assert_eq!(fov_adjusted_matrix(perspective, 2.0), Some(expected));
+    assert_eq!(fov_adjusted_matrix(perspective, 1.0), None);
+    let mut ortho = perspective;
+    ortho[11] = 0.0;
+    ortho[15] = 1.0;
+    assert_eq!(fov_adjusted_matrix(ortho, 2.0), None);
+    let mut invalid = perspective;
+    invalid[0] = f32::NAN;
+    assert_eq!(fov_adjusted_matrix(invalid, 2.0), None);
+}
+
 fn glLoadMatrixf(env: &mut Environment, m: ConstPtr<GLfloat>) {
-    with_ctx_and_mem(env, |gles, mem| {
+    let scale = env.options.fov_scale;
+    if scale == 1.0 {
+        with_ctx_and_mem(env, |gles, mem| {
+            let m = mem.ptr_at(m, 16);
+            unsafe { gles.LoadMatrixf(m) };
+        });
+        return;
+    }
+    with_ctx_mem_and_shadow(env, |gles, mem, shadow| {
+        if shadow.matrix_mode == gles11::PROJECTION {
+            let matrix = std::array::from_fn(|i| mem.read(m + i as GuestUSize));
+            if let Some(adjusted) = fov_adjusted_matrix(matrix, scale) {
+                unsafe { gles.LoadMatrixf(adjusted.as_ptr()) };
+                return;
+            }
+        }
         let m = mem.ptr_at(m, 16);
         unsafe { gles.LoadMatrixf(m) };
     });
 }
 fn glLoadMatrixx(env: &mut Environment, m: ConstPtr<GLfixed>) {
-    with_ctx_and_mem(env, |gles, mem| {
+    let scale = env.options.fov_scale;
+    if scale == 1.0 {
+        with_ctx_and_mem(env, |gles, mem| {
+            let m = mem.ptr_at(m, 16);
+            unsafe { gles.LoadMatrixx(m) };
+        });
+        return;
+    }
+    with_ctx_mem_and_shadow(env, |gles, mem, shadow| {
+        if shadow.matrix_mode == gles11::PROJECTION {
+            let matrix = std::array::from_fn(|i| mem.read(m + i as GuestUSize) as f32 / 65536.0);
+            if let Some(adjusted) = fov_adjusted_matrix(matrix, scale) {
+                unsafe { gles.LoadMatrixf(adjusted.as_ptr()) };
+                return;
+            }
+        }
         let m = mem.ptr_at(m, 16);
         unsafe { gles.LoadMatrixx(m) };
     });
 }
 fn glMultMatrixf(env: &mut Environment, m: ConstPtr<GLfloat>) {
-    with_ctx_and_mem(env, |gles, mem| {
+    let scale = env.options.fov_scale;
+    if scale == 1.0 {
+        with_ctx_and_mem(env, |gles, mem| {
+            let m = mem.ptr_at(m, 16);
+            unsafe { gles.MultMatrixf(m) };
+        });
+        return;
+    }
+    with_ctx_mem_and_shadow(env, |gles, mem, shadow| {
+        if shadow.matrix_mode == gles11::PROJECTION {
+            let matrix = std::array::from_fn(|i| mem.read(m + i as GuestUSize));
+            if let Some(adjusted) = fov_adjusted_matrix(matrix, scale) {
+                unsafe { gles.MultMatrixf(adjusted.as_ptr()) };
+                return;
+            }
+        }
         let m = mem.ptr_at(m, 16);
         unsafe { gles.MultMatrixf(m) };
     });
 }
 fn glMultMatrixx(env: &mut Environment, m: ConstPtr<GLfixed>) {
-    with_ctx_and_mem(env, |gles, mem| {
+    let scale = env.options.fov_scale;
+    if scale == 1.0 {
+        with_ctx_and_mem(env, |gles, mem| {
+            let m = mem.ptr_at(m, 16);
+            unsafe { gles.MultMatrixx(m) };
+        });
+        return;
+    }
+    with_ctx_mem_and_shadow(env, |gles, mem, shadow| {
+        if shadow.matrix_mode == gles11::PROJECTION {
+            let matrix = std::array::from_fn(|i| mem.read(m + i as GuestUSize) as f32 / 65536.0);
+            if let Some(adjusted) = fov_adjusted_matrix(matrix, scale) {
+                unsafe { gles.MultMatrixf(adjusted.as_ptr()) };
+                return;
+            }
+        }
         let m = mem.ptr_at(m, 16);
         unsafe { gles.MultMatrixx(m) };
     });
@@ -3839,10 +3945,19 @@ fn glFrustumf(
         );
     }
 
+    let scale = env.options.fov_scale;
     with_ctx_mem_and_shadow(env, |gles, _mem, shadow| unsafe {
         if invalid_projection([left, right, bottom, top, near, far], true) {
             shadow.record_error(gles11::INVALID_VALUE);
             return;
+        }
+        if scale != 1.0 && shadow.matrix_mode == gles11::PROJECTION {
+            let [l, r, b, t, n, f] = [left, right, bottom, top, near, far];
+            let [l, r, b, t] = [l, r, b, t].map(|v| v * scale);
+            if [l, r, b, t].iter().all(|v| v.is_finite()) && l != r && b != t {
+                gles.Frustumf(l, r, b, t, n, f);
+                return;
+            }
         }
         gles.Frustumf(left, right, bottom, top, near, far)
     });
@@ -3868,10 +3983,19 @@ fn glFrustumx(
         );
     }
 
+    let scale = env.options.fov_scale;
     with_ctx_mem_and_shadow(env, |gles, _mem, shadow| unsafe {
         if invalid_projection([left, right, bottom, top, near, far], true) {
             shadow.record_error(gles11::INVALID_VALUE);
             return;
+        }
+        if scale != 1.0 && shadow.matrix_mode == gles11::PROJECTION {
+            let [l, r, b, t, n, f] = [left, right, bottom, top, near, far].map(|v| v as f32 / 65536.0);
+            let [l, r, b, t] = [l, r, b, t].map(|v| v * scale);
+            if [l, r, b, t].iter().all(|v| v.is_finite()) && l != r && b != t {
+                gles.Frustumf(l, r, b, t, n, f);
+                return;
+            }
         }
         gles.Frustumx(left, right, bottom, top, near, far)
     });
@@ -4452,29 +4576,6 @@ fn texture_storage_volume_bytes(
     texture_storage_level_bytes(width, height, internalformat).saturating_mul(depth as u64)
 }
 
-fn compressed_texture_level_bytes(
-    internalformat: GLenum,
-    width: GLsizei,
-    height: GLsizei,
-    image_size: usize,
-) -> u64 {
-    if width <= 0 || height <= 0 {
-        return 0;
-    }
-    if let Some(format) = crate::gles::util::PalettedTextureFormat::get_info(internalformat) {
-        let size = texture_level_bytes(
-            width,
-            height,
-            format.palette_entry_format,
-            format.palette_entry_type,
-        );
-        if size > 0 {
-            return size;
-        }
-    }
-    image_size as u64
-}
-
 fn glTexImage2D(
     env: &mut Environment,
     target: GLenum,
@@ -4534,6 +4635,10 @@ fn glTexImage2D(
     let fix_filter = env.options.fix_texture_min_filter && level == 0;
     let parameter_target = crate::gles::util::tex_parameter_target(target);
     with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+        if PalettedTextureFormat::get_info(internalformat as GLenum).is_some() {
+            shadow.record_error(gles11::INVALID_OPERATION);
+            return;
+        }
         let bound_texture = current_bound_texture(gles, target);
         let storage_size = texture_level_bytes(width, height, format, type_);
         let pixels = if pixels.is_null() {
@@ -4653,6 +4758,22 @@ fn glTexSubImage2D(
         }
     })
 }
+// Preserve pending driver errors before checking whether an upload
+// succeeded. Bound the loop in case a lost context never clears.
+pub(super) unsafe fn preserve_texture_errors(
+    gles: &mut dyn GLES,
+    shadow: &mut GLShadowState,
+) -> u32 {
+    for count in 0..16 {
+        let error = gles.GetError();
+        if error == gles11::NO_ERROR {
+            return count;
+        }
+        shadow.record_error(error);
+    }
+    16
+}
+
 fn glCompressedTexImage2D(
     env: &mut Environment,
     target: GLenum,
@@ -4684,14 +4805,27 @@ fn glCompressedTexImage2D(
     let fix_filter = env.options.fix_texture_min_filter && level == 0;
     let parameter_target = crate::gles::util::tex_parameter_target(target);
     with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+        let Ok(image_size_usize) = usize::try_from(image_size) else {
+            shadow.record_error(gles11::INVALID_VALUE);
+            return;
+        };
+        // Handle all ten advertised OES formats before any backend-specific
+        // dispatch, pointer conversion or mutation of existing texture state.
+        if let Some(format) = PalettedTextureFormat::get_info(internalformat) {
+            let result = super::paletted_texture::upload(
+                gles, shadow, mem, format, target, level, width, height, border, image_size, data,
+            );
+            if let Err(error) = result {
+                shadow.record_error(error);
+            } else if fix_filter {
+                gles.TexParameteri(target, gles11::TEXTURE_MIN_FILTER, gles11::LINEAR as GLint);
+            }
+            return;
+        }
         let bound_texture = current_bound_texture(gles, target);
         if let Some(texture) = bound_texture {
             shadow.forget_pvrtc_texture_level(target, texture, level);
         }
-        let image_size_usize = match usize::try_from(image_size) {
-            Ok(size) => size,
-            Err(_) => return,
-        };
         // A guest NULL data pointer is legal for (Compressed)TexImage2D: it
         // allocates texture storage without initialising it (the app fills it
         // later with CompressedTexSubImage2D). We MUST detect it on the GUEST
@@ -4815,29 +4949,7 @@ fn glCompressedTexImage2D(
                 return;
             }
         }
-        // Pre-flight: drain any sticky GL error left by the previous call
-        // (e.g. an oversized RGBA8 glTexImage2D on a strict Mali driver),
-        // so when we check post-upload below we can attribute a fresh error
-        // to *this* compressed upload only. Without this, every PVRTC /
-        // paletted upload that follows a failed glTexImage2D would report
-        // a misleading "compressed upload failed" on the very first call —
-        // that's exactly what was happening on Mali-G57 with Temple Run
-        // (HyperHLE log: 1024x1024 RGBA8 upload immediately followed by
-        // 256x256 PVRTC upload, both blamed on the PVRTC path).
-        let mut drained = 0u32;
-        loop {
-            let e = gles.GetError();
-            if e == 0 {
-                break;
-            }
-            shadow.record_error(e);
-            drained += 1;
-            if drained > 16 {
-                // Pathological driver that won't clear; bail out instead of
-                // looping forever.
-                break;
-            }
-        }
+        let drained = preserve_texture_errors(gles, shadow);
 
         gles.CompressedTexImage2D(
             target,
@@ -4864,7 +4976,11 @@ fn glCompressedTexImage2D(
                     target,
                     texture,
                     level,
-                    compressed_texture_level_bytes(internalformat, width, height, image_size_usize),
+                    if width > 0 && height > 0 {
+                        image_size_usize as u64
+                    } else {
+                        0
+                    },
                 );
             }
         }
@@ -4931,6 +5047,10 @@ fn glCopyTexImage2D(
     border: GLint,
 ) {
     with_ctx_mem_and_shadow(env, |gles, _mem, shadow| unsafe {
+        if PalettedTextureFormat::get_info(internalformat).is_some() {
+            shadow.record_error(gles11::INVALID_ENUM);
+            return;
+        }
         let bound_texture = current_bound_texture(gles, target);
         gles.CopyTexImage2D(target, level, internalformat, x, y, width, height, border);
         if let Some(texture) = bound_texture {
@@ -6343,6 +6463,56 @@ fn glGetShaderInfoLog(
         }
     });
 }
+/// Uniform queries return one scalar, vector or matrix (at most 16
+/// components), not the entire uniform array. Like glGetUniformuiv below,
+/// let the driver determine how many elements to write into guest memory.
+fn glGetUniformfv(env: &mut Environment, program: GLuint, location: GLint, params: MutPtr<GLfloat>) {
+    with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+        if params.is_null() {
+            shadow.record_error(gles11::INVALID_VALUE);
+            return;
+        }
+        let params = mem.ptr_at_mut(params, 16);
+        gles.GetUniformfv(program, location, params);
+    });
+}
+
+fn glGetUniformiv(env: &mut Environment, program: GLuint, location: GLint, params: MutPtr<GLint>) {
+    with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+        if params.is_null() {
+            shadow.record_error(gles11::INVALID_VALUE);
+            return;
+        }
+        let params = mem.ptr_at_mut(params, 16);
+        gles.GetUniformiv(program, location, params);
+    });
+}
+
+fn glGetAttachedShaders(
+    env: &mut Environment, program: GLuint, max_count: GLsizei,
+    count: MutPtr<GLsizei>, shaders: MutPtr<GLuint>,
+) {
+    with_ctx_mem_and_shadow(env, |gles, mem, shadow| unsafe {
+        if max_count < 0 || max_count as u32 > u32::MAX / 4
+            || (max_count > 0 && shaders.is_null())
+        {
+            shadow.record_error(gles11::INVALID_VALUE);
+            return;
+        }
+        let count = if count.is_null() {
+            std::ptr::null_mut()
+        } else {
+            mem.ptr_at_mut(count, 1)
+        };
+        let shaders = if max_count == 0 {
+            std::ptr::null_mut()
+        } else {
+            mem.ptr_at_mut(shaders, max_count as GuestUSize)
+        };
+        gles.GetAttachedShaders(program, max_count, count, shaders);
+    });
+}
+
 fn glGetProgramiv(env: &mut Environment, program: GLuint, pname: GLenum, params: MutPtr<GLint>) {
     with_ctx_and_mem(env, |gles, mem| unsafe {
         let mut val: GLint = 0;
@@ -7273,9 +7443,8 @@ fn parse_varying_declarations(source: &str) -> Vec<(String, String)> {
 /// `glCreateShader` / `glShaderSource` / `glAttachShader` / `glDetachShader` /
 /// `glDeleteShader` / `glDeleteProgram` hooks below. `fix_fragment_only_varyings`
 /// reads this instead of calling `glGetAttachedShaders` / `glGetShaderSource`
-/// on the host backend — those entry points are optional and some backends
-/// (notably `GLES2Native`, whose `GetAttachedShaders` default panics) do not
-/// implement them.
+/// on the host backend — this avoids a driver round trip and preserves
+/// the original normalized guest shader sources.
 #[derive(Default)]
 struct ShaderBookkeeping {
     shader_types: HashMap<GLuint, GLuint>,
@@ -8234,8 +8403,7 @@ fn glShaderSource(
     let ptr = cs.as_ptr();
     // Remember what we submitted so `fix_fragment_only_varyings` can rewrite
     // the vertex shader at link time without depending on optional backend
-    // entry points (GetShaderSource / GetAttachedShaders are unimplemented
-    // on some backends, e.g. GLES2Native's GetAttachedShaders panics).
+    // entry points or depending on shader source round-trips through the driver.
     record_shader_source(shader, String::from_utf8_lossy(cs.as_bytes()).into_owned());
     if crate::env_flag_cached!("TOUCHHLE_DUMP_SHADER_SOURCE") {
         let _ = std::fs::write(format!("shader_dump_{}.glsl", shader), cs.as_bytes());
@@ -10897,6 +11065,9 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(glBindAttribLocation(_, _, _)),
     export_c_func!(glGetAttribLocation(_, _)),
     export_c_func!(glGetUniformLocation(_, _)),
+    export_c_func!(glGetUniformfv(_, _, _)),
+    export_c_func!(glGetUniformiv(_, _, _)),
+    export_c_func!(glGetAttachedShaders(_, _, _, _)),
     export_c_func!(glUniformMatrix2fv(_, _, _, _)),
     export_c_func!(glUniformMatrix3fv(_, _, _, _)),
     export_c_func!(glUniformMatrix4fv(_, _, _, _)),

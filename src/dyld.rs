@@ -31,7 +31,7 @@ use crate::mach_o::{MachO, SectionType};
 use crate::mem::{ConstPtr, ConstVoidPtr, GuestUSize, Mem, MutPtr, MutVoidPtr, Ptr};
 use crate::objc::{nil, ClassExports, ObjC};
 use crate::Environment;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use dylib_list::DYLIB_LIST;
 
@@ -459,6 +459,8 @@ pub struct Dyld {
     /// The `&'static str` part here is purely for debugging and could be
     /// removed in release builds if it's ever necessary.
     linked_host_functions: Vec<(&'static str, HostFunction)>,
+    /// Missing non-lazy audio imports awaiting their first actual call.
+    uncalled_audio_stubs: HashSet<&'static str>,
     return_to_host_routine: Option<GuestFunction>,
     thread_exit_routine: Option<GuestFunction>,
     constants_to_link_later: Vec<(MutPtr<ConstVoidPtr>, &'static str)>,
@@ -531,6 +533,7 @@ impl Dyld {
         Dyld {
             require_atomic_host_calls: false,
             linked_host_functions: Vec::new(),
+            uncalled_audio_stubs: HashSet::new(),
             return_to_host_routine: None,
             thread_exit_routine: None,
             constants_to_link_later: Vec::new(),
@@ -1069,6 +1072,9 @@ impl Dyld {
         }
         log!("Warning: unimplemented import {symbol}; binding existing return-0 handler");
         let symbol: &'static str = Box::leak(symbol.to_owned().into_boxed_str());
+        if is_audio_function_symbol(symbol) {
+            self.uncalled_audio_stubs.insert(symbol);
+        }
         let function = self.create_guest_function(
             mem,
             symbol,
@@ -1845,6 +1851,9 @@ impl Dyld {
                     }
                     return None;
                 };
+                if !self.uncalled_audio_stubs.is_empty() && self.uncalled_audio_stubs.remove(symbol) {
+                    log!("Audio: call to \"{}\" is unimplemented at {:#x}; returning 0", symbol, svc_pc);
+                }
                 log_dbg!("Call to host function, already linked: {}", symbol);
                 // Record the symbol for nil-page-write diagnostics (see
                 // mem::null_check_fail), which otherwise only know that the
@@ -2387,6 +2396,19 @@ fn dyld_stub_binder(_env: &mut Environment, _arg: u32) {
     log!(
         "Warning: dyld_stub_binder was called! Under HLE all lazy symbols are bound eagerly, so this is unexpected. Continuing as a no-op."
     );
+}
+
+/// Recognize Core Audio, AudioToolbox, AudioUnit, OpenAL and music imports.
+fn is_audio_function_symbol(symbol: &str) -> bool {
+    let name = symbol.trim_start_matches('_');
+    ["Audio", "ExtAudio", "AUGraph", "NewAUGraph", "DisposeAUGraph",
+        "MusicSequence", "MusicPlayer", "NewMusic", "DisposeMusic", "SoundBank",
+        "MIDI", "AVAudio", "alc", "al"]
+        .iter()
+        .any(|&prefix| matches!(name, "NewAUGraph" | "DisposeAUGraph")
+            || name.strip_prefix(prefix)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|c| c.is_ascii_uppercase()))
 }
 
 /// Generic fallback stub for functions referenced by the guest binary but
