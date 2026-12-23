@@ -397,31 +397,6 @@ fn init_with_dictionary_common(
     this
 }
 
-/// Helper function to share `initWithDictionary:copyItems:` implementations.
-/// Apple sends each value `-copyWithZone:nil` (that is `-copy`) when
-/// `copy_items` is true; the keys are copied unconditionally.
-fn init_with_dictionary_copy_items_common(
-    env: &mut Environment,
-    this: id,
-    other_dict: id,
-    copy_items: bool,
-) -> id {
-    let this = init_with_dictionary_common(env, this, other_dict);
-    if !copy_items {
-        return this;
-    }
-    let host_object: &mut DictionaryHostObject = env.objc.borrow_mut(this);
-    let mut map = std::mem::take(&mut host_object.map);
-    for (_, value) in map.values_mut().flatten() {
-        let original: id = *value;
-        let copy: id = msg![env; original copy];
-        release(env, original);
-        *value = copy;
-    }
-    env.objc.borrow_mut::<DictionaryHostObject>(this).map = map;
-    this
-}
-
 /// Helper function so share `initWithObjects:ForKeys:` implementations
 fn init_with_objects_for_keys_common(env: &mut Environment, this: id, objects: id, keys: id) -> id {
     let keys_size: NSUInteger = msg![env; keys count];
@@ -1197,9 +1172,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithDictionary:(id)dictionary copyItems:(bool)copy_items {
     init_with_dictionary_common(env, this, dictionary, copy_items)
 }
-- (id)initWithDictionary:(id)dictionary copyItems:(bool)copy_items {
-    init_with_dictionary_copy_items_common(env, this, dictionary, copy_items)
-}
 // Category method used by some ad/analytics SDKs (Burstly-era
 // "NSDictionary+JSON"): serialize the receiver to a JSON string, dropping
 // the keys listed in `exclude_keys` and renaming keys per `translations`
@@ -1469,9 +1441,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)initWithDictionary:(id)dictionary copyItems:(bool)copy_items {
     init_with_dictionary_common(env, this, dictionary, copy_items)
-}
-- (id)initWithDictionary:(id)dictionary copyItems:(bool)copy_items {
-    init_with_dictionary_copy_items_common(env, this, dictionary, copy_items)
 }
 
 - (id)init {

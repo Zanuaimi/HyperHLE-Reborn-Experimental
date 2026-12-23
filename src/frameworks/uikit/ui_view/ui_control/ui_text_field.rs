@@ -1067,7 +1067,10 @@ mod editing_tests {
         }
         let label = env.objc.borrow::<UITextFieldHostObject>(field).placeholder_label;
         let bg: id = msg![env; label backgroundColor];
-        assert_eq!(crate::frameworks::uikit::ui_color::get_rgba(&env.objc, bg).3, 0.0);
+        assert_eq!(
+            crate::frameworks::uikit::ui_color::try_get_rgba(&env.objc, bg).unwrap().3,
+            0.0
+        );
         let hidden: bool = msg![env; label isHidden];
         assert!(!hidden);
         let text: id = msg![env; field text];

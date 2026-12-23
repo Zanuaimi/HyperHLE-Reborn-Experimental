@@ -517,7 +517,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())encodeWithCoder:(id)coder {
     // Writes the four-component form that -initWithCoder: reads, so a color
     // archived and unarchived by this stack keeps its value.
-    let (r, g, b, a) = get_rgba(&env.objc, this);
+    let (r, g, b, a) =
+        try_get_rgba(&env.objc, this).unwrap_or((0.0, 0.0, 0.0, 0.0));
     let key = get_static_str(env, "UIColorComponentCount");
     () = msg![env; coder encodeInteger:4 forKey:key];
     let key = get_static_str(env, "UIRed");
