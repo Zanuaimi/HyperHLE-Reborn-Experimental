@@ -78,7 +78,7 @@ Each of these settings used to be a command-line flag or an entry in a hand-edit
 The titles below have been tested with HyperHLE-Reborn and are known to run. Compatibility may still vary with the app version, virtual device profile, host GPU/driver, and settings; this list does not guarantee that every feature or a full playthrough works. Also any update can break these games in list, report if it doesn't work
 
 - N.O.V.A. 3 (Playable)
-- N.0.V.A. 2 (Playable)
+- N.O.V.A. 2 (Playable)
 - Gangstar Vegas (Ingame)
 - Geometry Dash (Playable)
 - Modern Combat 3 (Playable)

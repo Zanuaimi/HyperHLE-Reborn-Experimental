@@ -211,7 +211,7 @@ com.idsoftware.Doom: --force-composition
 # Edge
 net.mobigame.Edge: --force-composition
 
-# Radiant 
+# Radiant
 net.hexage.radiant: --force-composition
 
 # BBR3D

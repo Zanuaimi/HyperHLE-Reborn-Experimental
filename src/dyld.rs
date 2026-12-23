@@ -1851,8 +1851,14 @@ impl Dyld {
                     }
                     return None;
                 };
-                if !self.uncalled_audio_stubs.is_empty() && self.uncalled_audio_stubs.remove(symbol) {
-                    log!("Audio: call to \"{}\" is unimplemented at {:#x}; returning 0", symbol, svc_pc);
+                if !self.uncalled_audio_stubs.is_empty()
+                    && self.uncalled_audio_stubs.remove(symbol)
+                {
+                    log!(
+                        "Audio: call to \"{}\" is unimplemented at {:#x}; returning 0",
+                        symbol,
+                        svc_pc
+                    );
                 }
                 log_dbg!("Call to host function, already linked: {}", symbol);
                 // Record the symbol for nil-page-write diagnostics (see

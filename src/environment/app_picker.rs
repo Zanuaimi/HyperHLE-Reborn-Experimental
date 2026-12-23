@@ -3712,7 +3712,13 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             picker_settings.log_filter = mode;
             log_filter_state.selected = Some(mode as i32);
             log_filter_state.open = false;
-            refresh_log_filter_dropdown(env, &settings, ui_language, mode, &log_filter_state);
+            refresh_log_filter_dropdown(
+                env,
+                &settings,
+                ui_language,
+                mode,
+                &log_filter_state,
+            );
         } else if let Some(preference) = host_obj.ui_language.take() {
             picker_settings.ui_language = preference;
             ui_language_state.selected = Some(preference as i32);
@@ -4006,6 +4012,8 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             last_saved_picker_settings: last_saved_picker_settings.clone(),
             device_state: device_state.clone(),
             language_state: language_state.clone(),
+            log_filter_state: log_filter_state.clone(),
+            ui_language_state: ui_language_state.clone(),
             renderer_state: renderer_state.clone(),
             memory_limit_state: memory_limit_state.clone(),
         };
@@ -4021,6 +4029,8 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
         last_saved_picker_settings = drafts.last_saved_picker_settings;
         device_state = drafts.device_state;
         language_state = drafts.language_state;
+        log_filter_state = drafts.log_filter_state;
+        ui_language_state = drafts.ui_language_state;
         renderer_state = drafts.renderer_state;
         memory_limit_state = drafts.memory_limit_state;
 
@@ -7479,7 +7489,12 @@ fn refresh_log_filter_dropdown(
     mode: crate::log::LogFilter,
     state: &DropdownState,
 ) {
-    refresh_dropdown(env, &settings.log_filter_dropdown, log_filter_title(language, mode), state);
+    refresh_dropdown(
+        env,
+        &settings.log_filter_dropdown,
+        log_filter_title(language, mode),
+        state,
+    );
     let label = settings.log_filter_dropdown.value;
     if mode == crate::log::LogFilter::UndefinedInstruction {
         let font: id = msg_class![env; UIFont systemFontOfSize:(11.0 as CGFloat)];
@@ -9513,6 +9528,10 @@ fn toggle_value_for_selector(settings: &PickerSettings, selector: &str) -> Optio
         "zeroMemoryOnAlloc:" => settings.zero_memory_on_alloc.unwrap_or(false),
         "ignoreMainRunLoopStop:" => settings.ignore_main_runloop_stop.unwrap_or(false),
         "moviePlayerFix:" => settings.fix_movie_player.unwrap_or(false),
+        "skipMoviePlayer:" => settings.skip_movie_player.unwrap_or(false),
+        "fixText:" => settings.fix_text.unwrap_or(false),
+        "legacyGlesBuffers:" => settings.legacy_gles_buffers.unwrap_or(false),
+        "debugLog:" => settings.debug_log.unwrap_or(false),
         "showLockScreen:" => settings.show_lock_screen,
         _ => return None,
     })
@@ -9520,8 +9539,7 @@ fn toggle_value_for_selector(settings: &PickerSettings, selector: &str) -> Optio
 
 /// Puts every control on the Settings screen back in step with `settings`.
 /// Needed after a reset, which replaces all the settings at once. The caller
-/// refreshes the device and language dropdowns, because it owns their scroll
-/// state.
+/// refreshes the remaining dropdowns because it owns their scroll state.
 fn refresh_settings_controls(
     env: &mut Environment,
     settings: &SettingsStuff,
@@ -9631,6 +9649,8 @@ struct SettingsDrafts {
     last_saved_picker_settings: PickerSettings,
     device_state: DropdownState,
     language_state: DropdownState,
+    log_filter_state: DropdownState,
+    ui_language_state: DropdownState,
     renderer_state: DropdownState,
     memory_limit_state: DropdownState,
 }
@@ -9654,6 +9674,8 @@ fn handle_reset_settings_request(
     let last_saved_picker_settings = &mut drafts.last_saved_picker_settings;
     let device_state = &mut drafts.device_state;
     let language_state = &mut drafts.language_state;
+    let log_filter_state = &mut drafts.log_filter_state;
+    let ui_language_state = &mut drafts.ui_language_state;
     let renderer_state = &mut drafts.renderer_state;
     let memory_limit_state = &mut drafts.memory_limit_state;
     match request {
@@ -9699,6 +9721,22 @@ fn handle_reset_settings_request(
                         &settings.language_dropdown,
                         language_label_for_tag(language, language_state.selected),
                         language_state,
+                    );
+                    log_filter_state.selected = Some(picker_settings.log_filter as i32);
+                    refresh_log_filter_dropdown(
+                        env,
+                        settings,
+                        language,
+                        picker_settings.log_filter,
+                        log_filter_state,
+                    );
+                    ui_language_state.selected = Some(picker_settings.ui_language as i32);
+                    refresh_ui_language_dropdown(
+                        env,
+                        settings,
+                        language,
+                        picker_settings.ui_language,
+                        ui_language_state,
                     );
                     memory_limit_state.selected =
                         Some(memory_limit_tag(picker_settings.memory_limit_mb));
@@ -11108,6 +11146,28 @@ mod settings_category_tests {
             assert_ne!(arabic, title, "{title} has no Arabic title");
             let path = format!("res/settings_icons/{icon}.png");
             assert!(std::path::Path::new(&path).exists(), "missing {path}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod settings_reset_tests {
+    use super::*;
+
+    #[test]
+    fn reset_mapping_covers_the_explicit_fix_and_debug_switches() {
+        let mut settings = PickerSettings::factory_defaults(false);
+        settings.skip_movie_player = Some(true);
+        settings.fix_text = Some(true);
+        settings.legacy_gles_buffers = Some(true);
+        settings.debug_log = Some(true);
+        for selector in [
+            "skipMoviePlayer:",
+            "fixText:",
+            "legacyGlesBuffers:",
+            "debugLog:",
+        ] {
+            assert_eq!(toggle_value_for_selector(&settings, selector), Some(true));
         }
     }
 }

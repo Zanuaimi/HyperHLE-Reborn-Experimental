@@ -981,7 +981,7 @@ Other options:
     --skip-movie-player / --no-skip-movie-player
         Skip video playback and deliver normal completion notifications
         so apps can continue past a movie. Disabled by default. Available
-        as "Skip movie player" in Settings > Graphics. --no-skip-movie-player
+        as "Skip movie player" in Settings > Fixes. --no-skip-movie-player
         restores normal playback. Games that depend on the movie's timing
         or frames may not behave correctly when skipping is enabled.
 
@@ -994,7 +994,7 @@ Other options:
         enables it for GTA III. To enable it manually for a run, pass this
         flag after the app path. For example:
         HyperHLE GTA3.app --fix-movie-player
-        Also available as "Movie player fix" in Settings > Graphics. The
+        Also available as "Movie player fix" in Settings > Fixes. The
         switch sets the global preference; app-specific options take priority.
 
     --no-fix-movie-player
@@ -1009,7 +1009,7 @@ Other options:
         metrics are measured in em units the way Core Text does. This is the
         change that fixed the text in some Unity titles (Brawl Stars), but it
         also made text disappear in many other Unity games, so it is off by
-        default. Also available as "Fix text" in Settings > Graphics. Leaving
+        default. Also available as "Fix text" in Settings > Fixes. Leaving
         the switch alone keeps the legacy behavior for apps without a profile;
         turning it on sets the global preference.
 
