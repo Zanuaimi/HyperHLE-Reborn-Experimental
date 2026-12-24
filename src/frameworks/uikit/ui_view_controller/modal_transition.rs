@@ -7,7 +7,7 @@
 //! fades. https://developer.apple.com/documentation/uikit/uimodaltransitionstyle
 //! https://developer.apple.com/documentation/uikit/uimodaltransitionstyle/coververtical
 //! https://github.com/touchHLE/touchHLE/blob/trunk/src/frameworks/uikit/ui_view_controller.rs
-use super::UIViewControllerHostObject;
+use super::{UIModalPresentationStyle, UIViewControllerHostObject};
 use crate::frameworks::core_animation::ca_transform3d::CATransform3D;
 use crate::frameworks::core_graphics::{CGPoint, CGRect};
 use crate::frameworks::foundation::ns_string::get_static_str;
@@ -25,12 +25,19 @@ struct ModalAnimation {
 impl HostObject for ModalAnimation {}
 
 pub fn complete(env: &mut Environment, presenter: id, modal: id, dismissing: bool, animated: bool) {
+    let style: UIModalPresentationStyle = msg![env; modal modalPresentationStyle];
     if !dismissing {
         env.objc
             .borrow_mut::<UIViewControllerHostObject>(modal)
             .is_being_presented = false;
+        if style == 0 {
+            () = msg![env; presenter viewDidDisappear:animated];
+        }
         () = msg![env; modal viewDidAppear:animated];
         return;
+    }
+    if style == 0 {
+        () = msg![env; presenter viewWillAppear:animated];
     }
     let view: id = msg![env; modal view];
     () = msg![env; view removeFromSuperview];
@@ -41,6 +48,9 @@ pub fn complete(env: &mut Environment, presenter: id, modal: id, dismissing: boo
         .borrow_mut::<UIViewControllerHostObject>(modal)
         .is_being_presented = false;
     () = msg![env; modal viewDidDisappear:animated];
+    if style == 0 {
+        () = msg![env; presenter viewDidAppear:animated];
+    }
     env.objc
         .borrow_mut::<UIViewControllerHostObject>(modal)
         .presenting_view_controller = nil;

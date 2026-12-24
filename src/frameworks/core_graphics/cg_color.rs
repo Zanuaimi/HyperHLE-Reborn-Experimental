@@ -167,7 +167,10 @@ fn CGColorEqualToColor(env: &mut Environment, a: CGColorRef, b: CGColorRef) -> b
     match (a.is_null(), b.is_null()) {
         (true, true) => true,
         (true, false) | (false, true) => false,
-        (false, false) => to_rgba(&env.objc, a) == to_rgba(&env.objc, b),
+        (false, false) => match (try_rgba(&env.objc, a), try_rgba(&env.objc, b)) {
+            (Some(left), Some(right)) => left == right,
+            _ => false,
+        },
     }
 }
 
@@ -257,8 +260,8 @@ fn CGColorGetNumberOfComponents(
     4
 }
 
-fn CGColorIsValid(_env: &mut Environment, color: CGColorRef) -> bool {
-    !color.is_null()
+fn CGColorIsValid(env: &mut Environment, color: CGColorRef) -> bool {
+    try_rgba(&env.objc, color).is_some()
 }
 
 /// `CFTypeID CGColorGetTypeID(void)`
@@ -464,16 +467,13 @@ pub fn from_rgba(env: &mut Environment, rgba: (CGFloat, CGFloat, CGFloat, CGFloa
     env.objc.alloc_object(class, host_obj, &mut env.mem)
 }
 
-/// Shortcut for use by `UIColor`
-pub fn to_rgba(objc: &ObjC, color: CGColorRef) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
-    let &CGColorHostObject {
-        color_space_name,
-        r,
-        g,
-        b,
-        a,
-        ..
-    } = objc.borrow(color);
-    assert_eq!(color_space_name, kCGColorSpaceGenericRGB);
-    (r, g, b, a)
+/// A missing or recycled guest handle has no color components. Avoid
+/// ObjC::borrow's default object, which has no color space.
+pub fn try_rgba(objc: &ObjC, color: CGColorRef) -> Option<(CGFloat, CGFloat, CGFloat, CGFloat)> {
+    let color = objc
+        .get_host_object(color)?
+        .as_any()
+        .downcast_ref::<CGColorHostObject>()?;
+    (color.color_space_name == kCGColorSpaceGenericRGB)
+        .then_some((color.r, color.g, color.b, color.a))
 }

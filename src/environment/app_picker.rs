@@ -631,6 +631,8 @@ struct AppPickerDelegateHostObject {
     dladdr: Option<bool>,
     zero_memory_on_alloc: Option<bool>,
     ignore_main_runloop_stop: Option<bool>,
+    debug_log: Option<bool>,
+    log_filter_choice: Option<crate::log::LogFilter>,
     /// `Some(..)` only when the user just flipped the switch: `None` means no
     /// change is pending. The saved state is tri-state (see `PickerSettings`).
     rotation_fix: Option<bool>,
@@ -643,6 +645,7 @@ struct AppPickerDelegateHostObject {
     corruption_mode_changed: bool,
     corruption_startup_delay: Option<StartupDelayPreset>,
     corruption_cooldown: Option<CooldownPreset>,
+    skip_movie_player: Option<bool>,
     /// `Some(..)` only when the user just flipped the "Fix text" switch.
     fix_text: Option<bool>,
     /// `Some(..)` only when the user just flipped the "Legacy GLES buffers"
@@ -820,14 +823,16 @@ struct PickerSettings {
     dpad_to_touch: Option<(f32, f32, f32, f32)>,
     stick_to_touch: Option<(f32, f32, f32, f32)>,
     fps_limit: Option<f64>,
+    debug_log: Option<bool>,
+    log_filter: crate::log::LogFilter,
     overlay_mode: PerformanceOverlayMode,
     overlay_corner: PerformanceOverlayCorner,
     /// `None` leaves these compatibility fixes to the command line and the
-    /// app-specific options files. `Some(..)` is an explicit override from the
-    /// Settings screen, including an explicit "off" that must be able to beat
-    /// an options file which enables the fix (e.g. GTA III defaults).
+    /// app-specific options files. `Some(..)` is the global preference from
+    /// Settings, used unless the selected app's profile specifies otherwise.
     rotation_fix: Option<bool>,
     fix_movie_player: Option<bool>,
+    skip_movie_player: Option<bool>,
     manual_ui_rotation: Option<bool>,
     preserve_dyld_stubs: Option<bool>,
     dladdr: Option<bool>,
@@ -840,7 +845,15 @@ struct PickerSettings {
     corruption_max_offset: Option<u32>,
     corruption_seed: u64,
     gles2_mode: Gles2Mode,
+    /// `--fix-text`: use the newer Core Text font registration/lookup and
+    /// em-based glyph metrics. `None` leaves the legacy text path in charge;
+    /// `Some(..)` is an explicit choice from Settings > Graphics.
     fix_text: Option<bool>,
+    /// `--no-gles3`: pretend the GPU has no OpenGL ES 3.0 support, so apps
+    /// that feature-test for it take their older GLES renderer instead.
+    /// `None` leaves the choice to the command line and the app-specific
+    /// options files; `Some(..)` is the global preference from Settings >
+    /// Graphics, including an explicit "off" for apps without a profile.
     no_gles3: Option<bool>,
     /// `--legacy-gles-buffers`: use the lenient pre-rework emulation of
     /// OpenGL ES buffer objects, for games whose streaming loaders assume a
@@ -1186,6 +1199,11 @@ impl PickerSettings {
                     settings.corruption_seed =
                         parse_clamped_u64(value, 0, u64::MAX).unwrap_or(settings.corruption_seed)
                 }
+                "debug_log" => set_bool_override(value, &mut settings.debug_log),
+                "log_filter" => {
+                    settings.log_filter =
+                        crate::log::LogFilter::from_name(value).unwrap_or_default()
+                }
                 "overlay_mode" => {
                     if let Some(mode) = PerformanceOverlayMode::from_short_name(value) {
                         settings.overlay_mode = mode;
@@ -1207,6 +1225,7 @@ impl PickerSettings {
                 "ignore_main_runloop_stop" => {
                     set_bool_override(value, &mut settings.ignore_main_runloop_stop)
                 }
+                "skip_movie_player" => set_bool_override(value, &mut settings.skip_movie_player),
                 "fix_text" => set_bool_override(value, &mut settings.fix_text),
                 "no_gles3" => set_bool_override(value, &mut settings.no_gles3),
                 "legacy_gles_buffers" => {
@@ -1309,6 +1328,8 @@ impl PickerSettings {
             dpad_to_touch: options.dpad_to_touch,
             stick_to_touch: options.stick_to_touch,
             fps_limit: options.fps_limit,
+            debug_log: options.debug_log.then_some(true),
+            log_filter: options.log_filter,
             quick_menu: options.quick_menu,
             touch_move_merge: options.touch_move_merge != 0,
             memory_limit_mb: options.memory_limit_mb,
@@ -1318,6 +1339,7 @@ impl PickerSettings {
             // continue to supply their compatibility defaults at launch.
             rotation_fix: options.rotation_fix.then_some(true),
             fix_movie_player: options.fix_movie_player.then_some(true),
+            skip_movie_player: options.skip_movie_player.then_some(true),
             manual_ui_rotation: options.manual_ui_rotation.then_some(true),
             preserve_dyld_stubs: options.preserve_dyld_stubs.then_some(true),
             dladdr: options.dladdr.then_some(true),
@@ -1384,6 +1406,8 @@ impl PickerSettings {
              dpad_to_touch={}\n\
              stick_to_touch={}\n\
              fps_limit={}\n\
+             debug_log={}\n\
+             log_filter={}\n\
              overlay_mode={}\n\
              overlay_corner={}\n\
              rotation_fix={}\n\
@@ -1393,6 +1417,7 @@ impl PickerSettings {
              dladdr={}\n\
              zero_memory_on_alloc={}\n\
              ignore_main_runloop_stop={}\n\
+             skip_movie_player={}\n\
              fix_text={}\n\
              no_gles3={}\n\
              corruption_mode={}\n\
@@ -1448,6 +1473,8 @@ impl PickerSettings {
             format_touch_region(self.stick_to_touch),
             self.fps_limit
                 .map_or_else(|| "off".to_string(), |value| value.to_string()),
+            optional_bool(self.debug_log),
+            self.log_filter.name(),
             self.overlay_mode.short_name(),
             self.overlay_corner.short_name(),
             optional_bool(self.rotation_fix),
@@ -1457,6 +1484,7 @@ impl PickerSettings {
             optional_bool(self.dladdr),
             optional_bool(self.zero_memory_on_alloc),
             optional_bool(self.ignore_main_runloop_stop),
+            optional_bool(self.skip_movie_player),
             optional_bool(self.fix_text),
             optional_bool(self.no_gles3),
             self.corruption_mode.short_name(),
@@ -2366,6 +2394,10 @@ const CLASSES: ClassExports = objc_classes! {
     let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).fix_movie_player = Some(switch_state);
 }
+- (())skipMoviePlayer:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).skip_movie_player = Some(switch_state);
+}
 - (())fixText:(id)switch {
     let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).fix_text = Some(switch_state);
@@ -2448,6 +2480,15 @@ const CLASSES: ClassExports = objc_classes! {
 - (())bindButtons:(id)switch {
     let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).bind_buttons = Some(switch_state);
+}
+- (())debugLog:(id)switch {
+    let switch_state: bool = msg![env; switch isSelected];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).debug_log = Some(switch_state);
+}
+- (())logFilter:(id)sender {
+    let tag: NSInteger = msg![env; sender tag];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).log_filter_choice =
+        crate::log::LogFilter::ALL.get(tag as usize).copied();
 }
 - (())fullscreen:(id)switch { // UISwitch*
     let switch_state: bool = msg![env; switch isSelected];
@@ -2580,10 +2621,11 @@ fn app_picker_inner(
     let mut picker_settings = PickerSettings::load(&env.options, angle_backend_available);
     let arabic_available = localization::prepare_arabic_fonts(env);
     let resolve_language = |preference: LanguagePreference| {
-        if arabic_available {
-            preference.resolve(localization::system_is_arabic())
-        } else {
+        let language = preference.resolve(localization::system_language());
+        if language == Language::Arabic && !arabic_available {
             Language::English
+        } else {
+            language
         }
     };
     let mut ui_language = resolve_language(picker_settings.ui_language);
@@ -2822,6 +2864,10 @@ fn app_picker_inner(
         selected: Some(memory_limit_tag(picker_settings.memory_limit_mb)),
         ..Default::default()
     };
+    let mut log_filter_state = DropdownState {
+        selected: Some(picker_settings.log_filter as i32),
+        ..Default::default()
+    };
     let mut ui_language_state = DropdownState {
         selected: Some(picker_settings.ui_language as i32),
         ..Default::default()
@@ -2933,6 +2979,14 @@ fn app_picker_inner(
     );
     refresh_ui_language_dropdown(
         env, &settings, ui_language, picker_settings.ui_language, &ui_language_state,
+    );
+
+    refresh_log_filter_dropdown(
+        env,
+        &settings,
+        ui_language,
+        picker_settings.log_filter,
+        &log_filter_state,
     );
 
     // Built after the settings screen, so that it is drawn on top of it.
@@ -3366,6 +3420,16 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                     &language_state,
                 );
             }
+            if log_filter_state.open {
+                log_filter_state.open = false;
+                refresh_log_filter_dropdown(
+                    env,
+                    &settings,
+                    ui_language,
+                    picker_settings.log_filter,
+                    &log_filter_state,
+                );
+            }
             if ui_language_state.open {
                 ui_language_state.open = false;
                 refresh_ui_language_dropdown(
@@ -3644,6 +3708,17 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 language_label_for_tag(ui_language, language_state.selected),
                 &language_state,
             );
+        } else if let Some(mode) = host_obj.log_filter_choice.take() {
+            picker_settings.log_filter = mode;
+            log_filter_state.selected = Some(mode as i32);
+            log_filter_state.open = false;
+            refresh_log_filter_dropdown(
+                env,
+                &settings,
+                ui_language,
+                mode,
+                &log_filter_state,
+            );
         } else if let Some(preference) = host_obj.ui_language.take() {
             picker_settings.ui_language = preference;
             ui_language_state.selected = Some(preference as i32);
@@ -3768,6 +3843,8 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             picker_settings.touch_move_merge = enabled;
         } else if let Some(enabled) = std::mem::take(&mut host_obj.bind_buttons) {
             picker_settings.bind_buttons = enabled;
+        } else if let Some(enabled) = std::mem::take(&mut host_obj.debug_log) {
+            picker_settings.debug_log = Some(enabled);
         } else if let Some(enabled) = std::mem::take(&mut host_obj.cheat_engine) {
             picker_settings.cheat_engine = enabled;
         } else if let Some(enabled) = std::mem::take(&mut host_obj.show_fps) {
@@ -3809,6 +3886,8 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             picker_settings.rotation_fix = Some(rotation_fix);
         } else if let Some(fix_movie_player) = std::mem::take(&mut host_obj.fix_movie_player) {
             picker_settings.fix_movie_player = Some(fix_movie_player);
+        } else if let Some(skip_movie_player) = std::mem::take(&mut host_obj.skip_movie_player) {
+            picker_settings.skip_movie_player = Some(skip_movie_player);
         } else if let Some(fix_text) = std::mem::take(&mut host_obj.fix_text) {
             picker_settings.fix_text = Some(fix_text);
         } else if let Some(manual_ui_rotation) = std::mem::take(&mut host_obj.manual_ui_rotation) {
@@ -3881,7 +3960,15 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
         }
 
         let wheel = PENDING_MOUSE_WHEEL.swap(0, Ordering::Relaxed);
-        if wheel != 0 && !ui_language_state.open {
+        if wheel != 0 && ui_language_state.open {
+            if let Some(dropdown) = &settings.ui_language_dropdown {
+                ui_language_state.scroll = (ui_language_state.scroll - wheel as isize)
+                    .clamp(0, dropdown_max_scroll(dropdown.items.len()));
+                refresh_ui_language_dropdown(
+                    env, &settings, ui_language, picker_settings.ui_language, &ui_language_state,
+                );
+            }
+        } else if wheel != 0 {
             let language_open = language_state.open;
             let memory_limit_open = memory_limit_state.open;
             let dropdown = if language_open {
@@ -3925,6 +4012,8 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
             last_saved_picker_settings: last_saved_picker_settings.clone(),
             device_state: device_state.clone(),
             language_state: language_state.clone(),
+            log_filter_state: log_filter_state.clone(),
+            ui_language_state: ui_language_state.clone(),
             renderer_state: renderer_state.clone(),
             memory_limit_state: memory_limit_state.clone(),
         };
@@ -3940,6 +4029,8 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
         last_saved_picker_settings = drafts.last_saved_picker_settings;
         device_state = drafts.device_state;
         language_state = drafts.language_state;
+        log_filter_state = drafts.log_filter_state;
+        ui_language_state = drafts.ui_language_state;
         renderer_state = drafts.renderer_state;
         memory_limit_state = drafts.memory_limit_state;
 
@@ -3994,6 +4085,18 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 env, &settings.memory_limit_dropdown,
                 &memory_limit_label(language, picker_settings.memory_limit_mb),
                 &memory_limit_state,
+            );
+            update_dropdown_titles(
+                env,
+                &settings.log_filter_dropdown,
+                log_filter_dropdown_spec(language),
+            );
+            refresh_log_filter_dropdown(
+                env,
+                &settings,
+                language,
+                picker_settings.log_filter,
+                &log_filter_state,
             );
             if let Some(dropdown) = &settings.ui_language_dropdown {
                 update_dropdown_titles(env, dropdown, ui_language_dropdown_spec(language));
@@ -4150,6 +4253,16 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
     if let Some(enabled) = picker_settings.manual_ui_rotation {
         option_args.push(quick_options_manual_ui_rotation_argument(enabled).to_string());
     }
+    if let Some(enabled) = picker_settings.skip_movie_player {
+        option_args.push(
+            if enabled {
+                "--skip-movie-player"
+            } else {
+                "--no-skip-movie-player"
+            }
+            .to_string(),
+        );
+    }
     if let Some(enabled) = picker_settings.preserve_dyld_stubs {
         option_args.push(quick_options_preserve_dyld_stubs_argument(enabled).to_string());
     }
@@ -4185,6 +4298,15 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
 
     option_args.extend(quick_options_picker_settings_arguments(&picker_settings));
     option_args.extend(picker_settings.gles2_mode.arguments());
+    if let Some(enabled) = picker_settings.debug_log {
+        option_args.push(if enabled { "--debug-log" } else { "--no-debug-log" }.to_string());
+        // Start logging before the selected bundle is opened, not just
+        // after the guest environment has been constructed.
+        crate::log::set_debug_log_enabled(enabled);
+    }
+
+    option_args.push(format!("--log-filter={}", picker_settings.log_filter.name()));
+    crate::log::start_log_filter(picker_settings.log_filter);
 
     // Return the environment so some parts of it can be salvaged.
     (app_path, option_args)
@@ -7048,6 +7170,8 @@ enum SettingsRow {
     LanguageDropdown(&'static str, &'static str),
     /// The "Launcher language" row (its dropdown is a root-level overlay).
     UiLanguageDropdown(&'static str, &'static str),
+    /// The log filter row (its dropdown opens a list like the other rows).
+    LogFilterDropdown(&'static str, &'static str),
     /// Title and description with switch: selector, initial state, enabled.
     Toggle(&'static str, &'static str, &'static str, bool, bool),
     /// Renderer mode dropdown.
@@ -7142,6 +7266,7 @@ fn settings_row_height(env: &mut Environment, row: &SettingsRow, inner_width: CG
         SettingsRow::DeviceDropdown(..)
         | SettingsRow::LanguageDropdown(..)
         | SettingsRow::UiLanguageDropdown(..)
+        | SettingsRow::LogFilterDropdown(..)
         | SettingsRow::RendererDropdown(..)
         | SettingsRow::MemoryLimitDropdown(..) => 44.0,
         SettingsRow::Button { title, .. } => {
@@ -7214,6 +7339,7 @@ struct SettingsStuff {
     renderer_dropdown: SettingsDropdown,
     /// The "Launcher language" dropdown (Android only).
     ui_language_dropdown: Option<SettingsDropdown>,
+    log_filter_dropdown: SettingsDropdown,
     /// The "RAM Limiter" dropdown.
     memory_limit_dropdown: SettingsDropdown,
 }
@@ -7345,6 +7471,38 @@ fn refresh_ui_language_dropdown(
 ) {
     if let Some(dropdown) = &settings.ui_language_dropdown {
         refresh_dropdown(env, dropdown, language.text(preference.title()), state);
+    }
+}
+
+fn log_filter_title(language: Language, mode: crate::log::LogFilter) -> &'static str {
+    if mode == crate::log::LogFilter::Default {
+        language.text(Text::Default)
+    } else {
+        mode.title()
+    }
+}
+
+fn refresh_log_filter_dropdown(
+    env: &mut Environment,
+    settings: &SettingsStuff,
+    language: Language,
+    mode: crate::log::LogFilter,
+    state: &DropdownState,
+) {
+    refresh_dropdown(
+        env,
+        &settings.log_filter_dropdown,
+        log_filter_title(language, mode),
+        state,
+    );
+    let label = settings.log_filter_dropdown.value;
+    if mode == crate::log::LogFilter::UndefinedInstruction {
+        let font: id = msg_class![env; UIFont systemFontOfSize:(11.0 as CGFloat)];
+        () = msg![env; label setFont:font];
+    } else {
+        let font: id = msg_class![env; UIFont systemFontOfSize:(16.0 as CGFloat)];
+        () = msg![env; label setFont:font];
+        localization::fit_arabic_label(env, label, log_filter_title(language, mode));
     }
 }
 
@@ -7626,6 +7784,13 @@ fn setup_settings(
             "Changes how in-game videos load and show.\nPros: may fix missing or stuck videos.\nCons: can stop videos in other games.\nConflicts with: none known.",
             "moviePlayerFix:",
             picker_settings.fix_movie_player.unwrap_or(false),
+            true,
+        ),
+        SettingsRow::Toggle(
+            "Skip movie player",
+            "Skips in-game videos altogether.\nPros: gets past videos that are stuck or missing.\nCons: videos do not play.\nConflicts with: Movie player fix.",
+            "skipMoviePlayer:",
+            picker_settings.skip_movie_player.unwrap_or(false),
             true,
         ),
         SettingsRow::Toggle(
@@ -7925,6 +8090,17 @@ fn setup_settings(
                 "Caps game memory. Default follows the Device model.\nPros: tests low-memory behavior.\nCons: games may crash when the cap is hit.\nConflicts with: none known.",
             ),
             SettingsRow::Toggle(
+                "Debug log",
+                "Shows extra debug messages in the log.\nPros: more detail when diagnosing problems.\nCons: can create very large logs.\nConflicts with: none known.",
+                "debugLog:",
+                picker_settings.debug_log.unwrap_or(false),
+                true,
+            ),
+            SettingsRow::LogFilterDropdown(
+                "Select log",
+                "Choose which log messages are shown. Default keeps the normal log; the other choices narrow it or show specific diagnostics.",
+            ),
+            SettingsRow::Toggle(
                 "Cheat Engine",
                 "Allows the in-game trainer to be used where a game expects one. Leave off unless a game needs it.",
                 "cheatEngine:",
@@ -8040,6 +8216,7 @@ fn setup_settings(
     let mut language_dropdown: Option<SettingsDropdown> = None;
     let mut renderer_dropdown: Option<SettingsDropdown> = None;
     let mut ui_language_dropdown: Option<SettingsDropdown> = None;
+    let mut log_filter_dropdown: Option<SettingsDropdown> = None;
     let mut memory_limit_dropdown: Option<SettingsDropdown> = None;
     let mut overlay_mode_buttons = Vec::new();
     let mut overlay_corner_buttons = Vec::new();
@@ -8258,6 +8435,34 @@ fn setup_settings(
                             .map(|(t, tag)| (t, item_selector, tag))
                             .collect(),
                         kind: Some(2),
+                        value: value_label,
+                        row_button,
+                        input: None,
+                    });
+                }
+                SettingsRow::LogFilterDropdown(title, description) => {
+                    let (value_label, row_button) = dropdown_value_row(
+                        env,
+                        delegate,
+                        group,
+                        [inner_width, side, row_y, row_height],
+                        title,
+                        category_page_count + 1 + pending_options.len(),
+                        [black, value_blue, gray_text],
+                    );
+                    let spec = log_filter_dropdown_spec(language);
+                    let item_selector = spec.item_selector;
+                    pending_options.push(PendingOptionPage {
+                        page: category_page_count + 1 + pending_options.len(),
+                        parent: current_page,
+                        title: title.to_string(),
+                        description: description.to_string(),
+                        entries: spec
+                            .entries
+                            .into_iter()
+                            .map(|(t, tag)| (t, item_selector, tag))
+                            .collect(),
+                        kind: Some(5),
                         value: value_label,
                         row_button,
                         input: None,
@@ -8709,10 +8914,12 @@ fn setup_settings(
                 1 => language_dropdown = Some(dropdown),
                 2 => ui_language_dropdown = Some(dropdown),
                 3 => memory_limit_dropdown = Some(dropdown),
-                _ => {
+                4 => {
                     () = msg![env; row_button setEnabled:renderer_mode_dropdown_enabled];
                     renderer_dropdown = Some(dropdown);
                 }
+                5 => log_filter_dropdown = Some(dropdown),
+                _ => unreachable!(),
             }
         } else {
         option_values.push((value_label, seg_buttons.clone(), titles));
@@ -8821,6 +9028,7 @@ fn setup_settings(
         renderer_dropdown: renderer_dropdown
             .expect("the settings screen always has a renderer mode row"),
         ui_language_dropdown,
+        log_filter_dropdown: log_filter_dropdown.expect("Emulation has a Select log row"),
         memory_limit_dropdown: memory_limit_dropdown
             .expect("the settings screen always has a RAM limiter row"),
     }
@@ -8949,6 +9157,16 @@ fn language_dropdown_spec(language: Language) -> DropdownSpec {
             .map(|(idx, &(title, _))| (language.text(title).to_owned(), idx as NSInteger))
             .collect(),
         item_selector: "language:",
+    }
+}
+
+fn log_filter_dropdown_spec(language: Language) -> DropdownSpec {
+    DropdownSpec {
+        entries: crate::log::LogFilter::ALL
+            .iter()
+            .map(|&mode| (log_filter_title(language, mode).to_owned(), mode as NSInteger))
+            .collect(),
+        item_selector: "logFilter:",
     }
 }
 
@@ -9310,6 +9528,10 @@ fn toggle_value_for_selector(settings: &PickerSettings, selector: &str) -> Optio
         "zeroMemoryOnAlloc:" => settings.zero_memory_on_alloc.unwrap_or(false),
         "ignoreMainRunLoopStop:" => settings.ignore_main_runloop_stop.unwrap_or(false),
         "moviePlayerFix:" => settings.fix_movie_player.unwrap_or(false),
+        "skipMoviePlayer:" => settings.skip_movie_player.unwrap_or(false),
+        "fixText:" => settings.fix_text.unwrap_or(false),
+        "legacyGlesBuffers:" => settings.legacy_gles_buffers.unwrap_or(false),
+        "debugLog:" => settings.debug_log.unwrap_or(false),
         "showLockScreen:" => settings.show_lock_screen,
         _ => return None,
     })
@@ -9317,8 +9539,7 @@ fn toggle_value_for_selector(settings: &PickerSettings, selector: &str) -> Optio
 
 /// Puts every control on the Settings screen back in step with `settings`.
 /// Needed after a reset, which replaces all the settings at once. The caller
-/// refreshes the device and language dropdowns, because it owns their scroll
-/// state.
+/// refreshes the remaining dropdowns because it owns their scroll state.
 fn refresh_settings_controls(
     env: &mut Environment,
     settings: &SettingsStuff,
@@ -9428,6 +9649,8 @@ struct SettingsDrafts {
     last_saved_picker_settings: PickerSettings,
     device_state: DropdownState,
     language_state: DropdownState,
+    log_filter_state: DropdownState,
+    ui_language_state: DropdownState,
     renderer_state: DropdownState,
     memory_limit_state: DropdownState,
 }
@@ -9451,6 +9674,8 @@ fn handle_reset_settings_request(
     let last_saved_picker_settings = &mut drafts.last_saved_picker_settings;
     let device_state = &mut drafts.device_state;
     let language_state = &mut drafts.language_state;
+    let log_filter_state = &mut drafts.log_filter_state;
+    let ui_language_state = &mut drafts.ui_language_state;
     let renderer_state = &mut drafts.renderer_state;
     let memory_limit_state = &mut drafts.memory_limit_state;
     match request {
@@ -9496,6 +9721,22 @@ fn handle_reset_settings_request(
                         &settings.language_dropdown,
                         language_label_for_tag(language, language_state.selected),
                         language_state,
+                    );
+                    log_filter_state.selected = Some(picker_settings.log_filter as i32);
+                    refresh_log_filter_dropdown(
+                        env,
+                        settings,
+                        language,
+                        picker_settings.log_filter,
+                        log_filter_state,
+                    );
+                    ui_language_state.selected = Some(picker_settings.ui_language as i32);
+                    refresh_ui_language_dropdown(
+                        env,
+                        settings,
+                        language,
+                        picker_settings.ui_language,
+                        ui_language_state,
                     );
                     memory_limit_state.selected =
                         Some(memory_limit_tag(picker_settings.memory_limit_mb));
@@ -9893,9 +10134,8 @@ fn quick_options_fix_text_argument(enabled: bool) -> &'static str {
 }
 
 /// Launch arguments for the compatibility fix switches. An untouched switch
-/// (`None`) emits nothing: `--no-rotation-fix` / `--no-fix-movie-player` /
-/// `--no-fix-text` are explicit overrides that would cancel the app-specific
-/// defaults in HyperHLE_default_options.txt (GTA III needs two of them).
+/// (`None`) emits nothing; explicitly set switches supply global defaults.
+/// App-specific options (e.g. GTA III) are applied after these arguments.
 fn quick_options_fix_arguments(
     rotation_fix: Option<bool>,
     fix_movie_player: Option<bool>,
@@ -10259,7 +10499,7 @@ mod quick_options_no_gles3_tests {
     fn an_untouched_switch_keeps_options_file_defaults() {
         // "default" (what a never-flipped switch is saved as) must not emit
         // anything, so an app-specific --no-gles3 in the options files still
-        // applies; flipping the switch either way is an explicit override.
+        // applies; flipping the switch sets the global preference.
         let mut setting = None;
         set_bool_override(optional_bool(setting), &mut setting);
         assert_eq!(setting, None);
@@ -10906,6 +11146,28 @@ mod settings_category_tests {
             assert_ne!(arabic, title, "{title} has no Arabic title");
             let path = format!("res/settings_icons/{icon}.png");
             assert!(std::path::Path::new(&path).exists(), "missing {path}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod settings_reset_tests {
+    use super::*;
+
+    #[test]
+    fn reset_mapping_covers_the_explicit_fix_and_debug_switches() {
+        let mut settings = PickerSettings::factory_defaults(false);
+        settings.skip_movie_player = Some(true);
+        settings.fix_text = Some(true);
+        settings.legacy_gles_buffers = Some(true);
+        settings.debug_log = Some(true);
+        for selector in [
+            "skipMoviePlayer:",
+            "fixText:",
+            "legacyGlesBuffers:",
+            "debugLog:",
+        ] {
+            assert_eq!(toggle_value_for_selector(&settings, selector), Some(true));
         }
     }
 }

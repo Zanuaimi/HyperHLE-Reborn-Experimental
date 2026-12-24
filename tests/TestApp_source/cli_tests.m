@@ -993,6 +993,33 @@ int test_UIImage_imageNamed_missing_returns_nil(void) {
   return 0;
 }
 
+@interface UIImage (FileAndDataTests)
++ (instancetype)imageWithContentsOfFile:(NSString *)path;
++ (instancetype)imageWithData:(NSData *)data;
++ (instancetype)imageWithData:(NSData *)data scale:(CGFloat)scale;
+@end
+
+@interface NSData (ImageLoadingTests)
++ (instancetype)dataWithContentsOfFile:(NSString *)path;
+@end
+
+int test_UIImage_failedInitialization(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSBundle *bundle = [NSBundle mainBundle];
+  NSString *path = [bundle pathForResource:@"Info" ofType:@"plist"];
+  NSData *bad = [NSData dataWithContentsOfFile:path];
+  NSString *valid = [bundle pathForResource:@"test_1x1_black_pixel"
+                                     ofType:@"jpg"];
+  BOOL ok = bad && ![UIImage imageWithContentsOfFile:@"/missing.png"] &&
+            ![UIImage imageWithContentsOfFile:path] &&
+            ![UIImage imageNamed:@"Info.plist"] && ![UIImage imageWithData:bad] &&
+            ![UIImage imageWithData:bad scale:2.0] &&
+            [UIImage imageWithContentsOfFile:valid] &&
+            [UIImage imageWithData:[NSData dataWithContentsOfFile:valid]];
+  [pool drain];
+  return ok ? 0 : -1;
+}
+
 // Legacy CoreSurface is opened dynamically on devices that provide it.
 // Exercise data-symbol indirection, guest writes and the lifetime of global IDs.
 // https://github.com/rileytestut/SNES4iOS/blob/master/CoreSurface/CoreSurface.h
@@ -1243,16 +1270,111 @@ int test_objc_dynamic_class_pair(void) {
 
 static int perform_selector_on_main_thread_calls;
 
+@interface MPMoviePlayerController : NSObject
+- (instancetype)initWithContentURL:(NSURL *)url;
+- (NSInteger)playbackState;
+- (void)stop;
+- (UIView *)view;
+- (UIView *)backgroundView;
+@end
+
+// https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/MemoryMgmt/Articles/mmRules.html
+static int test_movie_view_ownership(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  MPMoviePlayerController *player = [MPMoviePlayerController new];
+  UIView *view = [[player view] retain];
+  UIView *background = [[player backgroundView] retain];
+  [player release];
+  [pool drain];
+  int result = [view retainCount] == 1 && [background retainCount] == 1 ? 0 : -1;
+  [view release];
+  [background release];
+  return result;
+}
+
+static int movie_finish_count;
+
+@interface MovieFinishProbe : NSObject
+- (void)finished:(NSNotification *)notification;
+@end
+
+@implementation MovieFinishProbe
+- (void)finished:(NSNotification *)notification {
+  MPMoviePlayerController *player = [notification object];
+  id reason = [[notification userInfo]
+      objectForKey:@"MPMoviePlayerPlaybackDidFinishReasonUserInfoKey"];
+  if ([player playbackState] != 0 || ![reason isEqual:[NSNumber numberWithInt:0]])
+    movie_finish_count = -100;
+  if (++movie_finish_count == 1) [player stop];
+}
+@end
+
+// https://developer.apple.com/documentation/mediaplayer/mpmovieplayerplaybackdidfinishnotification
+// https://stackoverflow.com/questions/11289401/
+static int test_movie_stop_notification(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  // Exercise placeholder playback using a local file without a video track.
+  NSURL *url = [NSURL fileURLWithPath:@"test_1x1_black_pixel.jpg"];
+  MPMoviePlayerController *player =
+      [[MPMoviePlayerController alloc] initWithContentURL:url];
+  MovieFinishProbe *probe = [MovieFinishProbe new];
+  NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+  movie_finish_count = 0;
+  [center addObserver:probe selector:@selector(finished:)
+                 name:@"MPMoviePlayerPlaybackDidFinishNotification" object:player];
+  [player stop];
+  [player stop];
+  [center removeObserver:probe];
+  [probe release];
+  [player release];
+  [pool drain];
+  return movie_finish_count == 1 ? 0 : -1;
+}
+
+static pthread_t playback_thread;
+
 @interface PerformSelectorOnMainThreadProbe : NSObject
+- (void)play;
 - (void)signal:(id)object;
 @end
 
 @implementation PerformSelectorOnMainThreadProbe
+- (void)play {
+  playback_thread = pthread_self();
+}
 - (void)signal:(id)object {
   (void)object;
   perform_selector_on_main_thread_calls++;
 }
 @end
+
+static void *queue_playback(void *probe) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  [(id)probe performSelectorOnMainThread:@selector(play)
+                             withObject:nil
+                          waitUntilDone:NO];
+  [pool drain];
+  return NULL;
+}
+
+// https://developer.apple.com/documentation/objectivec/nsobject-swift.class/performselector(onmainthread:with:waituntildone:)
+static int test_main_thread_playback(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  PerformSelectorOnMainThreadProbe *probe = [PerformSelectorOnMainThreadProbe new];
+  pthread_t worker;
+  playback_thread = NULL;
+  int result = pthread_create(&worker, NULL, queue_playback, probe);
+  if (!result) result = pthread_join(worker, NULL);
+  if (!result && playback_thread != NULL) result = -1;
+  if (!result) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
+    [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:deadline];
+    if (playback_thread != pthread_self()) result = -2;
+  }
+  [probe release];
+  [pool drain];
+  return result;
+}
 
 int test_performSelectorOnMainThread_mainThreadDeferred(void) {
   NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
@@ -1312,6 +1434,31 @@ int test_UIApplication_canOpenURL_own_registered_scheme(void) {
   }
   [pool drain];
   return 0;
+}
+
+@interface NSFileManager : NSObject
++ (instancetype)defaultManager;
+- (BOOL)fileExistsAtPath:(NSString *)path;
+@end
+
+// https://developer.apple.com/documentation/foundation/filemanager/default
+int test_NSFileManager_sharedLifetime(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSFileManager *shared = [NSFileManager defaultManager];
+  // Legacy clients sometimes release the borrowed process singleton.
+  [shared release];
+  [pool drain];
+
+  pool = [NSAutoreleasePool new];
+  NSObject *other = [NSObject new];
+  NSFileManager *local = [NSFileManager new];
+  NSFileManager *again = [NSFileManager defaultManager];
+  BOOL ok = again && again == shared && again != local && again != other &&
+            [again fileExistsAtPath:@"/"];
+  [local release];
+  [other release];
+  [pool drain];
+  return ok ? 0 : -1;
 }
 
 int test_NSBundle_subbundleCacheRetainsAutoreleasedBundle(void) {
@@ -1374,6 +1521,32 @@ extern kern_return_t thread_info(mach_port_t target_act, natural_t flavor,
                                  natural_t *thread_info_out_cnt);
 
 // Declare test functions from other files.
+
+@interface UIColor (ColorTests)
+- (BOOL)isEqual:(id)other;
+- (NSUInteger)hash;
+- (BOOL)getRed:(CGFloat *)red green:(CGFloat *)green
+          blue:(CGFloat *)blue alpha:(CGFloat *)alpha;
+@end
+
+// https://developer.apple.com/documentation/objectivec/nsobjectprotocol/isequal(_:)
+static int test_UIColor_equality(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  UIColor *black = [UIColor blackColor];
+  NSAutoreleasePool *inner = [NSAutoreleasePool new];
+  UIColor *copy = [UIColor colorWithWhite:-0.0f alpha:1];
+  NSDictionary *colors = [@{copy : @"black"} retain];
+  CGFloat alpha = 0;
+  BOOL ok = ![black isEqual:@{}] && ![black isEqual:nil] &&
+            ![black isEqual:[UIColor clearColor]] && [black isEqual:copy] &&
+            [copy isEqual:black] && [black hash] == [copy hash] &&
+            [copy getRed:NULL green:NULL blue:NULL alpha:&alpha] && alpha == 1;
+  [inner drain];
+  ok = ok && [[colors objectForKey:black] isEqualToString:@"black"];
+  [colors release];
+  [pool drain];
+  return ok ? 0 : -1;
+}
 
 int test_AutoreleasePool(void);    // AutoReleasePoolTest.m
 int test_CGAffineTransform(void);  // CGAffineTransform.c
@@ -8861,6 +9034,7 @@ int test_UIView_animation_default_delegate_selectors(void);
 int test_UIApplication_headless_orientation_and_idle_timer(void);
 int test_UIDevice_orientation_notifications(void);
 int test_UIWindow_manual_orientation_lock(void);
+int test_AudioQueue_buffer_capacities(void);
 int test_AudioFileStream_wave_pcm_and_openal_static_buffer(void);
 int test_NSManagedObject_attribute_accessors(void);
 // clang-format on
@@ -9228,6 +9402,7 @@ struct {
     FUNC_DEF(test_NSKeyedArchiver_NSKeyedUnarchiver),
     FUNC_DEF(test_NSKeyedArchiver_NSDictionary_of_NSArray_of_NSStrings),
     FUNC_DEF(test_AutoreleasePool),
+    FUNC_DEF(test_UIColor_equality),
     FUNC_DEF(test_NSNumber_stringValue),
     FUNC_DEF(test_NSMethodSignature),
     FUNC_DEF(test_NSInvocation),
@@ -9245,6 +9420,9 @@ struct {
     FUNC_DEF(test_NSNotificationCenter_addObserver_nilName_withObject),
     FUNC_DEF(test_NSNotificationCenter_addObserver_nilName_removeObserver),
     FUNC_DEF(test_performSelectorOnMainThread_mainThreadDeferred),
+    FUNC_DEF(test_main_thread_playback),
+    FUNC_DEF(test_movie_view_ownership),
+    FUNC_DEF(test_movie_stop_notification),
     FUNC_DEF(test_dispatch_main_queue_async),
     FUNC_DEF(test_dispatch_objc_ownership),
     FUNC_DEF(test_run_loop_block_modes),
@@ -9265,6 +9443,7 @@ struct {
     FUNC_DEF(test_GLKViewController_render_loop),
     FUNC_DEF(test_NSLock_deadlines),
     FUNC_DEF(test_UIApplication_canOpenURL_own_registered_scheme),
+    FUNC_DEF(test_NSFileManager_sharedLifetime),
     FUNC_DEF(test_NSBundle_subbundleCacheRetainsAutoreleasedBundle),
     FUNC_DEF(test_NSBundle_resource_subdirectory),
     FUNC_DEF(test_dlsym_executable_exports),
@@ -9274,6 +9453,7 @@ struct {
     FUNC_DEF(test_view_backing_layer),
     FUNC_DEF(test_UIImage_imageNamed_missing_returns_nil),
     FUNC_DEF(test_CFStream_socket_pair_open_fails),
+    FUNC_DEF(test_UIImage_failedInitialization),
     FUNC_DEF(test_NSManagedObject_attribute_accessors),
     FUNC_DEF(test_objc_dynamic_class_pair),
     FUNC_DEF(test_UIViewController_nib_name_selection),
@@ -9311,6 +9491,7 @@ struct {
     FUNC_DEF(test_UIApplication_headless_orientation_and_idle_timer),
     FUNC_DEF(test_UIDevice_orientation_notifications),
     FUNC_DEF(test_UIWindow_manual_orientation_lock),
+    FUNC_DEF(test_AudioQueue_buffer_capacities),
     FUNC_DEF(test_AudioFileStream_wave_pcm_and_openal_static_buffer),
 };
 
@@ -10093,6 +10274,57 @@ struct TestAudioStreamBasicDescription {
   uint32_t mBitsPerChannel;
   uint32_t mReserved;
 };
+
+struct TestAQBuffer {
+  uint32_t capacity;
+  uint8_t *bytes;
+  uint32_t size;
+  void *user;
+  uint32_t packetCapacity;
+  void *packets;
+  uint32_t packetCount;
+};
+
+static void test_aq_callback(void *user, void *queue, struct TestAQBuffer *b) {}
+
+extern int32_t AudioQueueNewOutput(
+    const struct TestAudioStreamBasicDescription *,
+    void (*)(void *, void *, struct TestAQBuffer *), void *, void *, void *,
+    uint32_t, void **);
+extern int32_t AudioQueueAllocateBuffer(void *, uint32_t, struct TestAQBuffer **);
+extern int32_t AudioQueueAllocateBufferWithPacketDescriptions(
+    void *, uint32_t, uint32_t, struct TestAQBuffer **);
+extern int32_t AudioQueueFreeBuffer(void *, struct TestAQBuffer *);
+extern int32_t AudioQueueDispose(void *, bool);
+
+int test_AudioQueue_buffer_capacities(void) {
+  struct TestAudioStreamBasicDescription fmt = {
+      44100, 0x6c70636d, 12, 4, 1, 4, 2, 16, 0};
+  void *queue = NULL;
+  if (AudioQueueNewOutput(&fmt, test_aq_callback, NULL, NULL, NULL, 0, &queue))
+    return -1;
+  const uint32_t size = 17 * 1024 * 1024;
+  struct TestAQBuffer *buffer = NULL;
+  int result = 0;
+  if (AudioQueueAllocateBuffer(queue, size, &buffer) || !buffer ||
+      buffer->capacity != size || !buffer->bytes || buffer->size ||
+      buffer->packetCapacity || buffer->packets || buffer->packetCount) {
+    result = -2;
+  } else {
+    buffer->bytes[size - 1] = 0x7f;
+    if (AudioQueueFreeBuffer(queue, buffer))
+      result = -3;
+  }
+  if (!AudioQueueAllocateBufferWithPacketDescriptions(queue, 8, UINT32_MAX,
+                                                      &buffer) || buffer)
+    result = -4;
+  if (AudioQueueAllocateBufferWithPacketDescriptions(queue, 64, 3, &buffer) ||
+      !buffer || !buffer->packets || buffer->packetCapacity != 3 ||
+      buffer->packetCount || buffer->size)
+    result = -5;
+  AudioQueueDispose(queue, true);
+  return result;
+}
 
 struct TestAFSProbe {
   struct TestAudioStreamBasicDescription format;
