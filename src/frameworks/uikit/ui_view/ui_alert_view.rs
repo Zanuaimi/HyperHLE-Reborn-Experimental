@@ -51,7 +51,7 @@ pub struct UIAlertViewHostObject {
     /// retain taken in `-show` until dismissal.
     retained_by_host: bool,
     /// `-isHidden` / `-setHidden:`. The alert is not a real view, so this is
-    /// only stored, and forwarded to the text-input panel when one exists.
+    /// only stored, and forwarded to the host panel when one exists.
     hidden: bool,
     /// `-alpha` / `-setAlpha:`, clamped to 0.0..=1.0 like `UIView`.
     alpha: CGFloat,
@@ -586,7 +586,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     log_dbg!("UIAlertView removeFromSuperview: ignored");
 }
 
-// hidden / alpha — stored, and forwarded to the text-input panel if it exists.
+// hidden / alpha — stored, and forwarded to the host panel if it exists.
 - (bool)isHidden {
     env.objc.borrow::<UIAlertViewHostObject>(this).hidden
 }
@@ -623,12 +623,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 // UIAlertView inherits from UIView in real iOS.  We can't structurally
-// derive from UIView here (SDL2 dialog), so we stub the selectors that
-// guest apps actually invoke on alert views.
+// derive from UIView here (the host panel is a separate view), so we stub
+// the selectors that guest apps actually invoke on alert views.
 - (())setTransform:(CGAffineTransform)_transform {
-    // UIAlertView in touchHLE is rendered via SDL2 system dialog,
-    // so geometric transforms are not applicable.
-    log_dbg!("UIAlertView setTransform: ignored (SDL2 dialog)");
+    // The host panel owns the alert's geometry; transforms on the alert
+    // object itself are not applied.
+    log_dbg!("UIAlertView setTransform: ignored (host panel)");
 }
 
 - (id)viewWithTag:(NSInteger)tag {
@@ -641,9 +641,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (CGSize)sizeThatFits:(CGSize)size {
-    // В iOS этот метод возвращает оптимальный размер на основе содержимого.
-    // Так как touchHLE выводит SDL2-диалог, размер контролируется самой ОС,
-    // поэтому мы пробрасываем текущий запрошенный размер дальше.
+    // The host panel chooses its own size; pass the requested size through.
     size
 }
 
@@ -688,11 +686,12 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // Content-less alerts are transient placeholders some apps (notably
     // Outfit7 titles) dismiss programmatically once background work finishes.
-    // Dismiss them immediately so they cannot cover the app.
-    if raw_title.trim().is_empty() && raw_message.trim().is_empty() {
+    // Dismiss them immediately so they cannot cover the app. A text-input
+    // alert is never a placeholder, even when its title and message are empty.
+    if text_field == nil && raw_title.trim().is_empty() && raw_message.trim().is_empty() {
         log!(
             "UIAlertView show: empty title and message; \
-             skipping alert panel and dismissing asynchronously"
+             skipping alert panel and dismissing"
         );
         let dismiss_index = if cancel_index >= 0 { cancel_index } else { 0 };
         let _: () = msg![env; this dismissWithClickedButtonIndex:dismiss_index animated:false];
@@ -707,6 +706,12 @@ pub const CLASSES: ClassExports = objc_classes! {
             ns_string::to_rust_string(env, btn).into_owned()
         } else { format!("Button {}", i) });
     }
+
+    // Retain before presenting: view/responder callbacks can dismiss the alert
+    // while `show` is still running, and the host retain must already exist
+    // for that dismissal to balance it.
+    retain(env, this);
+    env.objc.borrow_mut::<UIAlertViewHostObject>(this).retained_by_host = true;
 
     // Present the alert as an in-engine panel instead of a blocking SDL
     // dialog: real iOS `-[UIAlertView show]` returns immediately and keeps
@@ -746,9 +751,6 @@ pub const CLASSES: ClassExports = objc_classes! {
             env.framework_state.uikit.ui_alert_view.active_text_alert = None;
         }
     }
-
-    retain(env, this);
-    env.objc.borrow_mut::<UIAlertViewHostObject>(this).retained_by_host = true;
 }
 
 - (())_touchHLE_alertButtonTapped:(id)sender {

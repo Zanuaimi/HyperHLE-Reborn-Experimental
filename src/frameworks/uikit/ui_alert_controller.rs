@@ -399,7 +399,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     if panel != nil {
         remove_alert_panel(env, panel);
     }
-    env.objc.borrow_mut::<UIAlertControllerHostObject>(this).panel_actions.clear();
+    {
+        let host = env.objc.borrow_mut::<UIAlertControllerHostObject>(this);
+        host.panel_actions.clear();
+        host.presented = false;
+    }
     msg_super![env; this viewWillDisappear:animated]
 }
 

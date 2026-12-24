@@ -364,6 +364,32 @@ int test_UITextField_return_in_alert(void) {
   return result;
 }
 
+// A text-input alert is not a content-less placeholder even when its title
+// and message are empty; it must still be presented.
+int test_UIAlertView_text_field_with_empty_title_message(void) {
+  NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+  UIAlertView *alert = [[UIAlertView alloc]
+      initWithTitle:@""
+            message:@""
+           delegate:nil
+  cancelButtonTitle:@"Cancel"
+  otherButtonTitles:@"Save", nil];
+  UITextField *field = [[UITextField alloc]
+      initWithFrame:(CGRect){{0, 0}, {200, 30}}];
+  [alert addSubview:field];
+  [alert show];
+  int result = 0;
+  if (![alert isVisible] || ![field isEditing])
+    result = -1;
+  [alert dismissWithClickedButtonIndex:1 animated:NO];
+  if (result == 0 && ([alert isVisible] || [field isEditing]))
+    result = -2;
+  [alert release];
+  [field release];
+  [pool drain];
+  return result;
+}
+
 @interface ContentAlertDelegate : NSObject {
 @public
   NSInteger clickedCount;
@@ -9385,6 +9411,7 @@ struct {
     FUNC_DEF(test_UIApplication_subclass_storage),
     FUNC_DEF(test_AVPlayerItem_preparation),
     FUNC_DEF(test_UITextField_return_in_alert),
+    FUNC_DEF(test_UIAlertView_text_field_with_empty_title_message),
     FUNC_DEF(test_UIAlertView_show_is_nonblocking),
     FUNC_DEF(test_c_locale_codecs_and_collation),
     FUNC_DEF(test_time_format_buffer_limits),
