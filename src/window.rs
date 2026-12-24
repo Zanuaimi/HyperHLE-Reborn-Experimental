@@ -1246,7 +1246,10 @@ fn prepare_android_gl_context_for_resume(window: &sdl2::video::Window) {
     } else {
         Some(raw_context)
     };
-    let rebound = rebind_current_context(current, |context| unsafe {
+    let Some(current) = current else {
+        return;
+    };
+    let rebound = rebind_current_context(Some(current), |context| unsafe {
         sdl2::sys::SDL_GL_MakeCurrent(raw_window, context.unwrap_or(null_mut())) == 0
     });
     if rebound {
@@ -4736,6 +4739,17 @@ mod android_gl_context_rebind_tests {
         });
         assert!(!ok);
         assert_eq!(calls, vec![None, Some(7), None]);
+    }
+
+    #[test]
+    fn clear_failure_stops_before_binding_context() {
+        let mut calls = Vec::new();
+        let ok = rebind_current_context(Some(7u32), |context| {
+            calls.push(context);
+            context.is_some()
+        });
+        assert!(!ok);
+        assert_eq!(calls, vec![None]);
     }
 
     #[test]
