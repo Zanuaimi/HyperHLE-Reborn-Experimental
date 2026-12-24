@@ -387,9 +387,13 @@ pub struct Options {
     pub corruption: CorruptionOptions,
     pub direct_memory_access: bool,
     /// Bind through lazy-symbol data pointers without changing instructions.
-    /// Needed by engines that hash their executable code during startup.
+    /// Needed by engines that hash their executable code during startup, but
+    /// some other games break with it, so it is disabled by default and
+    /// enabled per app in the bundled options.
     pub preserve_dyld_stubs: bool,
-    /// Resolve mapped image addresses for dladdr().
+    /// Enable the real `dladdr()` implementation instead of the failure stub.
+    /// Some legacy games hang during startup when images and symbols are
+    /// resolved, so it is disabled by default and enabled per app.
     pub dladdr: bool,
     /// Enable all log_dbg! messages, including in release builds.
     pub debug_log: bool,
@@ -669,8 +673,8 @@ impl Default for Options {
             gles2_compat: false,
             corruption: CorruptionOptions::default(),
             direct_memory_access: true,
-            preserve_dyld_stubs: true,
-            dladdr: true,
+            preserve_dyld_stubs: false,
+            dladdr: false,
             debug_log: false,
             log_filter: crate::log::LogFilter::Default,
             linux_arm_syscalls: false,
@@ -1466,6 +1470,23 @@ mod option_parsing_tests {
         assert!(!options.zero_memory_on_alloc);
         assert!(options.parse_argument("--zero-memory-on-alloc").unwrap());
         assert!(options.zero_memory_on_alloc);
+    }
+
+    #[test]
+    fn risky_dyld_and_dladdr_fixes_are_opt_in() {
+        let mut options = Options::default();
+        assert!(!options.preserve_dyld_stubs);
+        assert!(!options.dladdr);
+
+        assert!(options.parse_argument("--preserve-dyld-stubs").unwrap());
+        assert!(options.preserve_dyld_stubs);
+        assert!(options.parse_argument("--no-preserve-dyld-stubs").unwrap());
+        assert!(!options.preserve_dyld_stubs);
+
+        assert!(options.parse_argument("--dladdr").unwrap());
+        assert!(options.dladdr);
+        assert!(options.parse_argument("--no-dladdr").unwrap());
+        assert!(!options.dladdr);
     }
 
     #[test]

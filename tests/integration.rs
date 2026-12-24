@@ -431,8 +431,9 @@ fn test_app() -> Result<(), Box<dyn Error>> {
         "TestApp",
         &extra_compile_args,
         // The Core Text tests exercise the opt-in (`--fix-text`) font
-        // registration, descriptor matching and em-based metrics.
-        &["--game-center-authenticated", "--fix-text"],
+        // registration, descriptor matching and em-based metrics, and the
+        // dladdr tests need the real opt-in resolver.
+        &["--game-center-authenticated", "--fix-text", "--dladdr"],
     )?;
     // Reuse the CI-built binary with both initial status-bar states. Each
     // process enters UIApplicationMain, checks geometry during subclass init,

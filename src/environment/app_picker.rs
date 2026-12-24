@@ -7750,14 +7750,14 @@ fn setup_settings(
     let fix_rows = vec![
         SettingsRow::Toggle(
             "Preserve DYLD stubs",
-            "Keeps the app's own linker stubs.\nPros: needed by engines that checksum their code (Earn to Die).\nCons: other games can break.\nConflicts with: none known.",
+            "Keeps the app's own linker stubs.\nPros: needed by engines that checksum their code (Earn to Die).\nCons: other games can break; leave off unless an app needs it.\nConflicts with: none known.",
             "preserveDYLDStubs:",
             picker_settings.preserve_dyld_stubs.unwrap_or(false),
             true,
         ),
         SettingsRow::Toggle(
             "Enable dladdr()",
-            "Answers dladdr() for real instead of failing.\nPros: helps old games that hang resolving their own images.\nCons: no app enables it by default.\nConflicts with: none known.",
+            "Answers dladdr() for real instead of failing.\nPros: needed by apps that resolve their own images (Earn to Die, Shadow Fight).\nCons: resolving images and symbols can hang some legacy titles at startup.\nConflicts with: none known.",
             "dladdr:",
             picker_settings.dladdr.unwrap_or(false),
             true,
@@ -10873,6 +10873,9 @@ mod manual_settings_tests {
         assert_eq!(defaults.orientation, None);
         assert!(!defaults.fullscreen);
         assert_eq!(defaults.renderer_mode, RendererMode::NativeGles);
+        assert_eq!(defaults.preserve_dyld_stubs, None);
+        assert_eq!(defaults.dladdr, None);
+        assert_eq!(defaults.zero_memory_on_alloc, Some(true));
     }
 
     #[test]
@@ -10898,6 +10901,9 @@ mod manual_settings_tests {
         assert!(!default_args
             .iter()
             .any(|arg| arg.starts_with("--fps-limit=")));
+        assert!(!default_args
+            .iter()
+            .any(|arg| arg == "--preserve-dyld-stubs" || arg == "--dladdr"));
         assert_eq!(
             manual_value_text(&settings, MANUAL_X_TILT_OFFSET).as_deref(),
             Some("App default")
