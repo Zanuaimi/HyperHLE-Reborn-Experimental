@@ -44,7 +44,7 @@ fn task_threads(
     // The scheduler keeps exited threads for joins. Their stacks may
     // already be freed, so a collector must never see them in this list.
     // https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/man/task_threads.html
-    let count = env.threads.iter().filter(|thread| thread.active).count() as GuestUSize;
+    let count = env.threads.iter().filter(|thread| thread.is_alive()).count() as GuestUSize;
     let result = vm_allocate(
         env,
         task,
@@ -61,7 +61,7 @@ fn task_threads(
     let array = env.mem.read(thread_list);
     let mut index: GuestUSize = 0;
     for (id, thread) in env.threads.iter().enumerate() {
-        if thread.active {
+        if thread.is_alive() {
             let name = env.libc_state.mach_ports.copy_thread_port(id);
             env.mem.write(array + index, name);
             index += 1;

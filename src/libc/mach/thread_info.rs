@@ -312,7 +312,7 @@ const MACH_EXCEPTION_CODES: exception_behavior_t = 0x8000_0000;
 pub(super) fn live_thread_id(env: &Environment, port: thread_inspect_t) -> Option<usize> {
     let id =
         crate::libc::pthread::thread::thread_id_from_mach_thread_port(port, env.threads.len())?;
-    env.threads[id].active.then_some(id)
+    env.threads[id].is_alive().then_some(id)
 }
 
 /// `kern_return_t thread_set_exception_ports(thread_act_t, exception_mask_t,
