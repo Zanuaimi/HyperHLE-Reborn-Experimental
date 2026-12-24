@@ -612,6 +612,41 @@ int test_UINib_visible_windows_become_key(void) {
 - (instancetype)initWithBarButtonSystemItem:(NSInteger)item target:(id)target action:(SEL)action;
 @end
 
+@interface UIView (AutoresizingTest)
+- (void)setAutoresizingMask:(NSUInteger)mask;
+- (void)setNeedsLayout;
+- (void)layoutIfNeeded;
+@end
+
+// https://developer.apple.com/documentation/uikit/uiview/autoresizingmask-swift.property
+int test_UIView_flexible_margins(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  UIView *parent = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 300, 300)];
+  UIView *child = [[UIView alloc] initWithFrame:CGRectMake(40, 160, 100, 100)];
+  [child setAutoresizingMask:1 | 4 | 8 | 32];
+  [parent addSubview:child];
+  [parent setNeedsLayout];
+  [parent layoutIfNeeded];
+  int result = 0;
+  CGRect frame = [child frame];
+  if (frame.origin.x != 40 || frame.origin.y != 160)
+    result = -1;
+  [parent setBounds:CGRectMake(0, 0, 400, 400)];
+  [parent layoutIfNeeded];
+  [parent setNeedsLayout];
+  [parent layoutIfNeeded];
+  frame = [child frame];
+  if (frame.origin.x != 60 || frame.origin.y != 240 ||
+      frame.size.width != 100 || frame.size.height != 100)
+    result = -2;
+  if ([parent hitTest:CGPointMake(70, 250) withEvent:nil] != child)
+    result = -3;
+  [child release];
+  [parent release];
+  [pool release];
+  return result;
+}
+
 @interface UIView (NavigationLayoutTest)
 - (UIView *)superview;
 @end
@@ -9113,6 +9148,8 @@ int test_munmap_rounded_tail(void);
 int test_munmap_split_mapping(void);
 int test_sys_icache_invalidate(void);
 int test_vm_remap_fixed_code_page(void);
+int test_vm_map_memory_entry(void);
+int test_mach_thread_list(void);
 int test_NSUserDefaults_persistentDomain(void);
 int test_NSData_base64EncodedStringWithOptions(void);
 int test_NSPropertyListSerialization_write(void);
@@ -9124,6 +9161,9 @@ int test_UIDevice_orientation_notifications(void);
 int test_UIWindow_manual_orientation_lock(void);
 int test_AudioQueue_buffer_capacities(void);
 int test_AudioFileStream_wave_pcm_and_openal_static_buffer(void);
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+int test_OpenAL_source_bank_and_stream(void);
+#endif
 int test_NSManagedObject_attribute_accessors(void);
 // clang-format on
 
@@ -9228,6 +9268,104 @@ int test_munmap_split_mapping(void) {
       result = 6;
     munmap(remapped, 2 * page);
   }
+  return result;
+}
+
+@interface NSArray (SharedDomainsTest)
+- (BOOL)containsObject:(id)object;
+@end
+
+@interface NSUserDefaults (SharedDomainsTest)
++ (void)resetStandardUserDefaults;
+- (instancetype)initWithSuiteName:(NSString *)name;
+- (void)addSuiteNamed:(NSString *)name;
+- (void)removeSuiteNamed:(NSString *)name;
+- (void)removePersistentDomainForName:(NSString *)name;
+- (void)setPersistentDomain:(NSDictionary *)values forName:(NSString *)name;
+- (void)setVolatileDomain:(NSDictionary *)values forName:(NSString *)name;
+- (NSDictionary *)volatileDomainForName:(NSString *)name;
+- (void)removeVolatileDomainForName:(NSString *)name;
+- (NSArray *)volatileDomainNames;
+- (NSDictionary *)dictionaryRepresentation;
+- (void)setInteger:(NSInteger)value forKey:(NSString *)key;
+- (NSInteger)integerForKey:(NSString *)key;
+- (id)dataForKey:(NSString *)key;
+@end
+
+// A native front end and a game engine can create independent defaults
+// objects. In-process visibility must not depend on a disk flush.
+// https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/UserDefaults/AboutPreferenceDomains/AboutPreferenceDomains.html
+// https://github.com/apple-oss-distributions/CF/blob/main/CFApplicationPreferences.c
+// https://github.com/swiftlang/swift-corelibs-foundation/blob/main/Sources/Foundation/UserDefaults.swift
+// https://github.com/touchHLE/touchHLE/blob/trunk/src/frameworks/foundation/ns_user_defaults.rs
+// https://developer.apple.com/documentation/foundation/userdefaults/addsuite(named:)
+// https://developer.apple.com/documentation/foundation/userdefaults/volatiledomainnames
+int test_NSUserDefaults_shared_domains(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  NSString *key = @"TestAppSharedSetting";
+  NSString *suite = @"org.touchhle.TestApp.SharedSuite";
+  NSUserDefaults *reader = [NSUserDefaults new];
+  NSUserDefaults *writer = [NSUserDefaults new];
+  [writer registerDefaults:@{key : @"12"}];
+  [writer setInteger:53 forKey:key];
+  [writer release];
+  int result = 0;
+  if ([reader integerForKey:key] != 53 || [reader dataForKey:key] != nil)
+    result = -1;
+  NSUserDefaults *later = [NSUserDefaults new];
+  if ([later integerForKey:key] != 53 ||
+      [[NSUserDefaults standardUserDefaults] integerForKey:key] != 53)
+    result = -2;
+  [NSUserDefaults resetStandardUserDefaults];
+  if ([[NSUserDefaults standardUserDefaults] integerForKey:key] != 53)
+    result = -3;
+  NSUserDefaults *other = [[NSUserDefaults alloc] initWithSuiteName:suite];
+  [other setInteger:77 forKey:key];
+  [other setInteger:42 forKey:@"OldSetting"];
+  [later addSuiteNamed:suite];
+  if ([later integerForKey:key] != 53)
+    result = -4;
+  [reader removeObjectForKey:key];
+  if ([later integerForKey:key] != 77 || [reader integerForKey:key] != 12)
+    result = -5;
+  [reader setPersistentDomain:@{key : @"88"} forName:suite];
+  if ([other integerForKey:key] != 88 || [later integerForKey:key] != 88 ||
+      [other objectForKey:@"OldSetting"])
+    result = -6;
+  NSString *second = @"org.touchhle.TestApp.SecondSuite";
+  [reader setPersistentDomain:@{key : @"99"} forName:second];
+  [later addSuiteNamed:second];
+  if ([later integerForKey:key] != 88 ||
+      ![[[later dictionaryRepresentation] objectForKey:key] isEqual:@"88"])
+    result = -7;
+  [later removeSuiteNamed:suite];
+  if ([later integerForKey:key] != 99 || [other integerForKey:key] != 88)
+    result = -8;
+  [later removeSuiteNamed:second];
+  [reader removePersistentDomainForName:second];
+  [reader removePersistentDomainForName:suite];
+  if ([other integerForKey:key] != 12 || [later integerForKey:key] != 12)
+    result = -9;
+
+  NSString *args = @"NSArgumentDomain";
+  [reader setInteger:53 forKey:key];
+  [reader setVolatileDomain:@{key : @"7"} forName:args];
+  if ([reader integerForKey:key] != 7 || [later integerForKey:key] != 53 ||
+      ![[reader volatileDomainNames] containsObject:args] ||
+      ![[[reader dictionaryRepresentation] objectForKey:key] isEqual:@"7"])
+    result = -10;
+  [reader setVolatileDomain:@{@"Other" : @"5"} forName:args];
+  if ([reader integerForKey:key] != 53 || [later volatileDomainForName:args] ||
+      ![[[reader volatileDomainForName:args] objectForKey:@"Other"] isEqual:@"5"])
+    result = -11;
+  [reader removeVolatileDomainForName:args];
+  if ([reader volatileDomainForName:args] || [[reader volatileDomainNames] containsObject:args])
+    result = -12;
+  [reader removeObjectForKey:key];
+  [reader release];
+  [later release];
+  [other release];
+  [pool drain];
   return result;
 }
 
@@ -9547,6 +9685,7 @@ struct {
     FUNC_DEF(test_NSManagedObject_attribute_accessors),
     FUNC_DEF(test_objc_dynamic_class_pair),
     FUNC_DEF(test_UIViewController_nib_name_selection),
+    FUNC_DEF(test_UIView_flexible_margins),
     FUNC_DEF(test_UINavigationController_modal_layout),
     FUNC_DEF(test_UINib_top_level_objects_exclude_proxies),
     FUNC_DEF(test_UINib_visible_windows_become_key),
@@ -9573,7 +9712,10 @@ struct {
     FUNC_DEF(test_munmap_split_mapping),
     FUNC_DEF(test_sys_icache_invalidate),
     FUNC_DEF(test_vm_remap_fixed_code_page),
+    FUNC_DEF(test_vm_map_memory_entry),
+    FUNC_DEF(test_mach_thread_list),
     FUNC_DEF(test_NSUserDefaults_persistentDomain),
+    FUNC_DEF(test_NSUserDefaults_shared_domains),
     FUNC_DEF(test_libxml_xpath_public_structs),
     FUNC_DEF(test_libxml_xpath_scalar_layouts),
     FUNC_DEF(test_libxml_xpath_document_and_namespace_nodes),
@@ -9583,6 +9725,9 @@ struct {
     FUNC_DEF(test_UIWindow_manual_orientation_lock),
     FUNC_DEF(test_AudioQueue_buffer_capacities),
     FUNC_DEF(test_AudioFileStream_wave_pcm_and_openal_static_buffer),
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+    FUNC_DEF(test_OpenAL_source_bank_and_stream),
+#endif
 };
 
 // The dispatch tests that used to live here are gone with the revert of
@@ -10351,6 +10496,150 @@ extern void *alcGetProcAddress(void *device, const char *funcname);
 extern void alGenBuffers(int32_t n, uint32_t *buffers);
 extern void alDeleteBuffers(int32_t n, const uint32_t *buffers);
 extern void alGetBufferi(uint32_t bid, int32_t param, int32_t *value);
+extern void alcGetIntegerv(void *, int32_t, int32_t, int32_t *);
+extern int32_t alcGetError(void *);
+extern void alGenSources(int32_t, uint32_t *);
+extern void alDeleteSources(int32_t, const uint32_t *);
+extern void alBufferData(uint32_t, int32_t, const void *, int32_t, int32_t);
+extern void alSourceQueueBuffers(uint32_t, int32_t, const uint32_t *);
+extern void alGetSourcei(uint32_t, int32_t, int32_t *);
+extern void alSourcePlay(uint32_t);
+extern void alSourcePause(uint32_t);
+extern void alSourceStop(uint32_t);
+extern int32_t alGetError(void);
+
+// Apple's alGenSources limits each request separately. Priming a stream
+// must preserve the source state until the caller explicitly starts it.
+// https://github.com/apple-oss-distributions/OpenAL/blob/main/Source/OpenAL/oalImp.cpp#L2045-L2060
+// https://developer.apple.com/library/archive/technotes/tn2199/_index.html
+// https://www.openal.org/documentation/openal-1.1-specification.pdf
+int test_OpenAL_source_bank_and_stream(void) {
+  enum {
+    ALC_ATTRIBUTES_SIZE = 0x1002, ALC_ALL_ATTRIBUTES = 0x1003,
+    ALC_MONO_SOURCES = 0x1010, AL_FORMAT_MONO16 = 0x1101,
+    AL_SOURCE_STATE = 0x1010, AL_INITIAL = 0x1011, AL_PAUSED = 0x1013,
+    AL_STOPPED = 0x1014, AL_BUFFERS_QUEUED = 0x1015,
+    AL_INVALID_NAME = 0xa001, AL_INVALID_VALUE = 0xa003
+  };
+  void *device = alcOpenDevice(NULL);
+  if (!device)
+    return -1;
+  (void)alcGetError(device);
+  if (alGetError() || alcGetError(device)) {
+    alcCloseDevice(device);
+    return -9;
+  }
+  void *context = alcCreateContext(device, NULL);
+  if (!context || !alcMakeContextCurrent(context)) {
+    if (context)
+      alcDestroyContext(context);
+    alcCloseDevice(device);
+    return -2;
+  }
+
+  int result = 0;
+  int32_t attrs[256] = {0, -1}, mono = 0;
+  alcGetIntegerv(device, ALC_ATTRIBUTES_SIZE, 2, attrs);
+  int32_t count = attrs[0];
+  if (count < 3 || count > 64 || count % 2 != 1 || attrs[1] != -1) {
+    result = -3;
+    goto cleanup;
+  }
+  memset(attrs, 0xff, sizeof(attrs));
+  alcGetIntegerv(device, ALC_ALL_ATTRIBUTES, count + 1, attrs);
+  for (int i = 0; i < count - 1; i += 2)
+    if (attrs[i] == ALC_MONO_SOURCES)
+      mono = attrs[i + 1];
+  if (mono < 257 || attrs[count - 1] != 0 || attrs[count] != -1) {
+    result = -4;
+    goto cleanup;
+  }
+
+  // The next context on this device must inherit a larger capacity.
+  int32_t request[] = {ALC_MONO_SOURCES, 2048, 0};
+  void *large = alcCreateContext(device, request);
+  void *shared = alcCreateContext(device, NULL);
+  alcGetIntegerv(device, ALC_MONO_SOURCES, 1, &mono);
+  if (!large || !shared || mono < 2048)
+    result = -10;
+  if (shared)
+    alcDestroyContext(shared);
+  if (large)
+    alcDestroyContext(large);
+  if (result)
+    goto cleanup;
+
+  uint32_t bank[1025] = {0}, stream = 0, buffer = 0;
+  alGenSources(0, NULL);
+  alGenBuffers(0, NULL);
+  if (alGetError()) {
+    result = -11;
+    goto cleanup;
+  }
+  alGenSources(257, bank);
+  if (alGetError() != AL_INVALID_VALUE || bank[0] || bank[256]) {
+    result = -12;
+    goto cleanup;
+  }
+  alGenBuffers(1025, bank);
+  if (alGetError() != AL_INVALID_VALUE || bank[0] || bank[1024]) {
+    result = -13;
+    goto cleanup;
+  }
+  // Host and emulated errors share the first-error-until-read rule.
+  int32_t state = 0, queued = 0;
+  alGenSources(-1, bank);
+  alGetSourcei(0, AL_SOURCE_STATE, &state);
+  if (alGetError() != AL_INVALID_VALUE || alGetError()) {
+    result = -14;
+    goto cleanup;
+  }
+  alGetSourcei(0, AL_SOURCE_STATE, &state);
+  alGenBuffers(1, NULL);
+  if (alGetError() != AL_INVALID_NAME || alGetError()) {
+    result = -15;
+    goto cleanup;
+  }
+  alGenSources(1, NULL);
+  if (alGetError() != AL_INVALID_VALUE) {
+    result = -16;
+    goto cleanup;
+  }
+
+  alGenSources(256, bank);
+  alGenSources(1, &stream);
+  if (alGetError() || !stream) {
+    result = -5;
+    goto cleanup;
+  }
+  static const int16_t pcm[16000] = {0};
+  alGenBuffers(1, &buffer);
+  alBufferData(buffer, AL_FORMAT_MONO16, pcm, sizeof(pcm), 8000);
+  alSourceQueueBuffers(stream, 1, &buffer);
+  alGetSourcei(stream, AL_SOURCE_STATE, &state);
+  alGetSourcei(stream, AL_BUFFERS_QUEUED, &queued);
+  if (alGetError() || state != AL_INITIAL || queued != 1)
+    result = -6;
+  alSourcePlay(stream);
+  alSourcePause(stream);
+  alSourceQueueBuffers(stream, 1, &buffer);
+  alGetSourcei(stream, AL_SOURCE_STATE, &state);
+  if (alGetError() || state != AL_PAUSED)
+    result = -7;
+  alSourceStop(stream);
+  alSourceQueueBuffers(stream, 1, &buffer);
+  alGetSourcei(stream, AL_SOURCE_STATE, &state);
+  if (alGetError() || state != AL_STOPPED)
+    result = -8;
+  alDeleteSources(1, &stream);
+  alDeleteSources(256, bank);
+  alDeleteBuffers(1, &buffer);
+cleanup:
+  alcMakeContextCurrent(NULL);
+  alcDestroyContext(context);
+  alcCloseDevice(device);
+  return result;
+}
 #endif
 
 struct TestAudioStreamBasicDescription {
