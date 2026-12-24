@@ -1153,11 +1153,10 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
                 // off, etc.). Per Apple's UIApplicationDelegate lifecycle
                 // docs, notify the app delegate so it can pause its game
                 // logic, save state, etc., but DO NOT terminate the process.
-                // On Android the SDL event pump will block on the resume
-                // semaphore once the activity finishes pausing, so the
-                // emulator will pause naturally and resume when the user
-                // returns; only `AppWillTerminate` (Android `onDestroy`) is
-                // treated as a real shutdown.
+                // Android runs SDL in non-blocking pause mode, so event
+                // polling stays active and can receive the foreground events
+                // when the user returns; only `AppWillTerminate` (Android
+                // `onDestroy`) is treated as a real shutdown.
                 // https://developer.apple.com/documentation/uikit/uiapplicationdelegate/applicationwillresignactive(_:)
                 log_dbg!("Handling app-will-resign-active event.");
                 ui_application::handle_will_resign_active(env);

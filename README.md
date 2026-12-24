@@ -45,6 +45,7 @@ Each of these settings used to be a command-line flag or an entry in a hand-edit
 - **Texture crop rectangles** (`GL_TEXTURE_CROP_RECT_OES`, which the `DrawTex*OES` calls read) are accepted without an environment flag, and PVRTC allocations validate their dimensions instead of trusting the caller.
 - **Attribute and error plumbing.** `glVertexAttrib*fv` reads every component it was asked for instead of just the first, and driver errors survive the emulator's own validation calls.
 - **ANGLE fails gracefully.** Desktop-GL backends are skipped when ANGLE can translate, context creation reports every backend it tried instead of panicking, a compatibility profile is retried, and a missing context leaves EAGL returning nil.
+- **Android resume stays drawn.** SDL destroys the EGL surface when HyperHLE is sent to the background and creates a new one on return; the current GL context is explicitly rebound to that surface so games no longer come back to a black screen with working audio.
 
 ### UIKit and Core Animation
 
