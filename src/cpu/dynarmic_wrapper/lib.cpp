@@ -164,15 +164,64 @@ private:
     return value;
   }
 
-  bool PreCodeReadHook(bool, VAddr, Dynarmic::A32::IREmitter &ir) override {
+  bool PreCodeReadHook(bool thumb, VAddr pc,
+                       Dynarmic::A32::IREmitter &ir) override {
     // Dynarmic normally translates up to the next control transfer. A run of
     // zero halfwords is valid Thumb (LSLS r0, r0, #0) and can span megabytes.
     // End the block at an instruction boundary so IR memory and the latency
     // of checking the emulated thread's tick budget stay bounded.
-    if (ir.block.CycleCount() < 256) {
+    if (ir.block.CycleCount() >= 256) {
+      ir.SetTerm(Dynarmic::IR::Term::LinkBlock{ir.current_location});
+      return false;
+    }
+    if (thumb) {
       return true;
     }
-    ir.SetTerm(Dynarmic::IR::Term::LinkBlock{ir.current_location});
+
+    // Dynarmic delegates privileged A32 instructions to an interpreter.
+    // Its arm64 backend asserts while compiling that terminal, before any
+    // interpreter callback. Implement their user-mode behaviour here.
+    // https://github.com/KlugKlugTG/dynarmic/blob/03aaaecf7f90789fe2418ac34444e623bfa4f5c2/src/dynarmic/frontend/A32/decoder/arm.inc
+    // https://github.com/qemu/qemu/blob/master/target/arm/tcg/translate.c
+    const auto instruction = MemoryReadCode(pc);
+    if (!instruction) {
+      return true; // Let Dynarmic raise the normal instruction fetch fault.
+    }
+    const auto op = *instruction;
+    const bool cps = (op & 0xfff1fe20) == 0xf1000000;
+    const bool rfe = (op & 0xfe50ffff) == 0xf8100a00;
+    // Block transfers with the S bit set include LDM/STM of the user
+    // register bank, exception return and SRS (unconditional encoding).
+    const bool privileged_transfer = (op & 0x0e400000) == 0x08400000;
+    if (!cps && !rfe && !privileged_transfer) {
+      return true;
+    }
+
+    // Start a fresh block so a preceding instruction's predicate cannot
+    // apply to this one, or vice versa.
+    if (ir.block.CycleCount() != 0) {
+      ir.SetTerm(Dynarmic::IR::Term::LinkBlock{ir.current_location});
+      return false;
+    }
+    const auto next = ir.current_location.AdvancePC(4);
+    ir.block.CycleCount() = 1;
+    if (cps) {
+      // CPS has no effect in user mode.
+      ir.SetTerm(Dynarmic::IR::Term::LinkBlock{next});
+    } else {
+      const auto cond = op >> 28;
+      if (cond < 0xe) {
+        ir.block.SetCondition(static_cast<Dynarmic::IR::Cond>(cond));
+        ir.block.SetConditionFailedLocation(next);
+        ir.block.ConditionFailedCycleCount() = 1;
+      }
+      ir.UpdateUpperLocationDescriptor();
+      ir.BranchWritePC(ir.Imm32(next.PC()));
+      ir.ExceptionRaised(Dynarmic::A32::Exception::UndefinedInstruction);
+      ir.SetTerm(Dynarmic::IR::Term::CheckHalt{
+          Dynarmic::IR::Term::ReturnToDispatch{}});
+    }
+    ir.current_location = next;
     return false;
   }
 
@@ -324,9 +373,14 @@ private:
   }
 
   void InterpreterFallback(std::uint32_t pc, size_t) override {
-    // Stop guest execution and report the unsupported instruction instead
-    // of aborting the emulator process.
+    // Backends with an interpreter callback stop at the unhandled opcode.
+    // Match Dynarmic's normal exception PC convention for the debugger, and
+    // keep the fallback distinct so the Rust side can report the exact PC
+    // rather than applying the generic undefined-instruction bypass.
     interpreter_fallback_pc = pc;
+    const bool thumb16 = (cpu->Cpsr() & 0x20) && MemoryRead16(pc) < 0xe800;
+    cpu->Regs()[15] = pc + (thumb16 ? 2 : 4);
+    last_exception_pc = pc;
     cpu->HaltExecution(HaltReasonInterpreterFallback);
   }
   void CallSVC(std::uint32_t svc) override {
@@ -593,14 +647,14 @@ public:
       res = -1;
     } else if (Dynarmic::Has(hr, Dynarmic::HaltReason::MemoryAbort)) {
       res = -2;
+    } else if (Dynarmic::Has(hr, HaltReasonInterpreterFallback)) {
+      res = -5;
     } else if (Dynarmic::Has(hr, HaltReasonUndefinedInstruction)) {
       res = -3;
     } else if (Dynarmic::Has(hr, HaltReasonBreakpoint)) {
       res = -4;
     } else if (Dynarmic::Has(hr, HaltReasonSvc)) {
       res = std::int32_t(env.halting_svc);
-    } else if (Dynarmic::Has(hr, HaltReasonInterpreterFallback)) {
-      res = -5;
     } else {
       printf("unhandled halt reason %u\n", unsigned(hr));
       abort();
