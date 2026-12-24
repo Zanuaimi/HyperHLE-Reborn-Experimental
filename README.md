@@ -48,6 +48,7 @@ Each of these settings used to be a command-line flag or an entry in a hand-edit
 
 ### UIKit and Core Animation
 
+- **Non-blocking alerts.** `UIAlertView` and `UIAlertController` draw in-emulator panels instead of pausing the app behind a native dialog. `-show` returns immediately and button actions arrive from touch handling, so games such as Epic Island no longer freeze after dismissing an error popup.
 - **Core Data persistence.** A real store with model parsing, relationships (to-one and to-many, inverse links, delete rules) and atomic saves. Apps that keep save games, settings or caches in Core Data now actually keep them; the old code was a stub.
 - **UITableView.** Taps reach the delegate (`willSelect` can veto, `didSelect` fires), with grouped section headers, the standard plain, Value1, Value2 and Subtitle cell styles, a cell reuse pool, accessory chevrons and checkmarks, multi-select, and scroll-to-row. Menu screens and settings lists respond to taps instead of ignoring them.
 - **UITextField.** Placeholders, border styles, per-state background images, accessory views and the full set of editing events, so text entry screens render and report editing.
