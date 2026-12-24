@@ -45,9 +45,11 @@ Each of these settings used to be a command-line flag or an entry in a hand-edit
 - **Texture crop rectangles** (`GL_TEXTURE_CROP_RECT_OES`, which the `DrawTex*OES` calls read) are accepted without an environment flag, and PVRTC allocations validate their dimensions instead of trusting the caller.
 - **Attribute and error plumbing.** `glVertexAttrib*fv` reads every component it was asked for instead of just the first, and driver errors survive the emulator's own validation calls.
 - **ANGLE fails gracefully.** Desktop-GL backends are skipped when ANGLE can translate, context creation reports every backend it tried instead of panicking, a compatibility profile is retried, and a missing context leaves EAGL returning nil.
+- **Android resume stays drawn.** SDL destroys the EGL surface when HyperHLE is sent to the background and creates a new one on return; the current GL context is explicitly rebound to that surface so games no longer come back to a black screen with working audio.
 
 ### UIKit and Core Animation
 
+- **Non-blocking alerts.** `UIAlertView` and `UIAlertController` draw in-emulator panels instead of pausing the app behind a native dialog. `-show` returns immediately and button actions arrive from touch handling, so games such as Epic Island no longer freeze after dismissing an error popup.
 - **Core Data persistence.** A real store with model parsing, relationships (to-one and to-many, inverse links, delete rules) and atomic saves. Apps that keep save games, settings or caches in Core Data now actually keep them; the old code was a stub.
 - **UITableView.** Taps reach the delegate (`willSelect` can veto, `didSelect` fires), with grouped section headers, the standard plain, Value1, Value2 and Subtitle cell styles, a cell reuse pool, accessory chevrons and checkmarks, multi-select, and scroll-to-row. Menu screens and settings lists respond to taps instead of ignoring them.
 - **UITextField.** Placeholders, border styles, per-state background images, accessory views and the full set of editing events, so text entry screens render and report editing.

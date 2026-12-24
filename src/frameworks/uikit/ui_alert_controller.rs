@@ -11,12 +11,12 @@
 
 use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::{ns_string, NSInteger, NSUInteger};
+use super::ui_view::ui_alert_view::{present_alert_panel, remove_alert_panel};
 use crate::objc::{
     id, impl_HostObject_with_superclass, msg, msg_class, msg_super, nil, objc_classes,
     objc_retainBlock,
     release, retain, ClassExports, HostObject, NSZonePtr,
 };
-use crate::window;
 
 pub type UIAlertActionStyle = NSInteger;
 pub const UIAlertActionStyleDefault: UIAlertActionStyle = 0;
@@ -46,6 +46,8 @@ struct UIAlertControllerHostObject {
     text_fields: id,
     preferred_action: id,
     presented: bool,
+    panel: id,
+    panel_actions: Vec<id>,
 }
 impl_HostObject_with_superclass!(UIAlertControllerHostObject);
 
@@ -143,6 +145,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         text_fields: nil,
         preferred_action: nil,
         presented: false,
+        panel: nil,
+        panel_actions: Vec::new(),
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -175,6 +179,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, host.actions);
     release(env, host.text_fields);
     release(env, host.preferred_action);
+    if host.panel != nil {
+        remove_alert_panel(env, host.panel);
+    }
     msg_super![env; this dealloc]
 }
 
@@ -255,7 +262,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())viewDidLoad {
-    // No native view hierarchy; presentation is handled by the host dialog.
+    // Presentation is handled by the non-blocking host alert panel.
 }
 
 - (())viewDidAppear:(bool)_animated {
@@ -322,17 +329,46 @@ pub const CLASSES: ClassExports = objc_classes! {
         ns_string::to_rust_string(env, message).into_owned()
     };
 
-    let clicked = window::show_alert_dialog(
+    // Match UIKit's asynchronous presentation: keep the app running and
+    // deliver the chosen action from the alert button's touch handler.
+    let panel = present_alert_panel(
         env,
+        this,
+        "_touchHLE_alertControllerButtonTapped:",
         &title_str,
         &message_str,
-        &ordered_titles.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        &ordered_titles,
+        nil,
+        false,
+        1.0,
     );
+    let panel = panel.unwrap_or(nil);
+    {
+        let host = env.objc.borrow_mut::<UIAlertControllerHostObject>(this);
+        host.panel = panel;
+        host.panel_actions = ordered_actions;
+    }
+    if panel == nil {
+        log!("UIAlertController: no key window; showing alert without a panel");
+    }
+}
 
-    let selected_action = ordered_actions
+- (())_touchHLE_alertControllerButtonTapped:(id)sender {
+    let clicked: NSInteger = msg![env; sender tag];
+    let (actions, panel) = {
+        let host = env.objc.borrow_mut::<UIAlertControllerHostObject>(this);
+        (
+            std::mem::take(&mut host.panel_actions),
+            std::mem::replace(&mut host.panel, nil),
+        )
+    };
+    if panel != nil {
+        remove_alert_panel(env, panel);
+    }
+    let selected_action = actions
         .get(clicked as usize)
         .copied()
-        .or_else(|| ordered_actions.first().copied())
+        .or_else(|| actions.first().copied())
         .unwrap_or(nil);
     let selected_action = if selected_action != nil {
         retain(env, selected_action)
@@ -353,6 +389,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     if selected_action != nil {
         release(env, selected_action);
     }
+}
+
+- (())viewWillDisappear:(bool)animated {
+    let panel = {
+        let host = env.objc.borrow_mut::<UIAlertControllerHostObject>(this);
+        std::mem::replace(&mut host.panel, nil)
+    };
+    if panel != nil {
+        remove_alert_panel(env, panel);
+    }
+    {
+        let host = env.objc.borrow_mut::<UIAlertControllerHostObject>(this);
+        host.panel_actions.clear();
+        host.presented = false;
+    }
+    msg_super![env; this viewWillDisappear:animated]
 }
 
 @end

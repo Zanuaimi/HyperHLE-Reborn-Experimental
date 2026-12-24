@@ -307,6 +307,8 @@ static int test_UITextField_text_snapshot_and_selection(void) {
             cancelButtonTitle:(NSString *)cancelTitle
             otherButtonTitles:(NSString *)otherTitle, ...;
 - (void)show;
+- (NSInteger)numberOfButtons;
+- (void)dismissWithClickedButtonIndex:(NSInteger)buttonIndex animated:(BOOL)animated;
 - (BOOL)isVisible;
 @end
 
@@ -357,6 +359,92 @@ int test_UITextField_return_in_alert(void) {
     result = -2;
   [alert release];
   [field release];
+  [delegate release];
+  [pool drain];
+  return result;
+}
+
+// A text-input alert is not a content-less placeholder even when its title
+// and message are empty; it must still be presented.
+int test_UIAlertView_text_field_with_empty_title_message(void) {
+  NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+  UIAlertView *alert = [[UIAlertView alloc]
+      initWithTitle:@""
+            message:@""
+           delegate:nil
+  cancelButtonTitle:@"Cancel"
+  otherButtonTitles:@"Save", nil];
+  UITextField *field = [[UITextField alloc]
+      initWithFrame:(CGRect){{0, 0}, {200, 30}}];
+  [alert addSubview:field];
+  [alert show];
+  int result = 0;
+  if (![alert isVisible] || ![field isEditing])
+    result = -1;
+  [alert dismissWithClickedButtonIndex:1 animated:NO];
+  if (result == 0 && ([alert isVisible] || [field isEditing]))
+    result = -2;
+  [alert release];
+  [field release];
+  [pool drain];
+  return result;
+}
+
+@interface ContentAlertDelegate : NSObject {
+@public
+  NSInteger clickedCount;
+  NSInteger clickedIndex;
+  NSInteger orderCount;
+  int order[3];
+}
+@end
+
+@implementation ContentAlertDelegate
+- (void)alertView:(UIAlertView *)alert clickedButtonAtIndex:(NSInteger)index {
+  clickedCount++;
+  clickedIndex = index;
+  if (orderCount < 3)
+    order[orderCount++] = 0;
+}
+- (void)alertView:(UIAlertView *)alert
+    willDismissWithButtonIndex:(NSInteger)index {
+  if (orderCount < 3)
+    order[orderCount++] = 1;
+}
+- (void)alertView:(UIAlertView *)alert
+    didDismissWithButtonIndex:(NSInteger)index {
+  if (orderCount < 3)
+    order[orderCount++] = 2;
+}
+@end
+
+// Real -[UIAlertView show] returns immediately and delegate callbacks arrive
+// later from user interaction, not nested inside show while a modal blocks.
+int test_UIAlertView_show_is_nonblocking(void) {
+  NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+  ContentAlertDelegate *delegate = [ContentAlertDelegate new];
+  delegate->clickedCount = 0;
+  delegate->clickedIndex = -1;
+  delegate->orderCount = 0;
+  UIAlertView *alert = [[UIAlertView alloc]
+      initWithTitle:@"Error!"
+            message:@"No internet connection"
+           delegate:delegate
+  cancelButtonTitle:@"Cancel"
+  otherButtonTitles:@"Retry", nil];
+  [alert show];
+  int result = 0;
+  if (delegate->clickedCount != 0 || delegate->orderCount != 0 ||
+      ![alert isVisible] || [alert numberOfButtons] != 2)
+    result = -1;
+  [alert dismissWithClickedButtonIndex:1 animated:NO];
+  if (result == 0 &&
+      ([alert isVisible] || delegate->clickedCount != 1 ||
+       delegate->clickedIndex != 1 || delegate->orderCount != 3 ||
+       delegate->order[0] != 0 || delegate->order[1] != 1 ||
+       delegate->order[2] != 2))
+    result = -2;
+  [alert release];
   [delegate release];
   [pool drain];
   return result;
@@ -9323,6 +9411,8 @@ struct {
     FUNC_DEF(test_UIApplication_subclass_storage),
     FUNC_DEF(test_AVPlayerItem_preparation),
     FUNC_DEF(test_UITextField_return_in_alert),
+    FUNC_DEF(test_UIAlertView_text_field_with_empty_title_message),
+    FUNC_DEF(test_UIAlertView_show_is_nonblocking),
     FUNC_DEF(test_c_locale_codecs_and_collation),
     FUNC_DEF(test_time_format_buffer_limits),
     FUNC_DEF(test_wide_numeric_prefixes),

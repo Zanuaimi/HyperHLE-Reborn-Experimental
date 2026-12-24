@@ -1208,6 +1208,61 @@ impl GLContext {
     }
 }
 
+/// Rebind a saved SDL GL context to a recreated native surface.
+///
+/// SDL's `SDL_GL_MakeCurrent` returns early when its thread-local
+/// window/context already match, without calling the native backend. Android
+/// destroys the window's EGL surface when backgrounded and creates a fresh
+/// one on resume (`SDL_android.c`). HyperHLE continues rendering while
+/// backgrounded, which can leave SDL believing the old context is still
+/// current even though it is bound to no surface or the dead one. Clear the
+/// cached binding first, then make the saved context current again so the
+/// backend really calls `eglMakeCurrent` with the new surface.
+#[cfg(any(target_os = "android", test))]
+fn rebind_current_context<T: Copy>(
+    current: Option<T>,
+    mut make_current: impl FnMut(Option<T>) -> bool,
+) -> bool {
+    let Some(context) = current else {
+        return true;
+    };
+    if !make_current(None) {
+        return false;
+    }
+    if make_current(Some(context)) {
+        return true;
+    }
+    // A failed bind must not leave SDL claiming a context is current.
+    make_current(None);
+    false
+}
+
+#[cfg(target_os = "android")]
+fn prepare_android_gl_context_for_resume(window: &sdl2::video::Window) {
+    let raw_window = window.raw();
+    let raw_context = unsafe { sdl2::sys::SDL_GL_GetCurrentContext() };
+    let current = if raw_context.is_null() {
+        None
+    } else {
+        Some(raw_context)
+    };
+    let Some(current) = current else {
+        return;
+    };
+    let rebound = rebind_current_context(Some(current), |context| unsafe {
+        sdl2::sys::SDL_GL_MakeCurrent(raw_window, context.unwrap_or(null_mut())) == 0
+    });
+    if rebound {
+        log_dbg!("Rebound the current GL context onto the resumed Android surface.");
+    } else {
+        log!(
+            "Warning: could not rebind the current GL context after Android \
+             resumed: {}",
+            sdl2::get_error()
+        );
+    }
+}
+
 fn surface_from_image(image: &Image) -> Surface<'_> {
     let src_pixels = image.pixels();
     let (width, height) = image.dimensions();
@@ -2897,6 +2952,8 @@ impl Window {
                 }
                 E::AppWillEnterForeground { .. } => {
                     log_dbg!("Received app-will-enter-foreground event.");
+                    #[cfg(target_os = "android")]
+                    prepare_android_gl_context_for_resume(&self.window);
                     Event::AppWillEnterForeground
                 }
                 E::AppDidEnterForeground { .. } => {
@@ -4658,45 +4715,54 @@ pub fn get_preferred_country_codes(env: &mut Environment) -> Vec<String> {
     })
 }
 
-/// Show a UIAlertView-style dialog using SDL2 message box.
-/// Returns the index of the clicked button, or 0 if closed.
-pub fn show_alert_dialog(
-    env: &mut Environment,
-    title: &str,
-    message: &str,
-    buttons: &[&str],
-) -> i32 {
-    let title = title.to_string();
-    let message = message.to_string();
-    let buttons: Vec<String> = buttons.iter().map(|s| s.to_string()).collect();
+#[cfg(test)]
+mod android_gl_context_rebind_tests {
+    use super::rebind_current_context;
 
-    env.on_parent_stack_in_coroutine(move |window, _options| {
-        use sdl2::messagebox;
+    #[test]
+    fn rebind_clears_stale_binding_before_making_context_current() {
+        let mut calls = Vec::new();
+        let ok = rebind_current_context(Some(7u32), |context| {
+            calls.push(context);
+            true
+        });
+        assert!(ok);
+        assert_eq!(calls, vec![None, Some(7)]);
+    }
 
-        let button_data: Vec<messagebox::ButtonData> = buttons
-            .iter()
-            .enumerate()
-            .map(|(i, text)| messagebox::ButtonData {
-                flags: messagebox::MessageBoxButtonFlag::NOTHING,
-                button_id: i as i32,
-                text: text.as_str(),
-            })
-            .collect();
+    #[test]
+    fn failed_rebind_does_not_leave_sdl_claiming_a_current_context() {
+        let mut calls = Vec::new();
+        let ok = rebind_current_context(Some(7u32), |context| {
+            calls.push(context);
+            context.is_none()
+        });
+        assert!(!ok);
+        assert_eq!(calls, vec![None, Some(7), None]);
+    }
 
-        match messagebox::show_message_box(
-            messagebox::MessageBoxFlag::INFORMATION,
-            &button_data,
-            &title,
-            &message,
-            Some(&window.window),
-            None,
-        ) {
-            Ok(messagebox::ClickedButton::CustomButton(btn)) => btn.button_id,
-            _ => 0,
-        }
-    })
+    #[test]
+    fn clear_failure_stops_before_binding_context() {
+        let mut calls = Vec::new();
+        let ok = rebind_current_context(Some(7u32), |context| {
+            calls.push(context);
+            context.is_some()
+        });
+        assert!(!ok);
+        assert_eq!(calls, vec![None]);
+    }
+
+    #[test]
+    fn no_current_context_needs_no_sdl_calls() {
+        let mut calls = 0;
+        let ok = rebind_current_context(None::<u32>, |_| {
+            calls += 1;
+            true
+        });
+        assert!(ok);
+        assert_eq!(calls, 0);
+    }
 }
-
 
 #[cfg(test)]
 mod device_family_tests {
