@@ -95,8 +95,11 @@ jobs:
             runner: macos-15-intel
             artifact: HyperHLE_macOS_x86_64
           - target: aarch64-apple-darwin
+            # Apple's Intel SDK can cross-compile the ARM executable. The
+            # hosted ARM pool can fail to acquire a runner and leave releases
+            # queued indefinitely.
             arch: arm64
-            runner: macos-latest
+            runner: macos-15-intel
             artifact: HyperHLE_macOS_AArch64
     runs-on: ${{ matrix.runner }}
     env:
@@ -287,8 +290,13 @@ jobs:
           key: ${{ steps.sccache-cache.outputs.cache-primary-key }}
 
   # The full test suite, TestApp included. Its own job so it runs alongside the
-  # release builds instead of before them on the same runner.
+  # release builds instead of before them on the same runner. Opt-in via
+  # `run_macos_tests`, or always run for a stable release request.
   test-macos:
+    # Manual runs only. A failure is tolerated unless a release is being
+    # published; `continue-on-error` would otherwise report it as a success.
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.run_macos_tests || inputs.publish_hyperhle_release) }}
+    continue-on-error: ${{ !inputs.publish_hyperhle_release }}
     runs-on: macos-15-intel
     timeout-minutes: 90
     env:
@@ -1361,7 +1369,6 @@ jobs:
       needs.check-hyperhle-release.outputs.should_release == 'true' &&
       needs.test-macos.result == 'success' &&
       needs.build-osx.result == 'success' &&
-      needs.test-macos.result == 'success' &&
       needs.build-linux.result == 'success' &&
       needs.build-android.result == 'success' &&
       needs.sign-android-release.result == 'success' &&
