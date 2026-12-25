@@ -86,11 +86,8 @@ pub(super) struct UIGestureRecognizerHostObject {
     /// order `-requireGestureRecognizerToFail:` was called. UIKit does not
     /// retain them (same as targets and the delegate).
     required_to_fail: Vec<id>,
-    /// Pinch and rotation keep their values in the same object so every
-    /// recognizer subclass shares one host type.
-    pub(super) pinch_scale: CGFloat,
-    pub(super) pinch_velocity: CGFloat,
-    pub(super) pinch_start_distance: CGFloat,
+    /// Rotation keeps its values in the shared host object so every
+    /// recognizer subclass uses one host type.
     pub(super) two_finger_last_move: Option<Instant>,
     pub(super) two_finger_last_distance: CGFloat,
     pub(super) two_finger_last_angle: CGFloat,
@@ -134,9 +131,6 @@ impl UIGestureRecognizerHostObject {
             scale: 1.0,
             scale_velocity: 0.0,
             required_to_fail: Vec::new(),
-            pinch_scale: if kind == GestureKind::Pinch { 1.0 } else { 0.0 },
-            pinch_velocity: 0.0,
-            pinch_start_distance: 0.0,
             two_finger_last_move: None,
             two_finger_last_distance: 0.0,
             two_finger_last_angle: 0.0,
@@ -956,8 +950,15 @@ fn cancel_long_press(env: &mut Environment, recognizer: id) {
     retain(env, recognizer);
     stop_press_timer(env, recognizer);
     let h = env.objc.borrow_mut::<UIGestureRecognizerHostObject>(recognizer);
-    let active = matches!(h.state, 1 | 2);
-    h.state = if active { 4 } else { UIGestureRecognizerStateFailed };
+    let active = matches!(
+        h.state,
+        UIGestureRecognizerStateBegan | UIGestureRecognizerStateChanged
+    );
+    h.state = if active {
+        UIGestureRecognizerStateCancelled
+    } else {
+        UIGestureRecognizerStateFailed
+    };
     h.active_touches.clear();
     h.completed_taps = 0;
     h.previous_tap = None;
@@ -1229,9 +1230,6 @@ fn two_finger_touches_inner(env: &mut Environment, recognizer: id, touches: id, 
     let (distance, angle) = pair_distance_and_angle(points[0], points[1]);
     let now = Instant::now();
     if phase == 0 {
-        h.pinch_scale = 1.0;
-        h.pinch_velocity = 0.0;
-        h.pinch_start_distance = distance;
         h.rotation = 0.0;
         h.rotation_velocity = 0.0;
         h.rotation_start_angle = angle;
@@ -1241,15 +1239,7 @@ fn two_finger_touches_inner(env: &mut Environment, recognizer: id, touches: id, 
         h.state = UIGestureRecognizerStateBegan;
         h.tracking = true;
     } else if phase == 1 {
-        if h.pinch_start_distance > 0.0 {
-            h.pinch_scale = distance / h.pinch_start_distance;
-        }
         h.rotation = wrapped_angle(angle - h.rotation_start_angle);
-        h.pinch_velocity = velocity_per_second(
-            now,
-            h.two_finger_last_move,
-            distance - h.two_finger_last_distance,
-        );
         // The raw angles jump by a full turn at +-pi, so velocity uses the
         // wrapped difference instead.
         h.rotation_velocity = velocity_per_second(
