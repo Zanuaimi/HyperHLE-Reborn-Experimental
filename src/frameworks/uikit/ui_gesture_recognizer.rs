@@ -89,7 +89,6 @@ pub(super) struct UIGestureRecognizerHostObject {
     /// Rotation keeps its values in the shared host object so every
     /// recognizer subclass uses one host type.
     pub(super) two_finger_last_move: Option<Instant>,
-    pub(super) two_finger_last_distance: CGFloat,
     pub(super) two_finger_last_angle: CGFloat,
     pub(super) rotation: CGFloat,
     pub(super) rotation_velocity: CGFloat,
@@ -132,7 +131,6 @@ impl UIGestureRecognizerHostObject {
             scale_velocity: 0.0,
             required_to_fail: Vec::new(),
             two_finger_last_move: None,
-            two_finger_last_distance: 0.0,
             two_finger_last_angle: 0.0,
             rotation: 0.0,
             rotation_velocity: 0.0,
@@ -1101,6 +1099,7 @@ pub(super) fn touches_cancelled(env: &mut Environment, view: id, touches: id) {
                 };
                 host.tracking = false;
                 host.active_touches.clear();
+                host.lifted_touches.clear();
                 host.press_started = None;
                 host.completed_taps = 0;
                 host.previous_tap = None;
@@ -1120,7 +1119,10 @@ pub(super) fn touches_cancelled(env: &mut Environment, view: id, touches: id) {
 fn long_press_timer(env: &mut Environment, recognizer: id, timer: id) {
     let h = env.objc.borrow::<UIGestureRecognizerHostObject>(recognizer);
     if h.press_timer != timer { return; }
-    let ready = h.enabled && h.view != nil && h.tracking && h.state == 0
+    let ready = h.enabled
+        && h.view != nil
+        && h.tracking
+        && h.state == UIGestureRecognizerStatePossible
         && h.active_touches.len() == h.number_of_touches_required as usize;
     stop_press_timer(env, recognizer);
     if !ready || !delegate_allows_begin(env, recognizer) {
@@ -1234,7 +1236,6 @@ fn two_finger_touches_inner(env: &mut Environment, recognizer: id, touches: id, 
         h.rotation_velocity = 0.0;
         h.rotation_start_angle = angle;
         h.two_finger_last_move = Some(now);
-        h.two_finger_last_distance = distance;
         h.two_finger_last_angle = angle;
         h.state = UIGestureRecognizerStateBegan;
         h.tracking = true;
@@ -1248,7 +1249,6 @@ fn two_finger_touches_inner(env: &mut Environment, recognizer: id, touches: id, 
             wrapped_angle(angle - h.two_finger_last_angle),
         );
         h.two_finger_last_move = Some(now);
-        h.two_finger_last_distance = distance;
         h.two_finger_last_angle = angle;
         h.state = UIGestureRecognizerStateChanged;
     }
@@ -1281,14 +1281,18 @@ fn long_press_touches_inner(env: &mut Environment, recognizer: id, touches: id, 
                 ).unwrap_or(false);
                 if !follows_tap { h.completed_taps = 0; }
                 h.press_started = Some(Instant::now());
-                h.state = 0;
+                h.state = UIGestureRecognizerStatePossible;
                 h.tracking = true;
             }
             h.active_touches.insert(touch, (point, point));
         } else if let Some((start, current)) = h.active_touches.get_mut(&touch) {
             *current = point;
             // Once recognised, motion reports Changed rather than failing.
-            if h.state == 0 && !movement_allowed(*start, point, h.allowable_movement) { failed = true; }
+            if h.state == UIGestureRecognizerStatePossible
+                && !movement_allowed(*start, point, h.allowable_movement)
+            {
+                failed = true;
+            }
         }
         if phase == 2 { h.active_touches.remove(&touch); }
     }
@@ -1299,7 +1303,10 @@ fn long_press_touches_inner(env: &mut Environment, recognizer: id, touches: id, 
         h.current_location = CGPoint { x: x / n as f32, y: y / n as f32 };
     }
     if n > h.number_of_touches_required as usize { failed = true; }
-    let active = matches!(h.state, 1 | 2);
+    let active = matches!(
+        h.state,
+        UIGestureRecognizerStateBegan | UIGestureRecognizerStateChanged
+    );
     if failed {
         cancel_long_press(env, recognizer);
     } else if phase == 2 && n < h.number_of_touches_required as usize {
@@ -1319,8 +1326,12 @@ fn long_press_touches_inner(env: &mut Environment, recognizer: id, touches: id, 
     } else if active && phase == 1 {
         h.state = UIGestureRecognizerStateChanged;
         send_action(env, recognizer);
-    } else if h.state == 0 && h.tracking && h.press_timer == nil && n == h.number_of_touches_required as usize
-        && h.completed_taps == h.number_of_taps_required {
+    } else if h.state == UIGestureRecognizerStatePossible
+        && h.tracking
+        && h.press_timer == nil
+        && n == h.number_of_touches_required as usize
+        && h.completed_taps == h.number_of_taps_required
+    {
         let duration = h.minimum_press_duration;
         let selector = env
             .objc
