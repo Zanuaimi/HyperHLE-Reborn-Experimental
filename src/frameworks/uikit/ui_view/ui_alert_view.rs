@@ -728,7 +728,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         hidden,
         alpha,
     );
-    if panel != nil {
+    if let Some(panel) = panel {
         env.objc.borrow_mut::<UIAlertViewHostObject>(this).panel = panel;
     } else if text_field != nil {
         log!(

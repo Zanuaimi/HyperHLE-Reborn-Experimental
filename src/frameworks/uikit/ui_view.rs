@@ -182,10 +182,7 @@ pub(crate) struct UIViewHostObject {
     animation_interval: f64,
     is_animating: bool,
     is_uncontrolled: bool,
-    /// Strong refs to attached `UIGestureRecognizer*` instances. Used by
-    /// `addGestureRecognizer:` / `removeGestureRecognizer:` /
-    /// `gestureRecognizers`. Touches are delivered to these from
-    /// `touchesBegan/Moved/Ended` in `ui_gesture_recognizer`.
+    /// The view owns each attached recognizer. The back-pointer is weak.
     gesture_recognizers: Vec<id>,
     // ----- UIAccessibility informal protocol (NSObject category in real
     // iOS, but in practice only meaningful for views). All properties
@@ -464,6 +461,19 @@ fn preserve_window_canvas(env: &mut Environment, parent: id, child: id) {
     }
 }
 
+// Plain views can composite their background and sublayers directly.
+// Only views with drawing callbacks need to invalidate a backing store.
+const DISPLAY_CALLBACKS: [&str; 3] = ["drawRect:", "drawLayer:inContext:", "displayLayer:"];
+
+fn view_draws(env: &mut Environment, view: id) -> bool {
+    let class = ObjC::read_isa(view, &env.mem);
+    let base = env.objc.get_known_class("UIView", &mut env.mem);
+    DISPLAY_CALLBACKS
+        .into_iter()
+        .filter_map(|name| env.objc.lookup_selector(name))
+        .any(|sel| env.objc.class_overrides_method_of_superclass(class, sel, base))
+}
+
 fn init_common(env: &mut Environment, this: id) -> id {
     let view_class: Class = msg![env; this class];
     let layer_class: Class = msg![env; view_class layerClass];
@@ -491,6 +501,25 @@ fn init_common(env: &mut Environment, this: id) -> id {
 
     // A view's backing layer is not retained by the view.
     env.objc.borrow_mut::<UIViewHostObject>(this).layer = layer;
+
+    // UIKit schedules the first draw without an explicit setNeedsDisplay.
+    // Leave it to the normal display pass, after subclass initialization
+    // and layout. Built-in controls manage their own invalidation, notably
+    // UIImageView, which can display an image without a bitmap context.
+    // https://developer.apple.com/documentation/uikit/uiview/draw(_:)
+    let class = ObjC::read_isa(this, &env.mem);
+    if DISPLAY_CALLBACKS
+        .into_iter()
+        .filter_map(|name| env.objc.lookup_selector(name))
+        .any(|sel| {
+            matches!(
+                env.objc.class_get_method_implementation(class, sel),
+                Some(crate::objc::IMP::Guest(_))
+            )
+        })
+    {
+        () = msg![env; layer setNeedsDisplay];
+    }
 
     this
 }
@@ -1238,8 +1267,17 @@ completion:(MutPtr<()>)completion {
         0
     };
 
-    let key_autoresizes_subviews = get_static_str(env, "UIAutoresizesSubviews");
-    let autoresizes_subviews: bool = if msg![env; coder containsValueForKey:key_autoresizes_subviews] { msg![env; coder decodeBoolForKey:key_autoresizes_subviews] } else { true };
+    let autoresize_key = get_static_str(env, "UIAutoresizeSubviews");
+    let autoresize_key = if msg![env; coder containsValueForKey:autoresize_key] {
+        autoresize_key
+    } else {
+        get_static_str(env, "UIAutoresizesSubviews")
+    };
+    let autoresizes_subviews: bool = if msg![env; coder containsValueForKey:autoresize_key] {
+        msg![env; coder decodeBoolForKey:autoresize_key]
+    } else {
+        true
+    };
 
     // Interface Builder archives this for views whose "User Interaction
     // Enabled" box is unchecked, which is the default for labels and image
@@ -1287,6 +1325,14 @@ completion:(MutPtr<()>)completion {
     for i in 0..subview_count {
         let subview: id = msg![env; subviews objectAtIndex:i];
         () = msg![env; this addSubview:subview];
+    }
+
+    // Some archives store the array directly. Others attach recognizers
+    // later through UIRuntimeOutletCollectionConnection.
+    let key = get_static_str(env, "UIGestureRecognizers");
+    if msg![env; coder containsValueForKey:key] {
+        let recognizers: id = msg![env; coder decodeObjectForKey:key];
+        () = msg![env; this setGestureRecognizers:recognizers];
     }
 
     {
@@ -1566,121 +1612,10 @@ completion:(MutPtr<()>)completion {
 
 - (())layoutSubviews {
     rotation_diag_eagl_view(env, this, "layoutSubviews");
-    // Apple docs: "The default implementation uses any constraints you have
-    // set to determine the size and position of any subviews." For legacy
-    // autoresizing mask-based layout (iOS ≤ 5 era), the default implementation
-    // adjusts subviews based on their autoresizingMask relative to changes
-    // in the receiver's bounds.
-    //
-    // Autoresizing mask bits:
-    //   UIViewAutoresizingFlexibleLeftMargin   = 1 << 0
-    //   UIViewAutoresizingFlexibleWidth        = 1 << 1
-    //   UIViewAutoresizingFlexibleRightMargin  = 1 << 2
-    //   UIViewAutoresizingFlexibleTopMargin    = 1 << 3
-    //   UIViewAutoresizingFlexibleHeight       = 1 << 4
-    //   UIViewAutoresizingFlexibleBottomMargin = 1 << 5
-    //
-    // We only apply autoresizing if `autoresizesSubviews` is YES (default).
-    let autoresizes: bool = msg![env; this autoresizesSubviews];
-    if !autoresizes {
-        return;
-    }
-
-    let bounds: CGRect = msg![env; this bounds];
-    let subviews = env.objc.borrow::<UIViewHostObject>(this).subviews.clone();
-
-    for subview in subviews {
-        let mask: NSUInteger = msg![env; subview autoresizingMask];
-        if mask == 0 {
-            continue;
-        }
-
-        let frame: CGRect = msg![env; subview frame];
-        let parent_w = bounds.size.width;
-        let parent_h = bounds.size.height;
-
-        // Determine how to distribute extra space horizontally.
-        let flex_left = (mask & (1 << 0)) != 0;
-        let flex_width = (mask & (1 << 1)) != 0;
-        let flex_right = (mask & (1 << 2)) != 0;
-
-        let mut new_x = frame.origin.x;
-        let mut new_w = frame.size.width;
-
-        let right_margin = parent_w - (frame.origin.x + frame.size.width);
-        let h_flex_count =
-            flex_left as i32 + flex_width as i32 + flex_right as i32;
-        if h_flex_count > 0 {
-            // For flexible width, expand to fill; for flexible margins, center.
-            if flex_width && !flex_left && !flex_right {
-                new_w = parent_w - frame.origin.x - right_margin;
-            } else if flex_width && flex_left && flex_right {
-                // All three flexible: distribute proportionally based on
-                // original ratios. Simplified: just stretch width to fill.
-                let total = frame.origin.x + frame.size.width + right_margin;
-                if total > 0.0 {
-                    let ratio_x = frame.origin.x / total;
-                    let ratio_w = frame.size.width / total;
-                    new_x = parent_w * ratio_x;
-                    new_w = parent_w * ratio_w;
-                }
-            } else if flex_left && flex_right && !flex_width {
-                // Flexible margins, fixed width: center.
-                new_x = (parent_w - frame.size.width) / 2.0;
-            } else if flex_width && flex_left {
-                new_x = parent_w - new_w - right_margin;
-                new_w = parent_w - new_x - right_margin;
-            } else if flex_width && flex_right {
-                new_w = parent_w - frame.origin.x - right_margin;
-            } else if flex_left && !flex_width {
-                new_x = parent_w - frame.size.width - right_margin;
-            }
-            // flex_right only: x and width stay the same
-        }
-
-        // Determine how to distribute extra space vertically.
-        let flex_top = (mask & (1 << 3)) != 0;
-        let flex_height = (mask & (1 << 4)) != 0;
-        let flex_bottom = (mask & (1 << 5)) != 0;
-
-        let mut new_y = frame.origin.y;
-        let mut new_h = frame.size.height;
-
-        let bottom_margin = parent_h - (frame.origin.y + frame.size.height);
-        let v_flex_count =
-            flex_top as i32 + flex_height as i32 + flex_bottom as i32;
-        if v_flex_count > 0 {
-            if flex_height && !flex_top && !flex_bottom {
-                new_h = parent_h - frame.origin.y - bottom_margin;
-            } else if flex_height && flex_top && flex_bottom {
-                let total = frame.origin.y + frame.size.height + bottom_margin;
-                if total > 0.0 {
-                    let ratio_y = frame.origin.y / total;
-                    let ratio_h = frame.size.height / total;
-                    new_y = parent_h * ratio_y;
-                    new_h = parent_h * ratio_h;
-                }
-            } else if flex_top && flex_bottom && !flex_height {
-                new_y = (parent_h - frame.size.height) / 2.0;
-            } else if flex_height && flex_top {
-                new_y = parent_h - new_h - bottom_margin;
-                new_h = parent_h - new_y - bottom_margin;
-            } else if flex_height && flex_bottom {
-                new_h = parent_h - frame.origin.y - bottom_margin;
-            } else if flex_top && !flex_height {
-                new_y = parent_h - frame.size.height - bottom_margin;
-            }
-        }
-
-        let new_frame = CGRect {
-            origin: CGPoint { x: new_x, y: new_y },
-            size: CGSize { width: new_w.max(0.0), height: new_h.max(0.0) },
-        };
-
-        if new_frame != frame {
-            () = msg![env; subview setFrame:new_frame];
-        }
-    }
+    // setFrame: and setBounds: already distribute the size delta via
+    // resize_subviews_with_old_size. Flexible margins preserve their
+    // proportions. A layout pass alone must not recenter the children.
+    // https://developer.apple.com/documentation/uikit/uiview/autoresizingmask-swift.property
 }
 
 // Per Apple docs: "Use this method to force the view to update its layout
@@ -1693,20 +1628,18 @@ completion:(MutPtr<()>)completion {
 }
 
 // MARK: - Gesture recognizers
-//
-// These methods just track recognizers in a `Vec<id>`. Gesture recognition is
-// not dispatched; this is enough to keep games from crashing on startup when
-// they wire up `UIPinchGestureRecognizer` / `UITapGestureRecognizer` etc.
 
+// https://developer.apple.com/documentation/uikit/uiview/addgesturerecognizer(_:)
 - (())addGestureRecognizer:(id)recognizer {
     if recognizer == nil { return; }
+    let previous: id = msg![env; recognizer view];
+    if previous == this { return; }
     retain(env, recognizer);
+    if previous != nil {
+        () = msg![env; previous removeGestureRecognizer:recognizer];
+    }
     env.objc.borrow_mut::<UIViewHostObject>(this).gesture_recognizers.push(recognizer);
-    // Apple docs: -addGestureRecognizer: sets the recognizer's `view` to
-    // the receiver. The recognizer holds this back-pointer weakly.
-    // Use msg_send to set the view property so it goes through the ObjC
-    // dispatch and handles subclass host objects correctly.
-    let _: () = crate::objc::msg![env; recognizer setView:this];
+    super::ui_gesture_recognizer::set_view(env, recognizer, this);
 }
 
 - (())removeGestureRecognizer:(id)recognizer {
@@ -1734,26 +1667,14 @@ completion:(MutPtr<()>)completion {
 }
 
 - (())setGestureRecognizers:(id)recognizers { // NSArray*
-    // Per Apple docs: replaces the current set of recognizers. Iterate the
-    // existing list, release each, replace, retain new ones.
-    let old: Vec<id> =
-        env.objc.borrow::<UIViewHostObject>(this).gesture_recognizers.clone();
-    for r in &old {
-        // Clear the recognizer's view back-pointer before releasing.
-        super::ui_gesture_recognizer::set_view(env, *r, nil);
+    let old = gesture_recognizers(env, this);
+    for recognizer in old {
+        () = msg![env; this removeGestureRecognizer:recognizer];
     }
-    for r in old { release(env, r); }
-    let mut new_list: Vec<id> = Vec::new();
-    if recognizers != nil {
-        let count: NSUInteger = msg![env; recognizers count];
-        for i in 0..count {
-            let r: id = msg![env; recognizers objectAtIndex:i];
-            if r != nil { retain(env, r); new_list.push(r); }
-        }
-    }
-    env.objc.borrow_mut::<UIViewHostObject>(this).gesture_recognizers = new_list.clone();
-    for r in &new_list {
-        super::ui_gesture_recognizer::set_view(env, *r, this);
+    let count: NSUInteger = msg![env; recognizers count];
+    for i in 0..count {
+        let recognizer: id = msg![env; recognizers objectAtIndex:i];
+        () = msg![env; this addGestureRecognizer:recognizer];
     }
 }
 
@@ -2148,48 +2069,17 @@ completion:(MutPtr<()>)completion {
 - (i32)textAlignment { 0 }
 
 - (())setNeedsDisplay {
-    let this_class = ObjC::read_isa(this, &env.mem);
-    let ui_view_class = env.objc.get_known_class("UIView", &mut env.mem);
-
-    let draw_layer_sel = env.objc.lookup_selector_or_register("drawLayer:inContext:", &mut env.mem);
-    let draw_rect_sel = env.objc.lookup_selector_or_register("drawRect:", &mut env.mem);
-
-    if env.objc.class_overrides_method_of_superclass(this_class, draw_rect_sel, ui_view_class) ||
-       env.objc.class_overrides_method_of_superclass(this_class, draw_layer_sel, ui_view_class) {
+    if view_draws(env, this) {
         let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
-        msg![env; layer setNeedsDisplay]
+        () = msg![env; layer setNeedsDisplay];
     }
 }
 
 - (())setNeedsDisplayInRect:(CGRect)invalid_rect {
-    // Apple docs (UIView Reference, "Drawing and Updating the View"):
-    //   "Marks the specified rectangle of the receiver as needing to be
-    //    redrawn. invalidRect: The rectangular region of the receiver to
-    //    mark as invalid; it should be specified in the coordinate system
-    //    of the receiver."
-    //
-    // The view delegates the dirty rectangle to its backing CALayer; the
-    // next display cycle will only repaint the union of pending invalid
-    // rects (CALayer.setNeedsDisplayInRect: is documented to coalesce).
-    // We keep the same fast-out as -setNeedsDisplay: if neither -drawRect:
-    // nor -drawLayer:inContext: is overridden by this view's class, there
-    // is nothing to repaint and we can save the layer round-trip.
-    let this_class = ObjC::read_isa(this, &env.mem);
-    let ui_view_class = env.objc.get_known_class("UIView", &mut env.mem);
-
-    let draw_layer_sel = env.objc.lookup_selector_or_register("drawLayer:inContext:", &mut env.mem);
-    let draw_rect_sel = env.objc.lookup_selector_or_register("drawRect:", &mut env.mem);
-
-    if !(env.objc.class_overrides_method_of_superclass(this_class, draw_rect_sel, ui_view_class)
-        || env
-            .objc
-            .class_overrides_method_of_superclass(this_class, draw_layer_sel, ui_view_class))
-    {
-        return;
+    if view_draws(env, this) {
+        let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
+        () = msg![env; layer setNeedsDisplayInRect:invalid_rect];
     }
-
-    let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
-    () = msg![env; layer setNeedsDisplayInRect:invalid_rect]
 }
 
 - (CGRect)bounds {
@@ -2314,8 +2204,8 @@ completion:(MutPtr<()>)completion {
 - (())drawRect:(CGRect)_rect { }
 
 - (())drawLayer:(id)layer inContext:(CGContextRef)context {
-    let mut bounds: CGRect = msg![env; layer bounds];
-    bounds.origin = CGPoint { x: 0.0, y: 0.0 };
+    // CALayer already translated the context by the bounds origin.
+    let bounds: CGRect = msg![env; layer bounds];
 
     if env.objc.borrow::<UIViewHostObject>(this).clears_context_before_drawing {
         CGContextClearRect(env, context, bounds);

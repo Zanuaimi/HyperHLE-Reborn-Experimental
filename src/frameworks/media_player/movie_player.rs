@@ -6,8 +6,8 @@
  */
 //! `MPMoviePlayerController` and `MPMoviePlayerViewController`.
 //!
-//! `MPMoviePlayerController` uses the bundled OpenH264 decoder for H.264 MP4
-//! movies, then presents decoded frames through the Core Animation layer. The
+//! `MPMoviePlayerController` decodes H.264 and MPEG-4 Visual movies
+//! and presents decoded frames through the Core Animation layer. The
 //! controller also reproduces Apple's asynchronous load and playback lifecycle.
 //!
 //! 1. By default, `initWithContentURL:` starts the legacy asynchronous preload
@@ -57,7 +57,6 @@ use crate::objc::{
 };
 use crate::Environment;
 use std::collections::{HashMap, VecDeque};
-use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::time::{Duration, Instant};
 
 /// Variants of `MPMoviePlayerController` notifications that we schedule on the
@@ -330,9 +329,13 @@ struct MPMoviePlayerControllerHostObject {
     /// unparented movie view. The opt-in GTA III path keeps the view in the
     /// app's hierarchy instead.
     presentation_view_controller: id,
+    /// Before iPhone OS 3.2 the player owned a separate key window.
+    legacy_window: Option<MovieWindow>,
     background_view: id,
     audio_player: id,
     audio_synced_state: MPMoviePlaybackState,
+    /// An audio-only fallback which actually started playback at 1×.
+    audio_only_timing: bool,
 
     scaling_mode: MPMovieScalingMode,
     fullscreen: bool,
@@ -357,7 +360,7 @@ struct MPMoviePlayerControllerHostObject {
     /// back as 0.0 whenever the movie is paused or stopped.
     playback_rate: f64,
     load_state: MPMovieLoadState,
-    /// Natural dimensions reported by the supported H.264 video track.
+    /// Natural dimensions reported by the supported video track.
     video_info: Option<MovieVideoInfo>,
     /// Placeholder dimensions used when the movie has no supported video track.
     natural_size: CGSize,
@@ -378,6 +381,7 @@ struct MPMoviePlayerControllerHostObject {
     /// `true` once a `PlaybackDidFinish` notification has been queued for
     /// the current content URL, to prevent duplicates when both autoplay
     /// and an explicit `play` happen.
+    /// Natural completion was requested; its deadline may be unrepresentable.
     finish_scheduled: bool,
 }
 impl HostObject for MPMoviePlayerControllerHostObject {}
@@ -393,76 +397,6 @@ const PLACEHOLDER_NATURAL_SIZE: CGSize = CGSize {
 /// zero crashes in app code that builds a progress bar from `currentPlaybackTime
 /// / duration`.
 const PLACEHOLDER_DURATION: f64 = 1.0;
-
-/// Read the duration (in seconds) of an MPEG-4/QuickTime file from the `mvhd`
-/// box inside its top-level `moov` box. Returns `None` if the file can't be
-/// parsed. See ISO/IEC 14496-12, "Movie Header Box".
-pub(super) fn read_mp4_duration<F: Read + Seek>(file: &mut F) -> Option<f64> {
-    /// Reads a box header, returning (box start, box type, box size).
-    fn box_header<F: Read + Seek>(file: &mut F) -> Option<(u64, [u8; 4], u64)> {
-        let start = file.stream_position().ok()?;
-        let mut header = [0u8; 8];
-        file.read_exact(&mut header).ok()?;
-        let mut size = u32::from_be_bytes(header[0..4].try_into().unwrap()) as u64;
-        let kind: [u8; 4] = header[4..8].try_into().unwrap();
-        let mut header_len = 8;
-        if size == 1 {
-            let mut large = [0u8; 8];
-            file.read_exact(&mut large).ok()?;
-            size = u64::from_be_bytes(large);
-            header_len = 16;
-        } else if size == 0 {
-            // Box extends to the end of the file.
-            let end = file.seek(SeekFrom::End(0)).ok()?;
-            file.seek(SeekFrom::Start(start + header_len)).ok()?;
-            size = end - start;
-        }
-        if size < header_len {
-            return None;
-        }
-        Some((start, kind, size))
-    }
-
-    file.seek(SeekFrom::Start(0)).ok()?;
-    let (moov_start, moov_size) = loop {
-        let (start, kind, size) = box_header(file)?;
-        if &kind == b"moov" {
-            break (start, size);
-        }
-        file.seek(SeekFrom::Start(start + size)).ok()?;
-    };
-    loop {
-        let (start, kind, size) = box_header(file)?;
-        if start >= moov_start + moov_size {
-            return None;
-        }
-        if &kind == b"mvhd" {
-            let mut version_flags = [0u8; 4];
-            file.read_exact(&mut version_flags).ok()?;
-            let (timescale, duration) = if version_flags[0] == 1 {
-                // creation/modification time are 64-bit in version 1
-                let mut b = [0u8; 28];
-                file.read_exact(&mut b).ok()?;
-                (
-                    u32::from_be_bytes(b[16..20].try_into().unwrap()),
-                    u64::from_be_bytes(b[20..28].try_into().unwrap()),
-                )
-            } else {
-                let mut b = [0u8; 16];
-                file.read_exact(&mut b).ok()?;
-                (
-                    u32::from_be_bytes(b[8..12].try_into().unwrap()),
-                    u32::from_be_bytes(b[12..16].try_into().unwrap()) as u64,
-                )
-            };
-            if timescale == 0 || duration == 0 {
-                return None;
-            }
-            return Some(duration as f64 / timescale as f64);
-        }
-        file.seek(SeekFrom::Start(start + size)).ok()?;
-    }
-}
 
 /// The explicit `endPlaybackTime`, if one is set and lies inside the movie.
 ///
@@ -487,16 +421,24 @@ fn effective_end_time(host: &MPMoviePlayerControllerHostObject) -> f64 {
     explicit_end_time(host).unwrap_or(host.duration)
 }
 
+fn effective_movie_playback_rate(requested: f64, audio_only_timing: bool) -> f64 {
+    // The embedded AVAudioPlayer uses normal output speed; pitch-preserving
+    // rate adjustment is not implemented. Keep the fallback clock in sync.
+    if audio_only_timing {
+        1.0
+    } else {
+        requested
+    }
+}
+
 /// Current position of the player's playback clock, in seconds. Wraps around
 /// for `MPMovieRepeatModeOne`, otherwise stops at the end of the movie (or at
 /// `endPlaybackTime`, if set).
 fn playback_position(host: &MPMoviePlayerControllerHostObject) -> f64 {
-    // The clock runs at `currentPlaybackRate`, so a 2.0 rate makes
-    // `currentPlaybackTime` advance twice as fast.
     let elapsed = host
         .clock_started
         .map_or(0.0, |started| started.elapsed().as_secs_f64())
-        * host.playback_rate;
+        * effective_movie_playback_rate(host.playback_rate, host.audio_only_timing);
     let position = host.clock_offset + elapsed;
     if host.duration <= 0.0 && explicit_end_time(host).is_none() {
         position
@@ -577,9 +519,46 @@ fn remove_movie_background_view(env: &mut Environment, player: id) {
     }
 }
 
-/// Reproduce the legacy behavior for movies whose view has not been attached
-/// by the app: add it to the app window and present it fullscreen on the first
-/// decoded frame. The GTA III opt-in path deliberately does not do this.
+fn uses_movie_window(env: &Environment) -> bool {
+    !fix_movie_player_enabled(env)
+        && !env.options.skip_movie_player
+        && env.bundle.build_sdk_version().is_some_and(|sdk| sdk < (3, 2))
+}
+
+struct MovieWindow {
+    window: id,
+    previous_key: id,
+}
+
+// Before the embeddable view API, -play immediately exposed a new key
+// window. Apps add their own controls above the video before the first frame.
+// https://github.com/cokecoffe/ios-demo/blob/master/MoviePlayer_iPhone/Classes/MyMovieViewController.m#L66-L77
+// https://github.com/cocos2d/cocos2d-iphone-extensions/blob/master/Extensions/CCVideoPlayer/iOS/CCVideoPlayerImpliOS.m#L56-L92
+fn present_movie_window(env: &mut Environment, player: id, view: id) {
+    let host = env.objc.borrow::<MPMoviePlayerControllerHostObject>(player);
+    if host.legacy_window.is_some() || view == nil {
+        return;
+    }
+    let parent: id = msg![env; view superview];
+    if parent != nil {
+        return;
+    }
+
+    let app: id = msg_class![env; UIApplication sharedApplication];
+    let previous_key: id = msg![env; app keyWindow];
+    let screen: id = msg_class![env; UIScreen mainScreen];
+    let bounds: CGRect = msg![env; screen bounds];
+    let window: id = msg_class![env; UIWindow alloc];
+    let window: id = msg![env; window initWithFrame:bounds];
+    retain(env, previous_key);
+    env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(player).legacy_window =
+        Some(MovieWindow { window, previous_key });
+    () = msg![env; window addSubview:view];
+    update_fullscreen_movie_view_frame(env, player, view);
+    () = msg![env; window makeKeyAndVisible];
+}
+
+/// Present an unattached movie view fullscreen on the first decoded frame.
 fn present_unparented_movie_view(env: &mut Environment, player: id, view: id) {
     if view == nil {
         return;
@@ -670,15 +649,30 @@ fn present_unparented_movie_view(env: &mut Environment, player: id, view: id) {
 
 fn dismiss_unparented_movie_view(env: &mut Environment, player: id) {
     remove_movie_background_view(env, player);
-    let (controller, view) = {
+    let (controller, view, legacy_window) = {
         let host = env
             .objc
             .borrow_mut::<MPMoviePlayerControllerHostObject>(player);
         (
             std::mem::replace(&mut host.presentation_view_controller, nil),
             host.view,
+            host.legacy_window.take(),
         )
     };
+    if let Some(MovieWindow { window, previous_key }) = legacy_window {
+        env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(player).last_movie_layout = None;
+        let parent: id = msg![env; view superview];
+        if parent == window {
+            () = msg![env; view removeFromSuperview];
+        }
+        () = msg![env; window setHidden:true];
+        if previous_key != nil && msg![env; window isKeyWindow] {
+            () = msg![env; previous_key makeKeyWindow];
+        }
+        release(env, window);
+        release(env, previous_key);
+        return;
+    }
     if controller == nil {
         return;
     }
@@ -759,49 +753,88 @@ fn cancel_pending_playback_finish(env: &mut Environment, player: id) {
         .finish_scheduled = false;
 }
 
+fn playable_movie_end(
+    explicit_end: Option<f64>,
+    video_end: Option<f64>,
+    known_duration: Option<f64>,
+    audio_playing: bool,
+) -> Option<f64> {
+    explicit_end
+        .or(video_end)
+        .or(known_duration.filter(|_| audio_playing))
+}
+
+fn movie_finish_delay(
+    playable_end: Option<f64>,
+    position: f64,
+    rate: f64,
+    force_short_finish: bool,
+) -> Option<Duration> {
+    let Some(end) = playable_end.filter(|end| {
+        !force_short_finish && end.is_finite() && *end > 0.0
+    }) else {
+        return Some(Duration::from_millis(150));
+    };
+    let remaining = (end - position).clamp(0.0, 31_536_000.0);
+    // Movie seconds advance at currentPlaybackRate.
+    let rate = if rate.is_finite() && rate > 0.0 {
+        rate
+    } else {
+        1.0
+    };
+    Duration::try_from_secs_f64(remaining / rate).ok()
+}
+
 fn schedule_playback_finish(
     env: &mut Environment,
     player: id,
     start_at: Instant,
     use_media_duration: bool,
 ) {
+    let force_short_finish = env.options.skip_movie_player || !use_media_duration;
+    let audio_player = {
+        let host = env.objc.borrow::<MPMoviePlayerControllerHostObject>(player);
+        if !force_short_finish && host.duration_known && host.video_info.is_none() {
+            host.audio_player
+        } else {
+            nil
+        }
+    };
+    let audio_playing = audio_player != nil && msg![env; audio_player isPlaying];
     let finish_at = {
         let host = env.objc.borrow::<MPMoviePlayerControllerHostObject>(player);
-        let end = effective_end_time(host);
-        // An explicit `endPlaybackTime` is honoured even when we can't decode
-        // the video track: the app asked for playback to stop at that time.
-        if !env.options.skip_movie_player && use_media_duration
-            && (host.video_info.is_some() || explicit_end_time(host).is_some())
-            && end.is_finite()
-            && end > 0.0
-        {
-            let remaining = (end - playback_position(host))
-                .max(0.0)
-                .min(31_536_000.0);
-            // `remaining` is in movie seconds; the clock advances at
-            // `currentPlaybackRate`, so the wall-clock delay shrinks (or
-            // grows) with the rate.
-            let rate = if host.playback_rate.is_finite() && host.playback_rate > 0.0 {
-                host.playback_rate
-            } else {
-                1.0
-            };
-            start_at + Duration::from_secs_f64(remaining / rate)
-        } else {
-            start_at + Duration::from_millis(150)
-        }
+        // A movie can have decodable audio even if its video is unsupported.
+        // Do not tear down that audio on the short placeholder deadline.
+        let playable_end = playable_movie_end(
+            explicit_end_time(host),
+            host.video_info.as_ref().map(|_| host.duration),
+            host.duration_known.then_some(host.duration),
+            audio_playing,
+        );
+        let rate = effective_movie_playback_rate(host.playback_rate, host.audio_only_timing);
+        movie_finish_delay(
+            playable_end,
+            playback_position(host),
+            rate,
+            force_short_finish,
+        )
+        .and_then(|delay| start_at.checked_add(delay))
     };
     env.objc
         .borrow_mut::<MPMoviePlayerControllerHostObject>(player)
         .finish_scheduled = true;
-    enqueue(
-        env,
-        PendingNotification::PlaybackDidFinish {
-            player,
-            reason: MPMovieFinishReasonPlaybackEnded,
-        },
-        finish_at,
-    );
+    // A tiny rate may put the natural end beyond Duration or Instant.
+    // Leave it pending so a subsequent rate change can schedule it again.
+    if let Some(finish_at) = finish_at {
+        enqueue(
+            env,
+            PendingNotification::PlaybackDidFinish {
+                player,
+                reason: MPMovieFinishReasonPlaybackEnded,
+            },
+            finish_at,
+        );
+    }
 }
 
 /// Schedule the asynchronous lifecycle of a newly-prepared movie. This is the
@@ -851,7 +884,7 @@ fn schedule_preload_sequence(env: &mut Environment, this: id) {
             .content_url;
         let path = ns_url::to_rust_path(env, url);
         if let Ok(bytes) = env.fs.read(&path) {
-            if let Some(duration) = read_mp4_duration(&mut Cursor::new(bytes.as_slice())) {
+            if let Some(duration) = super::mp4_duration(&bytes) {
                 log_dbg!(
                     "MPMoviePlayerController {:?}: {:?} is {:.2}s long",
                     this,
@@ -866,7 +899,7 @@ fn schedule_preload_sequence(env: &mut Environment, this: id) {
             }
             if let Some(info) = MovieVideo::probe(&bytes) {
                 log_dbg!(
-                    "MPMoviePlayerController {:?}: H.264 video is {}x{}",
+                    "MPMoviePlayerController {:?}: video is {}x{}",
                     this,
                     info.width,
                     info.height
@@ -947,8 +980,7 @@ fn schedule_preload_sequence(env: &mut Environment, this: id) {
         metadata_at,
     );
 
-    // If shouldAutoplay is the default (true) and the app didn't disable it,
-    // transition to "playing" automatically.
+    // Embedded players default to autoplay, unlike the fullscreen-only API.
     let should_autoplay = env
         .objc
         .borrow::<MPMoviePlayerControllerHostObject>(this)
@@ -1004,6 +1036,13 @@ fn schedule_playback(env: &mut Environment, this: id, start_at: Instant) {
         start_at,
     );
     schedule_playback_finish(env, this, start_at, true);
+    if uses_movie_window(env) {
+        let host = env.objc.borrow::<MPMoviePlayerControllerHostObject>(this);
+        if host.video_info.is_some() {
+            let view = host.view;
+            present_movie_window(env, this, view);
+        }
+    }
 }
 
 pub const CLASSES: ClassExports = objc_classes! {
@@ -1017,9 +1056,11 @@ pub const CLASSES: ClassExports = objc_classes! {
         content_url: nil,
         view: nil,
         presentation_view_controller: nil,
+        legacy_window: None,
         background_view: nil,
         audio_player: nil,
         audio_synced_state: MPMoviePlaybackStateStopped,
+        audio_only_timing: false,
 
         scaling_mode: MPMovieScalingModeAspectFit,
         fullscreen: false,
@@ -1029,7 +1070,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         control_style: 0,
         source_type: 0,
         repeat_mode: 0,
-        should_autoplay: true,
+        // The original fullscreen-only API preloads, then waits for -play.
+        should_autoplay: !uses_movie_window(env),
 
         initial_playback_time: -1.0,
         end_playback_time: -1.0,
@@ -1267,7 +1309,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (bool)isFullscreen {
     let host = env.objc.borrow::<MPMoviePlayerControllerHostObject>(this);
-    host.fullscreen || host.presentation_view_controller != nil
+    host.fullscreen || host.presentation_view_controller != nil || host.legacy_window.is_some()
 }
 
 - (())setFullscreen:(bool)fullscreen {
@@ -1320,14 +1362,14 @@ pub const CLASSES: ClassExports = objc_classes! {
         .objc
         .borrow::<MPMoviePlayerControllerHostObject>(this);
     if host.playback_state == MPMoviePlaybackStatePlaying {
-        host.playback_rate as f32
+        effective_movie_playback_rate(host.playback_rate, host.audio_only_timing) as f32
     } else {
         0.0
     }
 }
 - (())setCurrentPlaybackRate:(f32)rate {
-    // Negative and non-finite rates are meaningless for playback; iOS
-    // clamps to 0.0 (paused) rather than storing garbage in the clock.
+    // Reverse playback is not implemented; pause for negative or non-finite
+    // requests rather than storing them in the forward-only clock.
     let rate = if rate.is_finite() {
         rate.max(0.0) as f64
     } else {
@@ -1394,7 +1436,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         () = msg![env; audio_player stop];
         () = msg![env; audio_player setCurrentTime:current_time];
         if playing {
-            let _started: bool = msg![env; audio_player play];
+            let started: bool = msg![env; audio_player play];
+            let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(this);
+            host.audio_only_timing = started && host.video_info.is_none() && host.duration_known;
         }
     }
     if playing {
@@ -1661,6 +1705,7 @@ fn stop_movie_audio(env: &mut Environment, player: id) {
         let audio_player = host.audio_player;
         host.audio_player = nil;
         host.audio_synced_state = MPMoviePlaybackStateStopped;
+        host.audio_only_timing = false;
         audio_player
     };
     if audio_player != nil {
@@ -1724,12 +1769,13 @@ fn sync_movie_audio(env: &mut Environment, player: id) {
                 }
             }
 
+            let mut audio_started = false;
             if audio_player != nil {
                 let loops: NSInteger = if looping { -1 } else { 0 };
                 () = msg![env; audio_player setNumberOfLoops:loops];
                 // Resume a paused queue as-is. Do not rewind queued PCM.
-                let started: bool = msg![env; audio_player play];
-                if !started {
+                audio_started = msg![env; audio_player play];
+                if !audio_started {
                     log!("Warning: MPMoviePlayerController: embedded audio output could not start");
                 } else {
                     log_dbg!("MPMoviePlayerController: audio started/resumed at {:.3}s", playback_time);
@@ -1741,6 +1787,8 @@ fn sync_movie_audio(env: &mut Environment, player: id) {
             if previous_state != MPMoviePlaybackStatePlaying {
                 let now = Instant::now();
                 let host = env.objc.borrow_mut::<MPMoviePlayerControllerHostObject>(player);
+                host.audio_only_timing =
+                    audio_started && host.video_info.is_none() && host.duration_known;
                 host.clock_offset = playback_time;
                 host.clock_started = Some(now);
                 cancel_pending_playback_finish(env, player);
@@ -1871,10 +1919,17 @@ fn movie_geometry_in_parent(
 fn update_fullscreen_movie_view_frame(env: &mut Environment, player: id, view: id) {
     let (fullscreen, automatic, requested, last_layout) = {
         let host = env.objc.borrow::<MPMoviePlayerControllerHostObject>(player);
+        // Legacy movies used a fixed +90° landscape rotation. The app
+        // could then transform the movie window, including its controls.
+        // https://github.com/cokecoffe/ios-demo/blob/master/MoviePlayer_iPhone/Classes/MyOverlayView.m#L57-L75
+        let legacy = host.legacy_window.is_some();
+        let orientation = host
+            .requested_orientation
+            .or(legacy.then_some(DeviceOrientation::LandscapeLeft));
         (
             host.fullscreen,
-            host.presentation_view_controller != nil,
-            host.requested_orientation,
+            legacy || host.presentation_view_controller != nil,
+            orientation,
             host.last_movie_layout,
         )
     };
@@ -2097,6 +2152,12 @@ pub(super) fn handle_players(env: &mut Environment) {
             }
         }
 
+        // A movie event is a run-loop callback, just like an NSTimer.
+        // Drain temporary objects such as UIApplication.windows snapshots
+        // before the next event so they do not keep old windows alive.
+        // https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/MemoryMgmt/Articles/mmAutoreleasePools.html
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+
         // For PlaybackDidFinish we must update playbackState BEFORE posting,
         // so observers that read [player playbackState] see Stopped.
         if matches!(notif, PendingNotification::PlaybackDidFinish { .. }) {
@@ -2136,6 +2197,7 @@ pub(super) fn handle_players(env: &mut Environment) {
 
         // Release the retain we took when queuing this notification.
         release(env, player);
+        release(env, pool);
     }
 }
 
@@ -2151,9 +2213,101 @@ fn post_finish(env: &mut Environment, player: id, reason: NSInteger) {
 }
 
 #[cfg(test)]
-mod movie_orientation_tests {
+mod movie_player_tests {
     use super::*;
     use std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn movie_window_is_available_for_overlays_and_restores_the_key_window() {
+        let _lock = crate::environment::ENVIRONMENT_TEST_LOCK.lock().unwrap();
+        let options = crate::options::Options {
+            headless: true,
+            popup_errors: false,
+            ..Default::default()
+        };
+        let icon = crate::image::Image::from_pixels(1, 1, vec![0; 4]);
+        let env = &mut Environment::new_without_app(options, icon).unwrap();
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let app = crate::frameworks::uikit::ui_application::create_test_application(env);
+        let screen: id = msg_class![env; UIScreen mainScreen];
+        let bounds: CGRect = msg![env; screen bounds];
+        let window: id = msg_class![env; UIWindow alloc];
+        let window: id = msg![env; window initWithFrame:bounds];
+        () = msg![env; window makeKeyAndVisible];
+        let player: id = msg_class![env; MPMoviePlayerController new];
+        let view = ensure_view(env, player);
+        present_movie_window(env, player, view);
+        let movie: id = msg![env; app keyWindow];
+        assert_ne!(movie, window);
+        assert_ne!(movie, nil);
+        let actual: id = msg![env; view superview];
+        assert_eq!(actual, movie);
+        present_movie_window(env, player, view);
+        let actual: id = msg![env; app keyWindow];
+        assert_eq!(actual, movie);
+        dismiss_unparented_movie_view(env, player);
+        let actual: id = msg![env; app keyWindow];
+        assert_eq!(actual, window);
+        let actual: id = msg![env; view superview];
+        assert_eq!(actual, nil);
+        assert!(!env.framework_state.uikit.ui_view.ui_window.windows.contains(&movie));
+
+        // A player with an embedded view leaves the app's hierarchy intact.
+        () = msg![env; window addSubview:view];
+        present_movie_window(env, player, view);
+        let actual: id = msg![env; app keyWindow];
+        assert_eq!(actual, window);
+        let actual: id = msg![env; view superview];
+        assert_eq!(actual, window);
+        release(env, player);
+        release(env, window);
+        release(env, pool);
+    }
+
+    #[test]
+    fn embedded_audio_fallback_uses_the_rate_it_can_play() {
+        let end = playable_movie_end(None, None, Some(35.0), true);
+        for request in [0.5, 2.0] {
+            let rate = effective_movie_playback_rate(request, true);
+            assert_eq!(rate, 1.0);
+            assert_eq!(
+                movie_finish_delay(end, 5.0, rate, false),
+                Some(Duration::from_secs(30))
+            );
+        }
+        let bounded_end = playable_movie_end(Some(12.0), None, Some(35.0), true);
+        assert_eq!(
+            movie_finish_delay(bounded_end, 5.0, 1.0, false),
+            Some(Duration::from_secs(7))
+        );
+    }
+
+    #[test]
+    fn video_clock_keeps_valid_rates_and_defers_unrepresentably_slow_finish() {
+        let end = playable_movie_end(None, Some(35.0), None, false);
+        let fast = effective_movie_playback_rate(2.0, false);
+        let tiny = effective_movie_playback_rate(f64::from(f32::MIN_POSITIVE), false);
+        assert_eq!(
+            movie_finish_delay(end, 5.0, fast, false),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(movie_finish_delay(end, 5.0, tiny, false), None);
+    }
+
+    #[test]
+    fn skip_and_unplayable_media_keep_the_short_finish_deadline() {
+        let fallback = Some(Duration::from_millis(150));
+        let no_audio = playable_movie_end(None, None, Some(35.0), false);
+        let unknown_duration = playable_movie_end(None, None, None, true);
+        let playable = playable_movie_end(None, None, Some(35.0), true);
+
+        assert_eq!(movie_finish_delay(no_audio, 0.0, 1.0, false), fallback);
+        assert_eq!(
+            movie_finish_delay(unknown_duration, 0.0, 1.0, false),
+            fallback
+        );
+        assert_eq!(movie_finish_delay(playable, 0.0, 1.0, true), fallback);
+    }
 
     #[test]
     fn legacy_landscape_movie_cancels_canvas_rotation_once() {
