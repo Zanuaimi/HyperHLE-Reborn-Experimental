@@ -2956,7 +2956,7 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
             );
             if should_trace_draw(dn, count, large_draw_index) {
                 let mut prog: GLint = 0;
-                if !native_es1 {
+                if gles.is_es2() {
                     gles.GetIntegerv(0x8B8D /*CURRENT_PROGRAM*/, &mut prog);
                 }
                 let mut tex: GLint = 0;
@@ -2964,7 +2964,7 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
                 gles.GetIntegerv(0x84E0 /*ACTIVE_TEXTURE*/, &mut active_texture);
                 gles.GetIntegerv(0x8069 /*TEXTURE_BINDING_2D*/, &mut tex);
                 let mut maxa: GLint = 0;
-                if !native_es1 {
+                if gles.is_es2() {
                     gles.GetIntegerv(0x8869 /*MAX_VERTEX_ATTRIBS*/, &mut maxa);
                 }
                 // Blend / depth / scissor state (layering suspects).
@@ -3016,8 +3016,8 @@ fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsize
                     ));
                 }
                 log!("{}", line);
-                // Shader attribute state is unavailable to a native ES1 driver.
-                if !native_es1 {
+                // Query shader attributes only on a programmable backend.
+                if gles.is_es2() {
                     let mut en: GLint = 0;
                     gles.GetVertexAttribiv(1, 0x8622, &mut en);
                     let mut vbo: GLint = 0;
@@ -3418,7 +3418,7 @@ unsafe fn log_indexed_draw_trace(
     let mut max_attributes: GLint = 0;
     gles.GetIntegerv(0x84E0 /* GL_ACTIVE_TEXTURE */, &mut active_texture);
     gles.GetIntegerv(0x8069 /* GL_TEXTURE_BINDING_2D */, &mut texture);
-    if !native_es1 {
+    if gles.is_es2() {
         gles.GetIntegerv(0x8B8D /* GL_CURRENT_PROGRAM */, &mut program);
         gles.GetIntegerv(0x8869 /* GL_MAX_VERTEX_ATTRIBS */, &mut max_attributes);
     }

@@ -293,8 +293,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     {
         env.objc.borrow_mut::<UIWebViewHostObject>(this).current_url = ns_url;
     }
-    let load_id = begin_load(env, this);
-    fire_did_start_load(env, this);
+    let Some(load_id) = begin_load(env, this) else {
+        return;
+    };
 
     // File requests refer to the guest filesystem, including zipped apps.
     // Never give a guest file path to the host browser.
@@ -373,8 +374,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
     cancel_current_load(env, this, "A new request replaced the current WebView load.");
-    let load_id = begin_load(env, this);
-    fire_did_start_load(env, this);
+    let Some(load_id) = begin_load(env, this) else {
+        return;
+    };
 
     load_html_content(env, this, html_str, &base_url, load_id);
 }
@@ -396,8 +398,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
     cancel_current_load(env, this, "A new request replaced the current WebView load.");
-    let load_id = begin_load(env, this);
-    fire_did_start_load(env, this);
+    let Some(load_id) = begin_load(env, this) else {
+        return;
+    };
 
     // Read the payload out of the guest NSData.
     let payload = if data != nil {
@@ -527,8 +530,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, current);
     env.objc.borrow_mut::<UIWebViewHostObject>(this).current_url = back_url;
     let url = to_rust_string(env, back_url).into_owned();
-    let load_id = begin_load(env, this);
-    fire_did_start_load(env, this);
+    let Some(load_id) = begin_load(env, this) else {
+        return;
+    };
 
     let overlay_id = env.objc.borrow::<UIWebViewHostObject>(this).overlay_id;
     if overlay_id >= 0 && android_web_view::can_go_back(overlay_id) {
@@ -560,8 +564,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     release(env, current);
     env.objc.borrow_mut::<UIWebViewHostObject>(this).current_url = fwd_url;
     let url = to_rust_string(env, fwd_url).into_owned();
-    let load_id = begin_load(env, this);
-    fire_did_start_load(env, this);
+    let Some(load_id) = begin_load(env, this) else {
+        return;
+    };
 
     let overlay_id = env.objc.borrow::<UIWebViewHostObject>(this).overlay_id;
     if overlay_id >= 0 && android_web_view::can_go_forward(overlay_id) {
@@ -1472,7 +1477,7 @@ pub(crate) fn retry_pending_loads_in_subtree(env: &mut Environment, root: id) {
     }
 }
 
-fn begin_load(env: &mut Environment, this: id) -> android_web_view::WebViewLoadId {
+fn begin_load(env: &mut Environment, this: id) -> Option<android_web_view::WebViewLoadId> {
     let host = env.objc.borrow_mut::<UIWebViewHostObject>(this);
     host.load_id = host.load_id.wrapping_add(1).max(1);
     host.loading = true;
@@ -1480,7 +1485,18 @@ fn begin_load(env: &mut Environment, this: id) -> android_web_view::WebViewLoadI
     host.pending_load = None;
     host.deferred_polls = 0;
     host.last_deferred_retry = None;
-    host.load_id
+    let load_id = host.load_id;
+
+    // webViewDidStartLoad: may synchronously stop or replace this request.
+    fire_did_start_load(env, this);
+    let current = env.objc.borrow::<UIWebViewHostObject>(this);
+    current.active_load(load_id)
+}
+
+impl UIWebViewHostObject {
+    fn active_load(&self, load_id: i32) -> Option<i32> {
+        (self.loading && self.load_id == load_id).then_some(load_id)
+    }
 }
 
 fn fail_load(env: &mut Environment, this: id, error: id) {
@@ -1782,6 +1798,20 @@ mod tests {
         assert!(!url_has_no_host("file:///var/mobile/Documents/index.html"));
         assert!(!url_has_no_host("FILE:///index.html"));
         assert!(!url_has_no_host("index.html"));
+    }
+
+    #[test]
+    fn a_delegate_can_stop_or_replace_the_starting_load() {
+        let mut view = super::UIWebViewHostObject::default();
+        view.load_id = 7;
+        view.loading = true;
+        assert_eq!(view.active_load(7), Some(7));
+        view.loading = false;
+        assert_eq!(view.active_load(7), None);
+        view.loading = true;
+        view.load_id = 8;
+        assert_eq!(view.active_load(7), None);
+        assert_eq!(view.active_load(8), Some(8));
     }
 
     #[test]
