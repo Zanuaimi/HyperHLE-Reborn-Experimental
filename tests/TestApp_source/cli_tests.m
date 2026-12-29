@@ -35,6 +35,7 @@
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -661,6 +662,26 @@ int test_UIView_flexible_margins(void) {
 @interface UIView (NavigationLayoutTest)
 - (UIView *)superview;
 @end
+
+@interface LandscapeNavigationProbe : UIViewController
+@end
+@implementation LandscapeNavigationProbe
+- (BOOL)shouldAutorotateToInterfaceOrientation:(int)orientation {
+  return orientation == 4;
+}
+@end
+
+int test_UINavigationController_legacy_orientation(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  LandscapeNavigationProbe *child = [[LandscapeNavigationProbe alloc] initWithNibName:nil bundle:nil];
+  UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:child];
+  int result = [nav shouldAutorotateToInterfaceOrientation:1] ||
+               ![nav shouldAutorotateToInterfaceOrientation:4];
+  [nav release];
+  [child release];
+  [pool drain];
+  return result;
+}
 
 // Match the legacy navigation container contract, including presenting a
 // controller after its nib-sized child was already loaded. This catches the
@@ -1817,6 +1838,13 @@ int test_NSBundle_resource_subdirectory(void) {
     return -4;
   if ([bundle pathForResource:@"transition" ofType:@"txt"] != nil)
     return -5;
+  // https://developer.apple.com/documentation/foundation/bundle/path(forresource:oftype:indirectory:)-swift.type.method
+  NSString *root = [bundle bundlePath];
+  NSString *info = [NSBundle pathForResource:@"Info" ofType:@"plist" inDirectory:root];
+  if (![info isEqualToString:[root stringByAppendingPathComponent:@"Info.plist"]])
+    return -6;
+  if ([NSBundle pathForResource:@"Info" ofType:@"plist" inDirectory:info] != nil)
+    return -7;
   return 0;
 }
 
@@ -4109,6 +4137,22 @@ static void *check_custom_stack(void *arg) {
       check_thread_stack(stack->size) != 0)
     return NULL;
   return arg;
+}
+
+int test_pthread_scheduling_attributes() {
+  pthread_attr_t attr;
+  struct sched_param input = {.sched_priority = 17}, output = {0};
+  int policy = -1;
+  if (pthread_attr_init(&attr) != 0)
+    return 1;
+  if (pthread_attr_setschedpolicy(&attr, SCHED_RR) ||
+      pthread_attr_getschedpolicy(&attr, &policy) || policy != SCHED_RR)
+    return 2;
+  if (pthread_attr_setschedparam(&attr, &input) ||
+      pthread_attr_getschedparam(&attr, &output) ||
+      input.sched_priority != output.sched_priority)
+    return 3;
+  return pthread_attr_destroy(&attr);
 }
 
 int test_pthread_custom_stack() {
@@ -9498,6 +9542,7 @@ int test_UIView_animation_default_delegate_selectors(void);
 int test_UIApplication_headless_orientation_and_idle_timer(void);
 int test_UIDevice_orientation_notifications(void);
 int test_UIWindow_manual_orientation_lock(void);
+int test_MPVolumeSettingsAlert(void);
 int test_AudioQueue_buffer_capacities(void);
 int test_AudioFileStream_wave_pcm_and_openal_static_buffer(void);
 #ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
@@ -9895,6 +9940,7 @@ struct {
     FUNC_DEF(test_synchronized),
     FUNC_DEF(test_read_directory_as_fd),
     FUNC_DEF(test_pthread_get_stacksize_np),
+    FUNC_DEF(test_pthread_scheduling_attributes),
     FUNC_DEF(test_pthread_custom_stack),
     FUNC_DEF(test_guest_priority),
     FUNC_DEF(test_sigsuspend),
@@ -10087,6 +10133,7 @@ struct {
     FUNC_DEF(test_objc_dynamic_class_pair),
     FUNC_DEF(test_UIViewController_nib_name_selection),
     FUNC_DEF(test_UIView_flexible_margins),
+    FUNC_DEF(test_UINavigationController_legacy_orientation),
     FUNC_DEF(test_UINavigationController_modal_layout),
     FUNC_DEF(test_UINib_top_level_objects_exclude_proxies),
     FUNC_DEF(test_UINib_visible_windows_become_key),
@@ -10125,6 +10172,7 @@ struct {
     FUNC_DEF(test_UIApplication_headless_orientation_and_idle_timer),
     FUNC_DEF(test_UIDevice_orientation_notifications),
     FUNC_DEF(test_UIWindow_manual_orientation_lock),
+    FUNC_DEF(test_MPVolumeSettingsAlert),
     FUNC_DEF(test_AudioQueue_buffer_capacities),
     FUNC_DEF(test_AudioFileStream_wave_pcm_and_openal_static_buffer),
 #ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
@@ -10847,6 +10895,31 @@ int test_UIDevice_orientation_notifications(void) {
   [app setStatusBarOrientation:previousStatus];
   [center removeObserver:observer];
   [observer release];
+  [pool drain];
+  return result;
+}
+
+// https://developer.apple.com/documentation/mediaplayer/mpvolumesettingsalertisvisible()
+int test_MPVolumeSettingsAlert(void) {
+  void (*show)(void) = dlsym(RTLD_DEFAULT, "MPVolumeSettingsAlertShow");
+  void (*hide)(void) = dlsym(RTLD_DEFAULT, "MPVolumeSettingsAlertHide");
+  BOOL (*visible)(void) = dlsym(RTLD_DEFAULT, "MPVolumeSettingsAlertIsVisible");
+  if (!show || !hide || !visible)
+    return -1;
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  UIWindow *original = [[[UIApplication sharedApplication] keyWindow] retain];
+  UIWindow *window = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 320, 480)];
+  [window makeKeyAndVisible];
+  show();
+  show();
+  int result = visible() ? 0 : -2;
+  hide();
+  if (visible())
+    result = -3;
+  hide();
+  [window release];
+  [original makeKeyAndVisible];
+  [original release];
   [pool drain];
   return result;
 }

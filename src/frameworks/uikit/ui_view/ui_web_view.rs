@@ -235,6 +235,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         host.overlay_id,
     );
     if overlay_id >= 0 {
+        env.framework_state.uikit.ui_view.web_overlays.retain(|&view| view != this);
         android_web_view::hide(overlay_id);
     }
     release(env, current_url);
@@ -262,8 +263,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 // =========================================================================
 
 - (())loadRequest:(id)request { // NSURLRequest*
-    let url_string: String = if request != nil {
-        let url: id = msg![env; request URL];
+    let url: id = if request == nil { nil } else { msg![env; request URL] };
+    let url_string: String = if url != nil {
         let url_desc: id = msg![env; url description];
         if url_desc != nil { to_rust_string(env, url_desc).into_owned() } else { String::new() }
     } else {
@@ -294,6 +295,26 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     let load_id = begin_load(env, this);
     fire_did_start_load(env, this);
+
+    // File requests refer to the guest filesystem, including zipped apps.
+    // Never give a guest file path to the host browser.
+    let is_file: bool = url != nil && msg![env; url isFileURL];
+    if is_file || url_string.starts_with('/') {
+        let path: id = msg![env; url path];
+        if path != nil {
+            let path = to_rust_string(env, path);
+            let extension = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            if matches!(extension.as_str(), "html" | "htm" | "xhtml") {
+                if let Ok(bytes) = env.fs.read(crate::fs::GuestPath::new(&path)) {
+                    load_html_content(env, this, decode_html(&bytes), &url_string, load_id);
+                    return;
+                }
+            }
+        }
+        log!("UIWebView: could not read guest document {}", url_string);
+        finish_fallback_load(env, this, &url_string, false);
+        return;
+    }
 
     let network_access = env.options.network_access;
     if !network_access_allows_url(&url_string, network_access) {
@@ -355,33 +376,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let load_id = begin_load(env, this);
     fire_did_start_load(env, this);
 
-    if android_web_view::native_webview_available() {
-        if overlay_load(env, this, None, Some((&html_str, "text/html", &base_url)), load_id) {
-            return;
-        }
-        // The bridge is up, but the view has no on-screen extent yet.
-        log!(
-            "UIWebView: deferring HTML load until the view is laid out ({})",
-            deferred_load_context(env, this)
-        );
-        {
-            let host_obj = env.objc.borrow_mut::<UIWebViewHostObject>(this);
-            host_obj.pending_load = Some(PendingLoad::Data(
-                html_str,
-                "text/html".to_string(),
-                base_url,
-            ));
-            host_obj.deferred_polls = 0;
-            host_obj.last_deferred_retry = Some(Instant::now());
-        }
-        return;
-    }
-    log!("UIWebView: native WebView bridge not available; using fallback rendering");
-
-    // Desktop fallback: write the HTML to a temp file and snapshot it.
-    let frame: CGRect = msg![env; this frame];
-    let rendered = render_html_to_layer(env, this, &html_str, frame);
-    finish_fallback_load(env, this, "loadHTMLString", rendered);
+    load_html_content(env, this, html_str, &base_url, load_id);
 }
 
 - (())loadData:(id)data            // NSData*
@@ -747,20 +742,6 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 }
 
-// =========================================================================
-// MARK: - View hierarchy (overlay teardown)
-// =========================================================================
-
-- (())removeFromSuperview {
-    cancel_current_load(env, this, "The WebView was removed while its load was in progress.");
-    let overlay_id = env.objc.borrow::<UIWebViewHostObject>(this).overlay_id;
-    if overlay_id >= 0 {
-        android_web_view::hide(overlay_id);
-        env.objc.borrow_mut::<UIWebViewHostObject>(this).overlay_id = -2;
-    }
-    () = msg_super![env; this removeFromSuperview];
-}
-
 // https://developer.apple.com/documentation/uikit/uiwebview/scrollview
 - (id)scrollView {
     let scroll = env.objc.borrow::<UIWebViewHostObject>(this).scroll_view;
@@ -815,6 +796,35 @@ pub const CLASSES: ClassExports = objc_classes! {
 // for the UIWebView. This gives apps like Google Mobile a visible web page
 // instead of a blank rectangle, at the cost of interactivity.
 
+// Legacy pages often declare their encoding in a Content-Type meta tag.
+// Preserve a BOM when passing converted text to a browser so the original
+// declaration cannot reinterpret the UTF-8 bytes.
+fn decode_html(bytes: &[u8]) -> String {
+    use encoding_rs::{Encoding, UTF_8};
+    let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
+    let encoding = Encoding::for_bom(bytes)
+        .map(|(encoding, _)| encoding)
+        .or_else(|| {
+            let (_, value) = prefix.split_once("charset")?;
+            let value = value.trim_start().strip_prefix('=')?.trim_start();
+            let label = value
+                .trim_start_matches(['"', '\''])
+                .split(['"', '\'', ' ', ';', '>', '/'])
+                .next()?;
+            Encoding::for_label(label.as_bytes())
+        })
+        .unwrap_or(UTF_8);
+    let (text, _, _) = encoding.decode(bytes);
+    format!("\u{feff}{text}")
+}
+
+#[test]
+fn local_html_respects_legacy_charset_and_bom() {
+    let page = b"<meta charset='euc-kr'>\xb0\xa1";
+    assert_eq!(decode_html(page), "\u{feff}<meta charset='euc-kr'>가");
+    assert_eq!(decode_html(b"\xff\xfeA\0"), "\u{feff}A");
+}
+
 /// Counter used for unique temp filenames.
 static SNAP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -864,6 +874,7 @@ fn snapshot_url_with_chromium(
         .arg("--headless=new")
         .arg("--disable-gpu")
         .arg("--hide-scrollbars")
+        .args(url.starts_with("file://").then_some("--default-background-color=00000000"))
         .arg("--no-sandbox")
         .arg("--disable-dev-shm-usage")
         .arg(format!("--window-size={},{}", width, height))
@@ -983,6 +994,42 @@ fn render_html_to_layer(env: &mut Environment, this: id, html: &str, frame: CGRe
     rendered
 }
 
+fn load_html_content(
+    env: &mut Environment,
+    this: id,
+    html_str: String,
+    base_url: &str,
+    load_id: android_web_view::WebViewLoadId,
+) {
+    if android_web_view::native_webview_available() {
+        if overlay_load(env, this, None, Some((&html_str, "text/html", base_url)), load_id) {
+            return;
+        }
+        // The bridge is up, but the view has no on-screen extent yet.
+        log!(
+            "UIWebView: deferring HTML load until the view is laid out ({})",
+            deferred_load_context(env, this)
+        );
+        {
+            let host_obj = env.objc.borrow_mut::<UIWebViewHostObject>(this);
+            host_obj.pending_load = Some(PendingLoad::Data(
+                html_str,
+                "text/html".to_string(),
+                base_url.to_owned(),
+            ));
+            host_obj.deferred_polls = 0;
+            host_obj.last_deferred_retry = Some(Instant::now());
+        }
+        return;
+    }
+    log!("UIWebView: native WebView bridge not available; using fallback rendering");
+
+    // Desktop fallback: write the HTML to a temp file and snapshot it.
+    let frame: CGRect = msg![env; this frame];
+    let rendered = render_html_to_layer(env, this, &html_str, frame);
+    finish_fallback_load(env, this, "loadHTMLString", rendered);
+}
+
 fn finish_fallback_load(env: &mut Environment, this: id, url: &str, rendered: bool) {
     if rendered {
         finish_load(env, this);
@@ -993,9 +1040,39 @@ fn finish_fallback_load(env: &mut Environment, this: id, url: &str, rendered: bo
     }
 }
 
+// Native overlays are outside the CALayer tree. Keep the loaded page alive
+// while its view or an ancestor is hidden or detached from the window.
+// https://developer.apple.com/documentation/uikit/uiview/ishidden
+pub(super) fn sync_overlays(env: &mut Environment) {
+    let views = env.framework_state.uikit.ui_view.web_overlays.clone();
+    for &view in &views {
+        retain(env, view);
+    }
+    for view in views {
+        overlay_show_or_update(env, view);
+        release(env, view);
+    }
+}
+
 // =========================================================================
 // MARK: - Native overlay plumbing
 // =========================================================================
+
+fn overlay_visible(env: &mut Environment, mut view: id) -> bool {
+    let window: id = msg![env; view window];
+    if window == nil {
+        return false;
+    }
+    while view != nil {
+        let layer = env.objc.borrow::<UIViewHostObject>(view).layer;
+        let hidden: bool = msg![env; layer isHidden];
+        if hidden {
+            return false;
+        }
+        view = env.objc.borrow::<UIViewHostObject>(view).superview;
+    }
+    true
+}
 
 /// Map the webview's guest frame to host window pixels and create/position
 /// the native overlay. Returns the overlay id, or `None` if the view has no
@@ -1004,7 +1081,14 @@ fn overlay_show_or_update(env: &mut Environment, this: id) -> Option<i32> {
     if !android_web_view::native_webview_available() {
         return None;
     }
-    let frame: CGRect = msg![env; this frame];
+    let current = env.objc.borrow::<UIWebViewHostObject>(this).overlay_id;
+    let visible = overlay_visible(env, this);
+    if current >= 0 && !visible {
+        android_web_view::set_bounds(current, 0, 0, 0, 0);
+        return Some(current);
+    }
+    let bounds: CGRect = msg![env; this bounds];
+    let frame: CGRect = msg![env; this convertRect:bounds toView:nil];
     let (mut x, mut y, mut w, mut h) = env.window().guest_frame_to_window_px(frame);
     if w <= 0 || h <= 0 {
         // The view itself has no extent yet. Apps commonly add the web
@@ -1029,19 +1113,19 @@ fn overlay_show_or_update(env: &mut Environment, this: id) -> Option<i32> {
         log!("UIWebView overlay skipped: view has no on-screen extent yet");
         return None;
     }
-    let current = env.objc.borrow::<UIWebViewHostObject>(this).overlay_id;
     if current == -2 {
         // First show: create the overlay seeded with a blank page; the
         // caller immediately navigates or loads data into it.
         let oid = android_web_view::show(x, y, w, h, env.options.network_access);
-        let host = env.objc.borrow_mut::<UIWebViewHostObject>(this);
-        if oid >= 0 {
-            host.overlay_id = oid;
-            Some(oid)
-        } else {
-            host.overlay_id = -2;
-            None
+        if oid < 0 {
+            return None;
         }
+        env.objc.borrow_mut::<UIWebViewHostObject>(this).overlay_id = oid;
+        env.framework_state.uikit.ui_view.web_overlays.push(this);
+        if !visible {
+            android_web_view::set_bounds(oid, 0, 0, 0, 0);
+        }
+        Some(oid)
     } else if current >= 0 {
         android_web_view::set_bounds(current, x, y, w, h);
         Some(current)
