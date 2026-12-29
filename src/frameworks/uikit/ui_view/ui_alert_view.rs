@@ -793,6 +793,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dismissWithClickedButtonIndex:(NSInteger)button_index animated:(bool)_animated {
+    if !env.objc.borrow::<UIAlertViewHostObject>(this).visible {
+        return;
+    }
     retain(env, this);
     let was_shown = {
         let host = env.objc.borrow_mut::<UIAlertViewHostObject>(this);

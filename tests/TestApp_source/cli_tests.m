@@ -449,6 +449,12 @@ int test_UIAlertView_show_is_nonblocking(void) {
        delegate->order[0] != 0 || delegate->order[1] != 1 ||
        delegate->order[2] != 2))
     result = -2;
+  // A duplicate dismissal must not invoke the reload action a second time.
+  [alert dismissWithClickedButtonIndex:1 animated:NO];
+  if (result == 0 &&
+      ([alert isVisible] || delegate->clickedCount != 1 ||
+       delegate->orderCount != 3))
+    result = -3;
   [alert release];
   [delegate release];
   [pool drain];
