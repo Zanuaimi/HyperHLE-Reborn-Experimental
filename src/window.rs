@@ -4427,6 +4427,18 @@ impl Window {
         }
     }
 
+    pub(crate) fn is_landscape_readback(&self) -> bool {
+        self.landscape_readback
+    }
+
+    pub(crate) fn alert_canvas_angle(&self) -> f32 {
+        if self.landscape_readback || self.interface_oriented_screen {
+            0.0
+        } else {
+            -self.current_rotation().rotation_angle()
+        }
+    }
+
     pub(crate) fn compositor_rotation_matrix(&self) -> Matrix<2> {
         if self.landscape_readback {
             Matrix::identity()

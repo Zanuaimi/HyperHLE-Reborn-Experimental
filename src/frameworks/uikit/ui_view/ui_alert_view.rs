@@ -15,7 +15,7 @@ use crate::frameworks::core_graphics::cg_affine_transform::{
 };
 use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::{ns_string, NSInteger, NSUInteger};
-use crate::frameworks::uikit::ui_font::UILineBreakModeWordWrap;
+use crate::frameworks::uikit::ui_font::{UITextAlignmentCenter, UILineBreakModeWordWrap};
 use super::ui_control::{UIControlEventTouchUpInside, UIControlStateNormal};
 use crate::objc::{
     id, msg, msg_class, msg_super, nil, objc_classes, release, retain, Class, ClassExports,
@@ -62,6 +62,7 @@ impl HostObject for UIAlertViewHostObject {}
 pub struct State {
     /// The alert whose text field is currently the first responder, if any.
     pub active_text_alert: Option<id>,
+    panels: Vec<id>,
 }
 
 /// Builds a host-rendered alert panel and adds it to the app's key window.
@@ -122,7 +123,8 @@ pub(crate) fn present_alert_panel(
     let button_count = button_titles.len();
     let columns = if button_count == 2 { 2 } else { 1 };
     let button_rows = button_count.div_ceil(columns);
-    let panel_width = (window_bounds.size.width - 32.0).clamp(180.0, 280.0);
+    let short_side = window_bounds.size.width.min(window_bounds.size.height);
+    let panel_width = (short_side - 32.0).clamp(180.0, 280.0);
     let panel_height = content_height + button_rows as CGFloat * 40.0;
     let panel_rect = CGRect {
         origin: CGPoint {
@@ -137,8 +139,14 @@ pub(crate) fn present_alert_panel(
 
     let panel: id = msg_class![env; UIView alloc];
     let panel: id = msg![env; panel initWithFrame:panel_rect];
-    let panel_color: id = msg_class![env; UIColor colorWithWhite:0.10 alpha:0.96];
+    let panel_color: id = msg_class![env; UIColor colorWithRed:0.12 green:0.19 blue:0.31 alpha:0.98];
     let _: () = msg![env; panel setBackgroundColor:panel_color];
+    let border: id = msg_class![env; UIColor colorWithRed:0.60 green:0.70 blue:0.83 alpha:1.0];
+    let border: crate::frameworks::core_graphics::cg_color::CGColorRef = msg![env; border CGColor];
+    let layer: id = msg![env; panel layer];
+    () = msg![env; layer setCornerRadius:12.0];
+    () = msg![env; layer setBorderWidth:1.0];
+    () = msg![env; layer setBorderColor:border];
 
     let inner_width = panel_width - 24.0;
     if has_title {
@@ -215,7 +223,7 @@ pub(crate) fn present_alert_panel(
         .register_host_selector(button_selector.to_string(), &mut env.mem);
     let button_width =
         (inner_width - 8.0 * (columns - 1) as CGFloat) / columns as CGFloat;
-    let background: id = msg_class![env; UIColor colorWithWhite:0.24 alpha:1.0];
+    let background: id = msg_class![env; UIColor colorWithRed:0.29 green:0.40 blue:0.56 alpha:1.0];
     let white: id = msg_class![env; UIColor whiteColor];
     for (index, title) in button_titles.iter().enumerate() {
         let button_frame = CGRect {
@@ -232,6 +240,8 @@ pub(crate) fn present_alert_panel(
         release(env, title_id);
         () = msg![env; button setTitleColor:white forState:UIControlStateNormal];
         () = msg![env; button setBackgroundColor:background];
+        let layer: id = msg![env; button layer];
+        () = msg![env; layer setCornerRadius:6.0];
         let button_index = index as NSInteger;
         () = msg![env; button setTag:button_index];
         () = msg![env; button addTarget:target action:action
@@ -240,19 +250,13 @@ pub(crate) fn present_alert_panel(
         release(env, button);
     }
 
-    // The window's coordinate space is the device's *portrait* space even
-    // when the app runs in landscape: the app rotates its own drawing and
-    // the presenter rotates the finished frame. A panel built by the host
-    // has to pre-rotate itself the same way, or it shows up sideways.
-    let panel_transform =
-        panel_transform_for_orientation(env.window().current_rotation());
-    let _: () = msg![env; panel setTransform:panel_transform];
-
     // Apply any hidden/alpha the app set before `-show`.
     let _: () = msg![env; panel setHidden:hidden];
     let _: () = msg![env; panel setAlpha:alpha];
 
     let _: () = msg![env; window addSubview:panel];
+    env.framework_state.uikit.ui_alert_view.panels.push(panel);
+    layout_alert_panels(env);
     log!(
         "Alert panel: showing {:?} with {} button(s) on window {:?}",
         target,
@@ -262,20 +266,45 @@ pub(crate) fn present_alert_panel(
     Some(panel)
 }
 
-/// Compensates for the presenter's rotation of the finished frame, so a panel
-/// laid out in the window's portrait space appears upright on a rotated
-/// display. The signs match what the app's own EAGL view effectively does:
-/// landscape content is drawn a quarter turn away from portrait.
-fn panel_transform_for_orientation(
-    orientation: crate::window::DeviceOrientation,
-) -> CGAffineTransform {
-    use crate::window::DeviceOrientation;
-    let quarter = std::f32::consts::FRAC_PI_2;
-    match orientation {
-        DeviceOrientation::Portrait => CGAffineTransformIdentity,
-        DeviceOrientation::PortraitUpsideDown => CGAffineTransform::make_rotation(std::f32::consts::PI),
-        DeviceOrientation::LandscapeLeft => CGAffineTransform::make_rotation(quarter),
-        DeviceOrientation::LandscapeRight => CGAffineTransform::make_rotation(-quarter),
+/// Keep alert drawing and hit testing in the compositor's canvas.
+pub(crate) fn layout_alert_panels(env: &mut crate::Environment) {
+    if env.framework_state.uikit.ui_alert_view.panels.is_empty() {
+        return;
+    }
+    let panels = env.framework_state.uikit.ui_alert_view.panels.clone();
+    let rotation = env.window().alert_canvas_angle();
+    let landscape_readback = env.window().is_landscape_readback();
+    let transform = if rotation == 0.0 {
+        CGAffineTransformIdentity
+    } else {
+        CGAffineTransform::make_rotation(rotation)
+    };
+    for panel in panels {
+        let window: id = msg![env; panel superview];
+        if window == nil {
+            continue;
+        }
+        let bounds: CGRect = msg![env; window bounds];
+        let center = alert_panel_center(bounds, landscape_readback);
+        let old_center: CGPoint = msg![env; panel center];
+        let old_transform: CGAffineTransform = msg![env; panel transform];
+        if old_center != center {
+            () = msg![env; panel setCenter:center];
+        }
+        if old_transform != transform {
+            () = msg![env; panel setTransform:transform];
+        }
+    }
+}
+
+fn alert_panel_center(bounds: CGRect, landscape_readback: bool) -> CGPoint {
+    let CGSize { mut width, mut height } = bounds.size;
+    if landscape_readback && width < height {
+        std::mem::swap(&mut width, &mut height);
+    }
+    CGPoint {
+        x: bounds.origin.x + width / 2.0,
+        y: bounds.origin.y + height / 2.0,
     }
 }
 
@@ -284,6 +313,7 @@ pub(crate) fn remove_alert_panel(env: &mut crate::Environment, panel: id) {
     if panel == nil {
         return;
     }
+    env.framework_state.uikit.ui_alert_view.panels.retain(|&view| view != panel);
     let _: () = msg![env; panel removeFromSuperview];
     release(env, panel);
 }
@@ -352,6 +382,7 @@ fn add_alert_label(
     let _: () = msg![env; label setBackgroundColor:clear];
     let _: () = msg![env; label setTextColor:white];
     let _: () = msg![env; label setFont:font];
+    () = msg![env; label setTextAlignment:UITextAlignmentCenter];
     if wrap {
         let _: () = msg![env; label setNumberOfLines:0i32];
         let _: () = msg![env; label setLineBreakMode:UILineBreakModeWordWrap];
@@ -754,6 +785,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())_touchHLE_alertButtonTapped:(id)sender {
+    if !env.objc.borrow::<UIAlertViewHostObject>(this).visible {
+        return;
+    }
     let button_index: NSInteger = msg![env; sender tag];
     () = msg![env; this dismissWithClickedButtonIndex:button_index animated:false];
 }
@@ -764,8 +798,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         let host = env.objc.borrow_mut::<UIAlertViewHostObject>(this);
         std::mem::take(&mut host.retained_by_host)
     };
-    teardown_alert_view(env, this);
     env.objc.borrow_mut::<UIAlertViewHostObject>(this).visible = false;
+    teardown_alert_view(env, this);
     let delegate = env.objc.borrow::<UIAlertViewHostObject>(this).delegate;
 
     // Честно проверяем, не был ли делегат удален (isa != 0)
@@ -803,3 +837,23 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alert_centers_on_the_active_compositor_canvas() {
+        let portrait = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: 320.0, height: 480.0 },
+        };
+        let landscape = CGRect {
+            origin: portrait.origin,
+            size: CGSize { width: 480.0, height: 320.0 },
+        };
+        assert_eq!(alert_panel_center(portrait, false), CGPoint { x: 160.0, y: 240.0 });
+        assert_eq!(alert_panel_center(portrait, true), CGPoint { x: 240.0, y: 160.0 });
+        assert_eq!(alert_panel_center(landscape, false), alert_panel_center(portrait, true));
+    }
+}

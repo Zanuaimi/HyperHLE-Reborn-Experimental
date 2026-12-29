@@ -537,6 +537,7 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
         };
     }
     env.window.as_mut().unwrap().set_landscape_readback(landscape_readback);
+    crate::frameworks::uikit::ui_view::ui_alert_view::layout_alert_panels(env);
     let scale_hack: u32 = env.options.scale_hack.get();
     let ui_scale: u32 = env.options.ui_scale.get();
     let fb_width = screen_bounds.size.width as u32 * scale_hack * ui_scale;
