@@ -257,6 +257,7 @@ pub(crate) fn present_alert_panel(
     let _: () = msg![env; window addSubview:panel];
     env.framework_state.uikit.ui_alert_view.panels.push(panel);
     layout_alert_panels(env);
+    crate::frameworks::core_animation::request_recomposite(env);
     log!(
         "Alert panel: showing {:?} with {} button(s) on window {:?}",
         target,
@@ -626,11 +627,15 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setHidden:(bool)hidden {
     let panel = {
         let host = env.objc.borrow_mut::<UIAlertViewHostObject>(this);
+        if host.hidden == hidden {
+            return;
+        }
         host.hidden = hidden;
         host.panel
     };
     if panel != nil {
         let _: () = msg![env; panel setHidden:hidden];
+        crate::frameworks::core_animation::request_recomposite(env);
     }
 }
 - (CGFloat)alpha {
@@ -640,11 +645,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     let alpha = alpha.clamp(0.0, 1.0);
     let panel = {
         let host = env.objc.borrow_mut::<UIAlertViewHostObject>(this);
+        if host.alpha == alpha {
+            return;
+        }
         host.alpha = alpha;
         host.panel
     };
     if panel != nil {
         let _: () = msg![env; panel setAlpha:alpha];
+        crate::frameworks::core_animation::request_recomposite(env);
     }
 }
 
