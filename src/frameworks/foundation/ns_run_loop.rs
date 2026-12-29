@@ -360,6 +360,45 @@ pub fn remove_audio_queue(env: &mut Environment, run_loop: id, queue: AudioQueue
     }
 }
 
+/// Cancel only requests already pending on this loop. Snapshot and retain
+/// them before isEqual: or invalidate can reenter and mutate the timer list.
+/// https://developer.apple.com/documentation/objectivec/nsobject-swift.class/cancelpreviousperformrequests(withtarget:selector:object:)
+pub(super) fn cancel_delayed_performs(
+    env: &mut Environment,
+    run_loop: id,
+    target: id,
+    matching: Option<(SEL, id)>,
+) {
+    let pending: Vec<_> = env
+        .objc
+        .borrow::<NSRunLoopHostObject>(run_loop)
+        .timers
+        .iter()
+        .filter_map(|&timer| {
+            let host = env.objc.borrow::<ns_timer::NSTimerHostObject>(timer);
+            let (selector, argument) = host.delayed_perform?;
+            (host.target == target && !host.is_running_callback)
+                .then_some((timer, selector, argument))
+        })
+        .collect();
+    for &(timer, _, _) in &pending {
+        retain(env, timer);
+    }
+    for (timer, selector, argument) in pending {
+        let matches = match matching {
+            None => true,
+            Some((sel, object)) if sel == selector => {
+                argument == object || (argument != nil && msg![env; argument isEqual:object])
+            }
+            _ => false,
+        };
+        if matches {
+            let _: () = msg![env; timer invalidate];
+        }
+        release(env, timer);
+    }
+}
+
 /// For use by Core Foundation: is `timer` currently scheduled in `run_loop`?
 ///
 /// touchHLE's run loop keeps a single timer list and ignores modes, exactly
@@ -444,6 +483,25 @@ pub(crate) enum RunResult {
     Stopped,
     TimedOut,
     HandledSource,
+}
+
+pub(crate) fn guest_unix_seconds(env: &Environment) -> f64 {
+    env.guest_clock
+        .system_time()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+// https://github.com/apple-oss-distributions/CF/blob/main/CFRunLoop.c
+// __CFRunLoopRun polls ready sources even for an instant timeout.
+fn bounded_wait(wait: Duration, remaining: f64, speed: f64) -> Option<Duration> {
+    if remaining <= 0.0 || remaining.is_nan() {
+        return None;
+    }
+    // Clamp before converting distant dates to avoid Duration overflow.
+    let seconds = (remaining / speed).min(wait.as_secs_f64());
+    Some(Duration::from_secs_f64(seconds))
 }
 
 pub(crate) fn run_activation(
@@ -628,7 +686,16 @@ pub(crate) fn run_activation(
             crate::frameworks::core_foundation::cf_run_loop::kCFRunLoopBeforeWaiting,
         );
         let limit = Duration::from_millis(1000 / 60);
-        env.sleep(sleep_until.map_or(limit, |i| i.duration_since(Instant::now()).min(limit)));
+        let mut wait = sleep_until.map_or(limit, |i| i.duration_since(Instant::now()).min(limit));
+        if let Some(deadline) = unix_time_limit {
+            let remaining = deadline - guest_unix_seconds(env);
+            let speed = env.guest_clock.speed().multiplier();
+            let Some(bounded) = bounded_wait(wait, remaining, speed) else {
+                break RunResult::TimedOut;
+            };
+            wait = bounded;
+        }
+        env.sleep(wait);
         // Flush the opt-in runtime profile from the run loop as well as from
         // presentRenderbuffer::. An app that is stuck between two frames (or
         // that draws without presenting) is exactly the case the profile is
@@ -652,22 +719,8 @@ pub(crate) fn run_activation(
             break RunResult::TimedOut;
         }
 
-        if let Some(limit) = unix_time_limit {
-            // We use Unix epoch as a convenience reference date.
-            // (Apple's epoch is less convenient in Rust. And "pure"
-            // Rust approach with Duration/Instant is just too troublesome
-            // and not worthy to convert back and forth)
-            // The host clock could be set before the Unix epoch (or skew
-            // backwards); never panic on that, just treat it as "not yet".
-            let now_secs = env
-                .guest_clock
-                .system_time()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs_f64();
-            if now_secs >= limit {
-                break RunResult::TimedOut;
-            }
+        if unix_time_limit.is_some_and(|limit| guest_unix_seconds(env) >= limit) {
+            break RunResult::TimedOut;
         }
     };
     if !env.is_guest_termination_requested() {
@@ -727,7 +780,17 @@ pub(crate) fn run_loop_for_thread(env: &mut Environment, this: Class, thread_id:
 
 #[cfg(test)]
 mod tests {
-    use super::Activations;
+    use super::{bounded_wait, Activations, Duration};
+
+    #[test]
+    fn polling_and_short_deadlines_do_not_wait_a_display_tick() {
+        let tick = Duration::from_millis(16);
+        assert_eq!(bounded_wait(tick, 0.0, 1.0), None);
+        assert_eq!(bounded_wait(tick, -1.0, 1.0), None);
+        assert_eq!(bounded_wait(tick, 0.002, 2.0), Some(Duration::from_millis(1)));
+        assert_eq!(bounded_wait(tick, f64::INFINITY, 1.0), Some(tick));
+        assert_eq!(bounded_wait(Duration::ZERO, 1.0, 1.0), Some(Duration::ZERO));
+    }
 
     #[test]
     fn stop_is_local_to_the_active_invocation() {

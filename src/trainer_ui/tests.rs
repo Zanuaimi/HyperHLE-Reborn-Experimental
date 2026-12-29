@@ -125,7 +125,8 @@ impl GLES for RecordingGles {
 fn desktop_pointer_tap_opens_trainer_button_and_preserves_game_touches() {
     let _guard = INPUT_TEST_LOCK.lock().unwrap();
     set_hardware_enabled(true);
-    reset_for_app(Some("desktop-pointer-test"));
+    reset_for_app(Some("desktop-pointer-test"), Speed::Double);
+    assert_eq!(UI.lock().unwrap().speed, Speed::Double);
     take_commands();
 
     let viewport = (0, 0, 640, 480);
@@ -144,7 +145,7 @@ fn desktop_pointer_tap_opens_trainer_button_and_preserves_game_touches() {
     assert!(!touch_down(outside, viewport));
     assert!(!touch_motion(outside, viewport));
     assert!(!touch_up(outside, viewport));
-    reset_for_app(None);
+    reset_for_app(None, Speed::Normal);
 }
 
 #[test]
@@ -510,4 +511,75 @@ fn watch_inline_editor_fits_and_both_windows_have_distinct_hit_targets() {
             assert!(ids.contains(&(W_WATCH_KEY_BASE + 8)));
         }
     }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn glyph_atlas_does_not_reuse_a_game_texture_after_switching_contexts() {
+    struct TextureDriver {
+        bound_texture: GLuint,
+        next_texture: GLuint,
+    }
+
+    impl GLES for TextureDriver {
+        unsafe fn IsTexture(&mut self, texture: GLuint) -> u8 {
+            u8::from(texture != 0 && texture < self.next_texture)
+        }
+
+        unsafe fn GetIntegerv(&mut self, name: GLenum, _params: *mut GLint) {
+            panic!("Unexpected GL state query during atlas upload: {name:#x}");
+        }
+
+        unsafe fn PixelStorei(&mut self, name: GLenum, _param: GLint) {
+            panic!("Unexpected GL pixel-store change during atlas upload: {name:#x}");
+        }
+
+        unsafe fn GenTextures(&mut self, n: GLsizei, textures: *mut GLuint) {
+            assert_eq!(n, 1);
+            *textures = self.next_texture;
+            self.next_texture += 1;
+        }
+
+        unsafe fn BindTexture(&mut self, target: GLenum, texture: GLuint) {
+            assert_eq!(target, gles11::TEXTURE_2D);
+            self.bound_texture = texture;
+        }
+
+        unsafe fn TexImage2D(
+            &mut self,
+            _target: GLenum,
+            _level: GLint,
+            _internal_format: GLint,
+            _width: GLsizei,
+            _height: GLsizei,
+            _border: GLint,
+            _format: GLenum,
+            _type: GLenum,
+            _pixels: *const GLvoid,
+        ) {
+            assert_eq!(self.bound_texture, self.next_texture - 1);
+        }
+
+        unsafe fn TexParameteri(&mut self, _target: GLenum, _name: GLenum, _param: GLint) {}
+    }
+
+    let mut atlases = HashMap::new();
+    let mut first = TextureDriver {
+        bound_texture: 6,
+        next_texture: 7,
+    };
+    let mut second = TextureDriver {
+        bound_texture: 7,
+        next_texture: 8,
+    };
+
+    unsafe {
+        assert_eq!(atlas_for_context(&mut atlases, &mut first, 1).unwrap().tex, 7);
+        // Texture 7 belongs to the game in context 2.
+        assert_eq!(atlas_for_context(&mut atlases, &mut second, 2).unwrap().tex, 8);
+        assert_eq!(atlas_for_context(&mut atlases, &mut first, 1).unwrap().tex, 7);
+    }
+
+    assert_eq!(first.next_texture, 8);
+    assert_eq!(second.next_texture, 9);
 }

@@ -1746,7 +1746,7 @@ pub struct Window {
     landscape_readback: bool,
     interface_oriented_screen: bool,
     internal_gl_ins: Option<Box<dyn GLESContext>>,
-    perf_context_token: usize,
+    perf_context_token: crate::trainer_ui::OverlayContextToken,
     /// Host window damage and input can change emulator overlays even when
     /// UIKit's layer tree and the guest's last EAGL frame stay unchanged.
     presentation_revision: u64,
@@ -2208,7 +2208,7 @@ impl Window {
             landscape_readback: false,
             interface_oriented_screen: options.interface_oriented_screen,
             internal_gl_ins: None,
-            perf_context_token: crate::gles::perf_overlay::allocate_context_token(),
+            perf_context_token: Default::default(),
             presentation_revision: 0,
             gl_driver_description: String::new(),
             host_framebuffer: 0,
@@ -3825,6 +3825,8 @@ impl Window {
   version: GLVersion,
   tweak: impl FnOnce(&sdl2::video::gl_attr::GLAttr<'_>),
  ) -> Result<GLContext, String> {
+  #[cfg(target_os = "windows")]
+  let is_gles = matches!(version, GLVersion::GLES11 | GLVersion::GLES20 | GLVersion::GLES30);
   let version_name = version.to_string();
   let attr = Self::set_gl_attr_version(self.video_ctx.gl_attr(), version);
   tweak(&attr);
@@ -3850,14 +3852,41 @@ impl Window {
    }
   };
 
-  attempt.map(GLContext).map_err(|_| {
+  let gl_ctx = attempt.map_err(|_| {
    format!(
     "{} context creation failed: {}",
     version_name,
     errors.join("; ")
    )
-  })
- }
+  })?;
+        // SDL can create a Windows EGL context whose GLES dispatch DLL
+        // has no current driver. Reject it before loading global bindings
+        // so the existing desktop GL fallback can run.
+        // https://wiki.libsdl.org/SDL2/SDL_GL_CreateContext
+        // https://registry.khronos.org/OpenGL-Refpages/es2.0/xhtml/glGetString.xml
+        #[cfg(target_os = "windows")]
+        if is_gles {
+            let proc = self.gl_get_proc_address("glGetString");
+            if proc.is_null() {
+                return Err("Missing glGetString in the GLES driver".into());
+            }
+            // SAFETY: SDL made gl_ctx current. Use the Windows GL ABI and
+            // query only the driver for this context while it is alive.
+            let get_string: unsafe extern "system" fn(u32) -> *const u8 =
+                unsafe { std::mem::transmute(proc) };
+            for name in [
+                crate::gles::gles11_raw::VERSION,
+                crate::gles::gles11_raw::VENDOR,
+                crate::gles::gles11_raw::RENDERER,
+            ] {
+                if unsafe { get_string(name) }.is_null() {
+                    return Err("GLES driver returned a null identity string".into());
+                }
+            }
+        }
+
+        Ok(GLContext(gl_ctx))
+    }
 
  /// Request an ES 2.0 context, widening the profile only when the display
  /// rejects an ES-only one.
@@ -3993,6 +4022,7 @@ impl Window {
             viewport.3 = fh;
         }
 
+        let context_token = self.perf_context_token();
         unsafe {
             let mut gl_ctx = self
                 .internal_gl_ins
@@ -4036,7 +4066,7 @@ impl Window {
                 matrix,
                 /* uv_scale: */ (1.0, 1.0),
                 /* virtual_cursor_visible_at: */ None,
-                self.perf_context_token,
+                context_token,
             );
 
             gl_ctx.DeleteTextures(1, &texture);
@@ -4357,7 +4387,7 @@ impl Window {
     }
 
     pub(crate) fn perf_context_token(&self) -> usize {
-        self.perf_context_token
+        self.perf_context_token.get()
     }
 
     /// Special offset to add to y co-ordinates, only when drawing to screen.

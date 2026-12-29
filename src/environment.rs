@@ -8,6 +8,7 @@
 //! Unlike its siblings, this module should be considered private and only used
 //! via the re-exports one level up.
 
+mod a8_money;
 pub mod app_picker;
 mod mutex;
 mod nullable_box;
@@ -315,6 +316,7 @@ pub struct Environment {
     /// They are host-call boundaries, not safe recovery targets.
     host_to_guest_stack_frames: Vec<(usize, u32)>,
     trainer: crate::trainer::Trainer,
+    a8_money: Option<a8_money::Hooks>,
 }
 
 /// What to do next when executing this thread.
@@ -772,6 +774,7 @@ impl Environment {
         };
 
         let mut mem = mem::Mem::new();
+        mem.strict_null_writes = options.headless;
         // The RAM limiter caps the app's heap (see `--memory-limit=` and the
         // "RAM Limiter" row of the graphical settings screen). With no choice
         // made, the ceiling still comes from the Device model, standing in for
@@ -807,6 +810,20 @@ impl Environment {
         .map_err(|e| format!("Could not load executable: {e}"))?;
         executable.loaded_path = executable_path.as_str().to_owned();
         drop(executable_bytes);
+        let a8_money = if options.a8_money {
+            match a8_money::Hooks::install(&bundle, &executable, &mut mem) {
+                Ok(hooks) => {
+                    log!("Asphalt 8: free cars and upgrades enabled.");
+                    Some(hooks)
+                }
+                Err(reason) => {
+                    log!("Ignoring --a8-money: {reason}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         use crate::dyld::dylib_paths::{expand_run_paths, resolve_install_name};
         let main_run_paths = expand_run_paths(
@@ -938,7 +955,7 @@ impl Environment {
             &mut mem,
             &mut objc,
             options.preserve_dyld_stubs,
-        );
+        )?;
         if options.strict_symbols {
             dyld.assert_no_unresolved_symbols();
         }
@@ -1074,6 +1091,12 @@ impl Environment {
                         log_dbg!("Static initialization done");
                     }
 
+                    for bin in &env.bins {
+                        crate::frameworks::foundation::ns_string::refresh_constant_strings(
+                            bin, &env.mem, &mut env.objc,
+                        );
+                    }
+
                     stack::prep_stack_for_start(
                         &mut env.mem,
                         &mut env.cpu,
@@ -1169,8 +1192,10 @@ impl Environment {
             host_to_guest_stack_frames: Vec::new(),
             trainer: crate::trainer::Trainer::new(false),
             corruptor: crate::corrupt::Corruptor::new(corruption_options),
+            a8_money,
         };
 
+        env.guest_clock.set_speed(env.options.game_speed);
         env.trainer = crate::trainer::Trainer::new(!env.options.trainer_disabled);
         env.set_tpidruro_for_current_thread();
         // Seed the in-game quick menu with what the app was actually launched
@@ -1321,6 +1346,7 @@ impl Environment {
         };
 
         let mut mem = mem::Mem::new();
+        mem.strict_null_writes = options.headless;
         let heap_cap = match options.memory_limit_mb {
             Some(mb) => mb.saturating_mul(1024 * 1024),
             None => default_guest_heap_cap(
@@ -1401,6 +1427,7 @@ impl Environment {
             host_to_guest_stack_frames: Vec::new(),
             trainer: crate::trainer::Trainer::new(false),
             corruptor: crate::corrupt::Corruptor::default(),
+            a8_money: None,
         };
 
         env.set_up_initial_env_vars();
@@ -1484,6 +1511,7 @@ impl Environment {
             host_to_guest_stack_frames: Vec::new(),
             trainer: crate::trainer::Trainer::new(false),
             corruptor: crate::corrupt::Corruptor::default(),
+            a8_money: None,
         }
     }
 
@@ -2311,6 +2339,7 @@ impl Environment {
                     &mut self.mem,
                     Some(self.bundle.bundle_identifier()),
                     &self.objc,
+                    self.guest_clock.speed(),
                 );
             }
             self.corruptor.tick(&mut self.mem, self.guest_clock.now());
@@ -3925,89 +3954,6 @@ impl Environment {
                 return;
             }
 
-            // Interactive runs report null writes and carry on for
-            // compatibility; headless runs preserve the first failure.
-            let mut recovered_null_write = false;
-            let mut exhausted_null_write = None;
-            if matches!(error, cpu::CpuError::MemoryError) {
-                if let Some((probe_number, address)) = crate::mem::null_write_probe_pending() {
-                    crate::mem::null_write_probe_clear();
-                    crate::mem::note_null_fault_site(
-                        self.cpu.regs()[cpu::Cpu::PC],
-                        self.cpu.regs()[cpu::Cpu::LR],
-                        true,
-                    );
-                    if probe_number == 1 {
-                        let pc = self.cpu.regs()[cpu::Cpu::PC];
-                        let lr = self.cpu.regs()[cpu::Cpu::LR];
-                        log_no_panic!(
-                            "NULL-WRITE PROBE #{}: guest stored to {:#010x}; PC={:#x}{} LR={:#x}{} (thread {}, thumb={}). Code at PC: [{}]",
-                            probe_number,
-                            address,
-                            pc,
-                            self.guest_symbol_suffix(pc),
-                            lr,
-                            self.guest_symbol_suffix(lr),
-                            self.current_thread,
-                            is_thumb,
-                            self.guest_code_words(pc)
-                        );
-                        self.dump_all_regs();
-                        self.stack_trace_current();
-                    } else {
-                        log_no_panic!(
-                            "NULL-WRITE PROBE #{}: guest thread {} stored to {:#010x}; PC={:#x} LR={:#x}",
-                            probe_number,
-                            self.current_thread,
-                            address,
-                            self.cpu.regs()[cpu::Cpu::PC],
-                            self.cpu.regs()[cpu::Cpu::LR]
-                        );
-                    }
-                    // Stores into the null segment are discarded by the memory
-                    // layer, so they never corrupt anything the guest can see.
-                    // Old apps write through nil objects routinely, so the
-                    // session must carry on; headless runs stay strict.
-                    if !null_write_probe_is_fatal(self.window.is_some(), probe_number) {
-                        recovered_null_write = true;
-                    } else {
-                        exhausted_null_write = Some((probe_number, address));
-                    }
-                }
-            }
-            if recovered_null_write {
-                return;
-            }
-            if let Some((probe_number, address)) = exhausted_null_write {
-                // `MemoryError` is what dynarmic sees when the store is
-                // refused, not the reason the guest failed. Say what actually
-                // happened; the store address and guest PC are the evidence.
-                // The first fault site matters more than the last: by now the
-                // guest may have walked a different structure.
-                let first_site = match crate::mem::first_null_access() {
-                    Some((pc, lr, _)) => format!(
-                        "The first one was at PC={pc:#x}{} LR={lr:#x}{}.",
-                        self.guest_symbol_suffix(pc),
-                        self.guest_symbol_suffix(lr)
-                    ),
-                    None => String::new(),
-                };
-                panic!(
-                    "Guest wrote through a NULL pointer {} time(s); the last store was to \
-                     {:#010x} at PC={:#x} LR={:#x}. {}HyperHLE discards such stores, \
-                     and stops once the budget runs out (headless: the first; \
-                     interactive: {}). The guest dereferenced a pointer that was never \
-                     initialised, such as a failed allocation or an API that returned \
-                     NULL.",
-                    probe_number,
-                    address,
-                    self.cpu.regs()[cpu::Cpu::PC],
-                    self.cpu.regs()[cpu::Cpu::LR],
-                    first_site,
-                    crate::mem::NULL_WRITE_PROBE_LIMIT,
-                );
-            }
-
             panic!("Error during CPU execution: {error:?}");
         }
 
@@ -4053,6 +3999,11 @@ impl Environment {
                 ThreadNextAction::Continue
             }
             cpu::CpuState::Svc(svc) => {
+                if let Some(hooks) = self.a8_money {
+                    if hooks.handle_svc(svc, &mut self.cpu, &mut self.mem) {
+                        return ThreadNextAction::Continue;
+                    }
+                }
                 // The program counter is pointing at the
                 // instruction after the SVC, but we want the
                 // address of the SVC itself.
@@ -4292,6 +4243,19 @@ impl Environment {
                         .run_or_step(&mut self.mem, self.remaining_ticks.as_mut())
                 };
                 drop(run_guard);
+                // Release builds can finish a block after a discarded store.
+                // A synthetic MemoryAbort would swallow a simultaneous SVC
+                // and resume past it without dispatching the host call.
+                if let Some(addr) = self.mem.pending_null_write.take() {
+                    log_no_panic!(
+                        "NULL-WRITE PROBE: store at {:#x}, next CPU stop PC={:#x} LR={:#x}",
+                        addr,
+                        self.cpu.regs()[Cpu::PC],
+                        self.cpu.regs()[Cpu::LR]
+                    );
+                    self.dump_all_regs();
+                    self.stack_trace_current();
+                }
                 let diag_pc = self.cpu.regs()[crate::cpu::Cpu::PC];
                 std::sync::atomic::AtomicU32::store(
                     &crate::environment::LAST_GUEST_PC,

@@ -87,7 +87,6 @@ The titles below have been tested with HyperHLE-Reborn and are known to run. Com
 - Geometry Dash (Playable)
 - Modern Combat 3 (Playable)
 - Turbo Dismount (Playable)
-- Scarface (Playable)
 - Zombie Safari (Playable)
 - Real Racing 1 (Playable)
 - Real Racing 3 (Playable)
@@ -97,7 +96,7 @@ The titles below have been tested with HyperHLE-Reborn and are known to run. Com
 - Oceanhorn (Playable)
 - Asphalt 7 (Playable)
 - Asphalt 8 1.0.0-1.7.2 (Playable)
-- Asphalt 9 (Starts)
+- Asphalt 9 (Starts, needs internet)
 - GTA 3 (Ingame)
 - GTA VC (Ingame, not tested)
 - GTA SA 1.07.7 (Ingame, not tested)
@@ -113,6 +112,13 @@ The titles below have been tested with HyperHLE-Reborn and are known to run. Com
 - Drive Ahead! 1.19 (Playable, not tested)
 - Shadow Fight 2 (Playable, not tested)
 - And more more games
+
+## Game speed
+
+Open **Settings → Emulation → Game speed** to choose 0.25x, 0.5x, 1x, 1.5x, 2x or 4x.
+Default inherits the app profile. Choose 1x to force normal timing. The FPS
+limit uses guest time, so 15 FPS at 2x allows up to 30 frames per real second.
+Changing speed can affect audio sync. The trainer can adjust speed during play.
 
 ## Desktop controls
 

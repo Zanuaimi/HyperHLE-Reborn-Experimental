@@ -236,7 +236,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     // be set eagerly: `UILabel` draws nothing at all without a font, so a
     // field whose app never sets one showed an empty box with the typed text
     // invisible inside it.
-    let default_font: id = msg_class![env; UIFont systemFontOfSize:17.0];
+    let default_font: id = msg_class![env; UIFont systemFontOfSize:17.0f32];
     let _: () = msg![env; text_label setFont:default_font];
 
     env.objc.borrow_mut::<UITextFieldHostObject>(this).text_label = text_label;
@@ -262,7 +262,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let _: () = msg![env; text_label setBackgroundColor:clear_color];
     let text_color: id = msg_class![env; UIColor blackColor];
     let _: () = msg![env; text_label setTextColor:text_color];
-    let default_font: id = msg_class![env; UIFont systemFontOfSize:17.0];
+    let default_font: id = msg_class![env; UIFont systemFontOfSize:17.0f32];
     let _: () = msg![env; text_label setFont:default_font];
 
     env.objc.borrow_mut::<UITextFieldHostObject>(this).text_label = text_label;
@@ -656,7 +656,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (bool)becomeFirstResponder {
     if env.objc.borrow::<UITextFieldHostObject>(this).editing {
-        crate::frameworks::uikit::ui_keyboard::start_text_input(env);
+        if env.framework_state.uikit.ui_responder.system_keyboard {
+            crate::frameworks::uikit::ui_keyboard::start_text_input(env);
+        }
         return true;
     }
 
@@ -692,12 +694,17 @@ pub const CLASSES: ClassExports = objc_classes! {
             return false;
         }
     }
-    post_visibility_notification(env, UIKeyboardWillShowNotification, this);
+    let system = crate::frameworks::uikit::ui_responder::uses_system_keyboard(env, this);
+    env.framework_state.uikit.ui_responder.system_keyboard = system;
+    if system {
+        post_visibility_notification(env, UIKeyboardWillShowNotification, this);
+    }
 
     env.framework_state.uikit.ui_responder.first_responder = this;
-    crate::frameworks::uikit::ui_keyboard::start_text_input(env);
-
-    post_visibility_notification(env, UIKeyboardDidShowNotification, this);
+    if system {
+        crate::frameworks::uikit::ui_keyboard::start_text_input(env);
+        post_visibility_notification(env, UIKeyboardDidShowNotification, this);
+    }
 
     env.objc.borrow_mut::<UITextFieldHostObject>(this).editing = true;
     () = msg![env; this setNeedsLayout];
@@ -739,11 +746,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     env.framework_state.uikit.ui_responder.first_responder = nil;
 
     let center: id = msg_class![env; NSNotificationCenter defaultCenter];
-    post_visibility_notification(env, UIKeyboardWillHideNotification, this);
+    let system = std::mem::take(&mut env.framework_state.uikit.ui_responder.system_keyboard);
+    if system {
+        post_visibility_notification(env, UIKeyboardWillHideNotification, this);
+    }
 
-    crate::frameworks::uikit::ui_keyboard::stop_text_input(env);
-
-    post_visibility_notification(env, UIKeyboardDidHideNotification, this);
+    env.framework_state.uikit.ui_responder.first_responder = nil;
+    if system {
+        crate::frameworks::uikit::ui_keyboard::stop_text_input(env);
+        post_visibility_notification(env, UIKeyboardDidHideNotification, this);
+    }
 
         super::send_actions(env, this, nil, super::UIControlEventEditingDidEnd);
 

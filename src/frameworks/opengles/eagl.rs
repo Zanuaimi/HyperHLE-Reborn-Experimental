@@ -635,7 +635,7 @@ impl GLShadowState {
 pub(super) struct EAGLContextHostObject {
     pub(super) gles_ctx: Option<Box<dyn GLESContext>>,
     /// Guest object addresses can be reused when a game session restarts.
-    present_token: usize,
+    present_token: crate::trainer_ui::OverlayContextToken,
     resource_group_token: usize,
     sharegroup: id,
     /// See [GLShadowState].
@@ -708,7 +708,7 @@ fn attach_sharegroup(objc: &mut ObjC, mem: &mut crate::mem::Mem, context: id, gr
         let object = EAGLSharegroupHostObject {
             contexts: Vec::new(),
             retired_context: None,
-            resource_group_token: host.present_token,
+            resource_group_token: host.present_token.get(),
             renderbuffer_drawable_bindings: host.renderbuffer_drawable_bindings.clone(),
             buffers: host.buffers.clone(),
         };
@@ -764,10 +764,7 @@ fn sharegroup_preserves_type_identity_and_resources() {
     let mut objc = ObjC::new();
     objc.register_host_selectors(&mut mem);
     let class = objc.get_known_class("EAGLContext", &mut mem);
-    let context = || EAGLContextHostObject {
-        present_token: crate::gles::perf_overlay::allocate_context_token(),
-        ..Default::default()
-    };
+    let context = EAGLContextHostObject::default;
     let first = objc.alloc_object(class, Box::new(context()), &mut mem);
     let second = objc.alloc_object(class, Box::new(context()), &mut mem);
     let group = attach_sharegroup(&mut objc, &mut mem, first, nil);
@@ -870,7 +867,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 + (id)alloc {
     let host_object = Box::new(EAGLContextHostObject {
         gles_ctx: None,
-        present_token: crate::gles::perf_overlay::allocate_context_token(),
+        present_token: Default::default(),
         resource_group_token: 0,
         sharegroup: nil,
         shadow: GLShadowState::default(),
@@ -912,6 +909,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)initWithAPI:(EAGLRenderingAPI)api sharegroup:(id)group {
+    // Context creation can fail. Report that to the guest before any
+    // window work is scheduled on the parent stack.
+    // https://developer.apple.com/documentation/opengles/eaglcontext/init(api:)
+    if env.window.is_none() {
+        release(env, this);
+        return nil;
+    }
+
     if api != kEAGLRenderingAPIOpenGLES1
         && api != kEAGLRenderingAPIOpenGLES2
         && api != kEAGLRenderingAPIOpenGLES3
@@ -1013,6 +1018,14 @@ let mut gles_ins = match gles_ins {
 }
 
 - (id)initWithAPI:(EAGLRenderingAPI)api {
+    // Context creation can fail. Report that to the guest before any
+    // window work is scheduled on the parent stack.
+    // https://developer.apple.com/documentation/opengles/eaglcontext/init(api:)
+    if env.window.is_none() {
+        release(env, this);
+        return nil;
+    }
+
     if api != kEAGLRenderingAPIOpenGLES1
         && api != kEAGLRenderingAPIOpenGLES2
         && api != kEAGLRenderingAPIOpenGLES3
@@ -1032,7 +1045,7 @@ let mut gles_ins = match gles_ins {
         return nil;
     }
 
-    let resource_group_token = env.objc.borrow::<EAGLContextHostObject>(this).present_token;
+    let resource_group_token = env.objc.borrow::<EAGLContextHostObject>(this).present_token.get();
 
     let effective_api = effective_eagl_api(
         api,
@@ -1816,7 +1829,7 @@ let mut gles_ins = match gles_ins {
                 mark_presented_directly(env, fullscreen_layer);
             }
             unsafe {
-                let context_token = env.objc.borrow::<EAGLContextHostObject>(this).present_token;
+                let context_token = env.objc.borrow::<EAGLContextHostObject>(this).present_token.get();
                 present_renderbuffer(env, renderbuffer, drawable, options, context_token);
             }
         }
@@ -1986,9 +1999,8 @@ let mut gles_ins = match gles_ins {
     crate::runtime_profile::report();
 
     if let Some(frame_due) = frame_due {
-        let _profile = crate::runtime_profile::scope(env.current_thread, "eagl.frame-sync");
         pace_frame(env, frame_due);
-        }
+    }
 
     true
 }
@@ -2686,7 +2698,9 @@ mod presentation_buffer_tests {
         unsafe fn CheckFramebufferStatusOES(&mut self, _target: GLenum) -> GLenum {
             gles11::FRAMEBUFFER_COMPLETE_OES
         }
-        unsafe fn Finish(&mut self) {}
+        unsafe fn Finish(&mut self) {
+            panic!("Reading the bound colour buffer must not drain the GPU twice");
+        }
         unsafe fn ReadPixels(&mut self, _x: GLint, _y: GLint, width: GLsizei, height: GLsizei,
                             format: GLenum, type_: GLenum, pixels: *mut GLvoid) {
             assert_eq!((width, height), (2, 1));
@@ -3113,11 +3127,12 @@ unsafe fn read_renderbuffer(gles: &mut dyn GLES, renderbuffer: GLuint, mut pixel
     let use_bound_framebuffer = old_framebuffer != 0
         && attached_renderbuffer == renderbuffer
         && framebuffer_status == gles11::FRAMEBUFFER_COMPLETE_OES;
-    // Resolve tile-local color while the guest's read target is still bound.
-    // The fallback only reattaches the completed image before reading it.
-    gles.Finish();
     let mut src_framebuffer: GLuint = 0;
     if !use_bound_framebuffer {
+        // Resolve tile-local colour before switching targets. When reading
+        // directly into client memory from the bound FBO, ReadPixels already
+        // waits for its rendering, so avoid a separate full pipeline stall.
+        gles.Finish();
         gles.GenFramebuffersOES(1, &mut src_framebuffer);
         gles.BindFramebufferOES(read_target, src_framebuffer);
         gles.FramebufferRenderbufferOES(
@@ -5818,4 +5833,24 @@ mod present_texture_unit_tests {
         assert_eq!(host.client, 3);
         assert_eq!(host.enabled, [true, false, true, true]);
     }
+}
+
+#[test]
+fn headless_eagl_initializers_fail_without_accessing_a_window() {
+    let _lock = crate::environment::ENVIRONMENT_TEST_LOCK.lock().unwrap();
+    let options = crate::options::Options {
+        headless: true,
+        popup_errors: false,
+        ..Default::default()
+    };
+    let icon = crate::image::Image::from_pixels(1, 1, vec![0; 4]);
+    let mut env = Environment::new_without_app(options, icon).unwrap();
+    let env = &mut env;
+    let api = kEAGLRenderingAPIOpenGLES2;
+    let ctx: id = msg_class![env; EAGLContext alloc];
+    let result: id = msg![env; ctx initWithAPI:api];
+    assert_eq!(result, nil);
+    let ctx: id = msg_class![env; EAGLContext alloc];
+    let result: id = msg![env; ctx initWithAPI:api sharegroup:nil];
+    assert_eq!(result, nil);
 }

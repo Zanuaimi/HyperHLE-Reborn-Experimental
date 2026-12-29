@@ -43,6 +43,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <netdb.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -67,12 +68,16 @@ int test_CFHost_result_ownership(void);
 int test_CFBitVector_operations(void);
 
 @interface NSObject (PerformSelectorOnMainThreadTest)
+- (void)performSelector:(SEL)selector withObject:(id)object afterDelay:(NSTimeInterval)delay;
++ (void)cancelPreviousPerformRequestsWithTarget:(id)target selector:(SEL)selector object:(id)object;
++ (void)cancelPreviousPerformRequestsWithTarget:(id)target;
 - (void)performSelectorOnMainThread:(SEL)selector
                          withObject:(id)object
                       waitUntilDone:(BOOL)wait;
 @end
 
 @interface NSRunLoop : NSObject
++ (instancetype)currentRunLoop;
 + (instancetype)mainRunLoop;
 - (BOOL)runMode:(id)mode beforeDate:(id)limitDate;
 @end
@@ -853,6 +858,86 @@ int test_dladdr_image_and_symbols(void) {
   return strcmp(function.dli_sname, "hyperhle_dlsym_exported_function") ? -7 : 0;
 }
 
+extern uint32_t _dyld_image_count(void);
+extern const char *_dyld_get_image_name(uint32_t);
+extern const void *_dyld_get_image_header(uint32_t);
+extern void _dyld_register_func_for_add_image(void (*)(const void *, intptr_t));
+extern uint8_t *getsectiondata(const void *, const char *, const char *,
+                               unsigned long *);
+extern uint8_t *getsegmentdata(const void *, const char *, unsigned long *);
+
+static uint32_t image_notifications;
+static const void *last_notified_header;
+static void record_image(const void *header, intptr_t slide) {
+  image_notifications++;
+  last_notified_header = header;
+}
+
+// libSystem re-exports functions from separate loaded images. The address
+// returned by dlsym must also lie in the defining image's code section.
+// https://github.com/apple-oss-distributions/Libsystem/blob/Libsystem-169.3/requiredlibs
+// https://github.com/apple-oss-distributions/dyld/blob/dyld-210.2.3/src/dyldAPIs.cpp
+int test_libsystem_images(void) {
+  const char *paths[] = {"/usr/lib/system/libsystem_c.dylib",
+                         "/usr/lib/system/libsystem_kernel.dylib"};
+  const char *names[] = {"fopen", "getpid"};
+  const void *functions[] = {fopen, getpid};
+  void *system = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY | RTLD_FIRST);
+  if (!system)
+    return -1;
+  for (int i = 0; i < 2; i++) {
+    const void *header = NULL;
+    for (uint32_t j = 0; j < _dyld_image_count(); j++) {
+      const char *path = _dyld_get_image_name(j);
+      if (path && !strcmp(path, paths[i])) {
+        if (header || path != _dyld_get_image_name(j))
+          return -2;
+        header = _dyld_get_image_header(j);
+      }
+    }
+    if (!header || *(const uint32_t *)header != 0xfeedface)
+      return -3;
+    void *lib = dlopen(paths[i], RTLD_LAZY | RTLD_FIRST);
+    void *entry = dlsym(system, names[i]);
+    if (!lib || !entry || entry != functions[i] || entry != dlsym(lib, names[i]))
+      return -4;
+    if (dlsym(lib, names[1 - i]) != NULL || dlclose(lib))
+      return -5;
+    unsigned long size = 0;
+    uint8_t *text = getsectiondata(header, "__TEXT", "__text", &size);
+    uintptr_t pc = (uintptr_t)entry & ~1u;
+    if (!text || pc - (uintptr_t)text >= size)
+      return -6;
+    unsigned long segmentSize = 0;
+    uint8_t *segment = getsegmentdata(header, "__TEXT", &segmentSize);
+    if (segment != header || pc - (uintptr_t)segment >= segmentSize)
+      return -7;
+    Dl_info info;
+    if (!dladdr((const void *)(pc + 2), &info) || info.dli_fbase != header ||
+        !info.dli_sname || strcmp(info.dli_fname, paths[i]) ||
+        strcmp(info.dli_sname, names[i]) || info.dli_saddr != entry)
+      return -8;
+  }
+  int (*pid)(void) = dlsym(system, "getpid");
+  if (!pid || pid() != getpid())
+    return -9;
+
+  // Subscribers see each image once, including later dlopen calls.
+  _dyld_register_func_for_add_image(record_image);
+  uint32_t count = _dyld_image_count();
+  if (image_notifications != count)
+    return -10;
+  void *cache = dlopen("/usr/lib/system/libcache.dylib", RTLD_LAZY);
+  if (!cache || image_notifications != count + 1 ||
+      _dyld_image_count() != count + 1 ||
+      last_notified_header != _dyld_get_image_header(count))
+    return -11;
+  if (cache != dlopen("/usr/lib/system/libcache.dylib", RTLD_LAZY) ||
+      image_notifications != count + 1 || dlclose(cache) || dlclose(cache))
+    return -12;
+  return dlclose(system);
+}
+
 // dlopen owns its opaque handle; freeing the argument cannot invalidate it.
 // Data lookups must return the same symbol storage as ordinary imports.
 // https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/dlopen.3.html
@@ -1025,6 +1110,47 @@ static int test_dictionary_class_keys(void) {
 + (Class)layerClass { return objc_getClass("CAEAGLLayer"); }
 @end
 
+// https://developer.apple.com/documentation/uikit/uiresponder/inputview
+@interface UIResponder (TestFocus)
+- (BOOL)becomeFirstResponder;
+- (BOOL)isFirstResponder;
+- (BOOL)resignFirstResponder;
+@end
+
+static unsigned keyboardShows;
+static BOOL customInput;
+@interface TestKeyReceiver : UIResponder
+@end
+@implementation TestKeyReceiver
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (void)insertText:(NSString *)text {}
+- (void)deleteBackward {}
+- (BOOL)hasText { return NO; }
+- (UIView *)inputView {
+  return customInput ? [[[UIView alloc] initWithFrame:CGRectMake(0, 0, 0, 0)]
+                           autorelease] : nil;
+}
+- (void)shown:(NSNotification *)notification { keyboardShows++; }
+@end
+
+int test_custom_input_view(void) {
+  TestKeyReceiver *receiver = [[TestKeyReceiver alloc] init];
+  NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+  [center addObserver:receiver selector:@selector(shown:)
+                 name:@"UIKeyboardWillShowNotification" object:nil];
+  keyboardShows = 0;
+  customInput = YES;
+  BOOL custom = [receiver becomeFirstResponder] && [receiver isFirstResponder] &&
+                [receiver becomeFirstResponder] && [receiver resignFirstResponder] &&
+                keyboardShows == 0;
+  customInput = NO;
+  BOOL standard = [receiver becomeFirstResponder] && keyboardShows == 1 &&
+                  [receiver resignFirstResponder];
+  [center removeObserver:receiver];
+  [receiver release];
+  return custom && standard ? 0 : -1;
+}
+
 int test_view_backing_layer(void) {
   UIViewController *controller = [[UIViewController alloc] init];
   BOOL portrait = [controller shouldAutorotateToInterfaceOrientation:1];
@@ -1046,6 +1172,14 @@ int test_view_backing_layer(void) {
 // the guest set through KVC, and answers the attribute accessors Core Data
 // generates from the entity description.
 // https://developer.apple.com/documentation/coredata/nsmanagedobject
+@interface NSManagedObject (TestIdentity)
+- (id)objectID;
+- (BOOL)isTemporaryID;
+@end
+@interface NSManagedObjectContext (TestIdentity)
+- (BOOL)obtainPermanentIDsForObjects:(NSArray *)objects error:(id *)error;
+- (id)objectRegisteredForID:(id)objectID;
+@end
 int test_NSManagedObject_attribute_accessors(void) {
   id model = [NSManagedObjectModel mergedModelFromBundles:nil];
   if (model == nil)
@@ -1060,6 +1194,13 @@ int test_NSManagedObject_attribute_accessors(void) {
                inManagedObjectContext:context];
   if (object == nil)
     return -2;
+  if (![[object objectID] isTemporaryID])
+    return -7;
+  NSArray *objects = [NSArray arrayWithObjects:object, nil];
+  if (![context obtainPermanentIDsForObjects:objects error:NULL] ||
+      [[object objectID] isTemporaryID] ||
+      [context objectRegisteredForID:[object objectID]] != object)
+    return -8;
   // +insertNewObjectForEntityForName: inserts the object into the context.
   id request = [NSFetchRequest fetchRequestWithEntityName:@"SaveData"];
   NSUInteger count = [context countForFetchRequest:request error:NULL];
@@ -1470,6 +1611,43 @@ static pthread_t playback_thread;
   perform_selector_on_main_thread_calls++;
 }
 @end
+
+// https://developer.apple.com/documentation/objectivec/nsobject-swift.class/perform(_:with:afterdelay:)
+static void *queue_delayed_selectors(void *probe) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  [(id)probe performSelector:@selector(signal:) withObject:nil afterDelay:0];
+  [NSObject cancelPreviousPerformRequestsWithTarget:(id)probe];
+  [(id)probe performSelector:@selector(play) withObject:nil afterDelay:0];
+  [(id)probe performSelector:@selector(signal:) withObject:(id)probe afterDelay:0];
+  for (int i = 0; i < 2; i++)
+    [(id)probe performSelector:@selector(signal:) withObject:nil afterDelay:0];
+  [NSObject cancelPreviousPerformRequestsWithTarget:(id)probe
+                                           selector:@selector(signal:)
+                                             object:nil];
+  if (!playback_thread && !perform_selector_on_main_thread_calls) {
+    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+  } else {
+    perform_selector_on_main_thread_calls = -10;
+  }
+  [pool drain];
+  return NULL;
+}
+
+static int test_delayed_selector_worker(void) {
+  NSAutoreleasePool *pool = [NSAutoreleasePool new];
+  PerformSelectorOnMainThreadProbe *probe = [PerformSelectorOnMainThreadProbe new];
+  playback_thread = NULL;
+  perform_selector_on_main_thread_calls = 0;
+  pthread_t worker;
+  int result = pthread_create(&worker, NULL, queue_delayed_selectors, probe);
+  if (!result) result = pthread_join(worker, NULL);
+  if (!result && (playback_thread != worker || perform_selector_on_main_thread_calls != 1))
+    result = -1;
+  [probe release];
+  [pool drain];
+  return result;
+}
 
 static void *queue_playback(void *probe) {
   NSAutoreleasePool *pool = [NSAutoreleasePool new];
@@ -7230,7 +7408,12 @@ static int compare_special_float_values(void) {
     double nz = -0.0;
     CFNumberRef nP = MAKE_NUM(pz, kCFNumberFloat64Type);
     CFNumberRef nN = MAKE_NUM(nz, kCFNumberFloat64Type);
-    TEST_CMP(nP, nN, kCFCompareEqualTo, "+0.0 == -0.0", -24);
+    /* https://github.com/apple-oss-distributions/CF/blob/main/CFNumber.c
+       CFNumberCompare_new orders floats by sign before comparing values. */
+    TEST_CMP(nP, nN, kCFCompareGreaterThan, "+0.0 > -0.0", -24);
+    nP = MAKE_NUM(pz, kCFNumberFloat64Type);
+    nN = MAKE_NUM(nz, kCFNumberFloat64Type);
+    TEST_CMP(nN, nP, kCFCompareLessThan, "-0.0 < +0.0", -31);
   }
 
   /* Infinities */
@@ -9302,6 +9485,7 @@ int test_mach_thread_list(void);
 int test_NSUserDefaults_persistentDomain(void);
 int test_NSData_base64EncodedStringWithOptions(void);
 int test_NSPropertyListSerialization_write(void);
+int test_NSString_propertyList(void);
 int test_pthread_static_tls(void);
 int test_pthread_dynamic_tls(void);
 int test_UIView_animation_default_delegate_selectors(void);
@@ -9611,10 +9795,61 @@ int test_objc_struct_return_super(void);
 int test_NSProcessInfo_allocated_instance(void);
 int test_objc_struct_return_imp_initialization(void);
 int test_CTFont_registration_names_descriptors(void);
+int test_attributed_string_drawing(void);
 int test_CTFont_draw_glyphs_bitmap(void);
 int test_CTFont_cff_symbol_bitmap(void);
 int test_CTFont_descriptor_attribute_merging(void);
 int test_CTTypesetter_ranges_utf16_metrics(void);
+
+// https://github.com/apple-oss-distributions/Libc/blob/main/string/FreeBSD/memccpy.3
+// https://github.com/apple-oss-distributions/Libinfo/blob/main/gen.subproj/getprotoent.3
+static int test_memccpy_and_protocols(void) {
+  char buf[] = "xxxx";
+  if (memccpy(buf, "a\0bc", 256, 4) != buf + 2 || memcmp(buf, "a\0xx", 4))
+    return 1;
+  if (memccpy(buf, "abcd", 'z', 3) || memcmp(buf, "abcx", 4))
+    return 2;
+  if (memccpy(buf, "z", 'z', 0) || buf[0] != 'a')
+    return 3;
+  struct protoent *p = getprotobyname("TCP");
+  if (!p || p->p_proto != 6 || strcmp(p->p_name, "tcp") || !p->p_aliases)
+    return 4;
+  p = getprotobynumber(17);
+  if (!p || strcmp(p->p_name, "udp") || getprotobyname("no-such-protocol"))
+    return 5;
+  return 0;
+}
+
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+// https://developer.apple.com/documentation/gamekit/gksession/disconnecttimeout
+// https://developer.apple.com/documentation/mediaplayer/mpmusicplayercontroller/repeatmode
+@protocol TestPlayerModes
++ (id)applicationMusicPlayer;
++ (id)systemMusicPlayer;
+- (int)repeatMode;
+- (void)setRepeatMode:(int)mode;
+- (double)disconnectTimeout;
+- (void)setDisconnectTimeout:(double)timeout;
+@end
+
+static int test_session_and_player_properties(void) {
+  id<TestPlayerModes> session = [[objc_getClass("GKSession") alloc] init];
+  if ([session disconnectTimeout] != 20.0)
+    return 1;
+  [session setDisconnectTimeout:2.5];
+  if ([session disconnectTimeout] != 2.5)
+    return 2;
+  [(id)session release];
+  Class<TestPlayerModes> cls = objc_getClass("MPMusicPlayerController");
+  id<TestPlayerModes> app = [cls applicationMusicPlayer];
+  id<TestPlayerModes> system = [cls systemMusicPlayer];
+  [app setRepeatMode:2];
+  if (!system || [system repeatMode] != 0 || [app repeatMode] != 2)
+    return 3;
+  [app setRepeatMode:0];
+  return 0;
+}
+#endif
 
 // clang-format off
 // Tests marked XFUNC_DEF assert behaviour that PR #259 ("fix testapp
@@ -9631,7 +9866,13 @@ struct {
   const char *name;
   int known_fail;
 } test_func_array[] = {
+    FUNC_DEF(test_memccpy_and_protocols),
+#ifndef DEFINE_ME_WHEN_BUILDING_ON_MACOS
+    FUNC_DEF(test_session_and_player_properties),
+#endif
     FUNC_DEF(test_CTFont_registration_names_descriptors),
+    FUNC_DEF(test_custom_input_view),
+    FUNC_DEF(test_attributed_string_drawing),
     FUNC_DEF(test_CTFont_draw_glyphs_bitmap),
     FUNC_DEF(test_CTFont_cff_symbol_bitmap),
     FUNC_DEF(test_CTFont_descriptor_attribute_merging),
@@ -9708,7 +9949,7 @@ struct {
     FUNC_DEF(test_CFMutableString),
     FUNC_DEF(test_fwrite),
     FUNC_DEF(test_tmpnam_buffers),
-    XFUNC_DEF(test_tmpfile),
+    FUNC_DEF(test_tmpfile),
     FUNC_DEF(test_flockfile_basic),
     FUNC_DEF(test_flockfile_recursive),
     FUNC_DEF(test_ftrylockfile_unlocked),
@@ -9763,7 +10004,7 @@ struct {
     FUNC_DEF(test_CFNumber_type_queries),
     FUNC_DEF(test_ObjC_exception_catch_rethrow_cleanup),
     FUNC_DEF(test_ObjC_exception_nested_message_dispatch),
-    XFUNC_DEF(test_CFNumberCompare_extended),
+    FUNC_DEF(test_CFNumberCompare_extended),
     FUNC_DEF(test_memset_pattern),
     FUNC_DEF(test_CGGeometry),
     FUNC_DEF(test_CFURLHasDirectoryPath),
@@ -9799,6 +10040,7 @@ struct {
     FUNC_DEF(test_NSNotificationCenter_addObserver_nilName),
     FUNC_DEF(test_NSNotificationCenter_addObserver_nilName_withObject),
     FUNC_DEF(test_NSNotificationCenter_addObserver_nilName_removeObserver),
+    FUNC_DEF(test_delayed_selector_worker),
     FUNC_DEF(test_performSelectorOnMainThread_mainThreadDeferred),
     FUNC_DEF(test_main_thread_playback),
     FUNC_DEF(test_movie_view_ownership),
@@ -9828,6 +10070,7 @@ struct {
     FUNC_DEF(test_NSBundle_resource_subdirectory),
     FUNC_DEF(test_dlsym_executable_exports),
     FUNC_DEF(test_dladdr_image_and_symbols),
+    FUNC_DEF(test_libsystem_images),
     FUNC_DEF(test_dlopen_handle_lifetime_and_constants),
     FUNC_DEF(test_core_surface_buffer),
     FUNC_DEF(test_view_backing_layer),
@@ -9858,6 +10101,7 @@ struct {
     FUNC_DEF(test_NSString_longLongValue),
     FUNC_DEF(test_NSData_base64EncodedStringWithOptions),
     FUNC_DEF(test_NSPropertyListSerialization_write),
+    FUNC_DEF(test_NSString_propertyList),
     FUNC_DEF(test_munmap_partial_mapping),
     FUNC_DEF(test_mmap_short_length),
     FUNC_DEF(test_munmap_rounded_tail),
@@ -10313,6 +10557,25 @@ int test_NSData_base64EncodedStringWithOptions(void) {
                     error:(NSError **)error;
 + (BOOL)propertyList:(id)plist isValidForFormat:(NSUInteger)format;
 @end
+
+@interface NSString (TestAppPropertyList)
+- (id)propertyList;
+@end
+
+int test_NSString_propertyList(void) {
+  NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+  const unsigned char expectedBytes[] = {0xde, 0xad};
+  NSData *expectedData = [NSData dataWithBytes:expectedBytes length:sizeof(expectedBytes)];
+  NSArray *expected = [NSArray arrayWithObjects:@"level", expectedData, nil];
+  NSDictionary *decoded = [@"{ progress = (level, <de ad>); }" propertyList];
+  NSArray *xml = [@"<?xml version=\"1.0\"?><plist version=\"1.0\">"
+                  "<array><string>level</string><data>3q0=</data></array></plist>" propertyList];
+  int result = [[decoded objectForKey:@"progress"] isEqual:expected] && [xml isEqual:expected]
+                   ? 0
+                   : -1;
+  [pool drain];
+  return result;
+}
 
 int test_NSPropertyListSerialization_write(void) {
   NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];

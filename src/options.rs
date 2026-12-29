@@ -6,6 +6,7 @@
 //! Parsing and management of user-configurable options, e.g. for input methods.
 
 use crate::gles::GLESImplementation;
+use crate::guest_clock::Speed;
 use crate::window::{DeviceFamily, DeviceOrientation};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
@@ -322,6 +323,8 @@ pub struct Options {
     /// Keep the emulated display's aspect ratio when resizing a desktop window.
     pub preserve_aspect_ratio: bool,
     pub device_family: Option<DeviceFamily>,
+    /// Optional model for legacy apps that whitelist machine identifiers.
+    pub machine_model: Option<DeviceFamily>,
     pub auto_device_family: bool,
     /// When set, the guest sees a screen of exactly this size (in points) and
     /// scale 1.0, instead of one of the fixed device profiles. Populated by
@@ -331,6 +334,7 @@ pub struct Options {
     /// Disable the Cheat Engine-style memory trainer overlay. The trainer
     /// is off by default; opt in with `--trainer`.
     pub trainer_disabled: bool,
+    pub a8_money: bool,
     /// `--quick-menu`: show a pause button in the top-left corner of the
     /// emulated screen while an app runs. It opens a menu with the settings
     /// that are worth changing mid-game (performance display, FPS limiter,
@@ -426,6 +430,7 @@ pub struct Options {
     pub performance_overlay_mode: PerformanceOverlayMode,
     pub performance_overlay_corner: PerformanceOverlayCorner,
     pub fps_limit: Option<f64>,
+    pub game_speed: Speed,
     /// `--memory-limit=...`: cap on the emulated app's heap (its `malloc`
     /// pool), in MiB. `None` is the default and means "let the Device model
     /// decide": half of its RAM, like iOS's jetsam limit (see
@@ -646,10 +651,12 @@ impl Default for Options {
             fullscreen: false,
             preserve_aspect_ratio: true,
             trainer_disabled: true,
+            a8_money: false,
             quick_menu: false,
             touch_move_merge: 0,
             bind_buttons: false,
             device_family: None,
+            machine_model: None,
             auto_device_family: false,
             host_screen_size: None,
             initial_orientation: DeviceOrientation::Portrait,
@@ -694,6 +701,7 @@ impl Default for Options {
             },
             performance_overlay_corner: PerformanceOverlayCorner::TopRight,
             fps_limit: Some(60.0),
+            game_speed: Speed::Normal,
             memory_limit_mb: None,
             zero_memory_on_alloc: true,
             force_composition: false,
@@ -780,6 +788,15 @@ impl Options {
             .unwrap_or_else(|| crate::env_flag_cached!("TOUCHHLE_LANDSCAPE_UISCREEN_BOUNDS"))
     }
 
+    /// Darwin uname and HW_MACHINE share one hardware identifier.
+    /// https://github.com/apple-oss-distributions/Libc/blob/main/gen/uname.c
+    pub fn machine_name(&self) -> &'static str {
+        self.machine_model
+            .or(self.device_family)
+            .unwrap_or(DeviceFamily::iPhone3GS)
+            .machine_name()
+    }
+
     /// Parse the command-line argument syntax for an option. Returns `Ok(true)`
     /// if the option was valid and has been applied, or `Ok(false)` if the
     /// option was not recognized.
@@ -830,6 +847,12 @@ impl Options {
             self.ios_es2_direct_present = true;
         } else if arg == "--no-ios-es2-direct-present" {
             self.ios_es2_direct_present = false;
+        } else if let Some(value) = arg.strip_prefix("--machine-model=") {
+            self.machine_model = if value == "auto" {
+                None
+            } else {
+                Some(DeviceFamily::try_from(value).map_err(|_| "Invalid machine model")?)
+            };
         } else if let Some(value) = arg.strip_prefix("--device-family=") {
             if value == "auto" {
                 self.auto_device_family = true;
@@ -1067,6 +1090,9 @@ impl Options {
         } else if let Some(value) = arg.strip_prefix("--overlay-corner=") {
             self.performance_overlay_corner = PerformanceOverlayCorner::from_short_name(value)
                 .ok_or_else(|| "Invalid value for --overlay-corner=".to_string())?;
+        } else if let Some(value) = arg.strip_prefix("--game-speed=") {
+            self.game_speed = Speed::from_label(value)
+                .ok_or_else(|| "Expected --game-speed=0.25x, 0.5x, 1x, 1.5x, 2x or 4x".to_string())?;
         } else if let Some(value) = arg.strip_prefix("--fps-limit=") {
             if value == "off" {
                 self.fps_limit = None;
@@ -1217,6 +1243,8 @@ impl Options {
                 "Invalid value for --zero-stack-after-guest-to-host-call=".to_string()
             })?;
             self.zero_stack_after_guest_to_host_call = (bytes != 0).then_some(bytes);
+        } else if arg == "--a8-money" {
+            self.a8_money = true;
         } else if arg == "--no-trainer" {
             self.trainer_disabled = true;
         } else if arg == "--trainer" {
@@ -1487,6 +1515,36 @@ mod option_parsing_tests {
         assert!(options.dladdr);
         assert!(options.parse_argument("--no-dladdr").unwrap());
         assert!(!options.dladdr);
+    }
+
+    #[test]
+    fn game_speed_is_opt_in_and_independent_of_fps_limit() {
+        let mut options = Options::default();
+        assert_eq!(options.game_speed, Speed::Normal);
+        for label in ["0.25x", "0.5x", "1x", "1.5x", "2x", "4x"] {
+            let arg = format!("--game-speed={label}");
+            assert!(options.parse_argument(&arg).unwrap());
+            assert_eq!(options.game_speed.label(), label);
+        }
+        assert!(options.parse_argument("--game-speed=0x").is_err());
+        assert_eq!(options.game_speed, Speed::Quadruple);
+        assert_eq!(options.fps_limit, Some(60.0));
+    }
+
+    #[test]
+    fn machine_override_preserves_device_profile() {
+        let mut options = Options::default();
+        for (model, identifier) in [("iphone-4", "iPhone3,1"), ("iphone-4s", "iPhone4,1")] {
+            let arg = format!("--device-family={model}");
+            assert!(options.parse_argument(&arg).unwrap());
+            assert_eq!(options.machine_name(), identifier);
+            assert!(options.parse_argument("--machine-model=iphone-3gs").unwrap());
+            assert_eq!(options.machine_name(), "iPhone2,1");
+            assert_eq!(options.device_family.unwrap().scale_factor(), 2.0);
+            assert!(options.parse_argument("--machine-model=unknown").is_err());
+            assert!(options.parse_argument("--machine-model=auto").unwrap());
+            assert_eq!(options.machine_name(), identifier);
+        }
     }
 
     #[test]

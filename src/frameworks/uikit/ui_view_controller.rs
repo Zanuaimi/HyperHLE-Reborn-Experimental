@@ -759,7 +759,16 @@ pub const CLASSES: ClassExports = objc_classes! {
         modal_class_name,
         animated
     );
-    if modal_vc == nil {
+    if modal_vc == nil || modal_vc == this {
+        return;
+    }
+    let old_modal = env.objc.borrow::<UIViewControllerHostObject>(this)
+        .presented_view_controller;
+    // Do not replace a modal in the middle of its dismissal callbacks or
+    // present the same modal twice. UIKit transitions are not reentrant.
+    if old_modal == modal_vc || (old_modal != nil
+        && env.objc.borrow::<UIViewControllerHostObject>(old_modal).is_being_dismissed)
+    {
         return;
     }
 
@@ -786,13 +795,27 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     env.objc.borrow_mut::<UIViewControllerHostObject>(modal_vc).presenting_view_controller = this;
 
+    // Loading the view can itself run guest callbacks that dismiss it.
+    retain(env, this);
+    retain(env, modal_vc);
+    let still_presented = |env: &Environment| {
+        env.objc.borrow::<UIViewControllerHostObject>(this)
+            .presented_view_controller == modal_vc
+    };
     // Trigger -loadView/-viewDidLoad if the view hasn't been instantiated yet.
     let modal_view: id = msg![env; modal_vc view];
+    if !still_presented(env) {
+        release(env, modal_vc);
+        release(env, this);
+        return;
+    }
     if modal_view == nil {
         log!(
             "WARNING: presentModalViewController: modal vc {:?} has no view",
             modal_vc
         );
+        release(env, modal_vc);
+        release(env, this);
         return;
     }
 
@@ -847,6 +870,8 @@ pub const CLASSES: ClassExports = objc_classes! {
                         () = msg![env; restore makeKeyWindow];
                     }
                 }
+                release(env, modal_vc);
+                release(env, this);
                 return;
             }
             log!("WARNING: UIApplication delegate is nil; cannot complete age gate");
@@ -887,9 +912,17 @@ pub const CLASSES: ClassExports = objc_classes! {
             "WARNING: presentModalViewController: no window found for {:?}",
             this
         );
+        release(env, modal_vc);
+        release(env, this);
+        return;
+    }
+    if !still_presented(env) {
+        release(env, modal_vc);
+        release(env, this);
         return;
     }
 
+    retain(env, modal_view);
     env.objc
         .borrow_mut::<UIViewControllerHostObject>(modal_vc)
         .is_being_presented = true;
@@ -907,44 +940,66 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
         () = msg![env; modal_view setFrame:bounds];
     }
-    // OverFullScreen keeps the presenter visible throughout the transition.
-    if style == 0 {
-        () = msg![env; this viewWillDisappear:animated];
+    // Any guest lifecycle callback can dismiss the modal synchronously.
+    // Hold the objects alive and never attach a view after its dismissal.
+    'presentation: {
+        if !still_presented(env) {
+            break 'presentation;
+        }
+        if style == 0 {
+            () = msg![env; this viewWillDisappear:animated];
+            if !still_presented(env) {
+                break 'presentation;
+            }
+        }
+        () = msg![env; modal_vc viewWillAppear:animated];
+        if !still_presented(env) {
+            break 'presentation;
+        }
+        () = msg![env; window addSubview:modal_view];
+        if !still_presented(env) {
+            break 'presentation;
+        }
+        if is_full_screen(style) {
+            ui_orientation::full_screen_presented(env, window, animated);
+            if !still_presented(env) {
+                break 'presentation;
+            }
+        }
+        () = msg![env; modal_vc viewWillLayoutSubviews];
+        if !still_presented(env) {
+            break 'presentation;
+        }
+        () = msg![env; modal_view layoutSubviews];
+        if !still_presented(env) {
+            break 'presentation;
+        }
+        () = msg![env; modal_vc viewDidLayoutSubviews];
+        if !still_presented(env) {
+            break 'presentation;
+        }
+        let style = env
+            .objc
+            .borrow::<UIViewControllerHostObject>(modal_vc)
+            .modal_transition_style;
+        // Cover-vertical (0) slides, cross-dissolve (2) fades. Any
+        // other style has no renderer yet, so it settles immediately.
+        if animated && style == 0 {
+            modal_transition::animate(env, this, modal_vc, false);
+        } else if animated && style == 2 {
+            modal_transition::animate_fade(env, this, modal_vc, false);
+        } else {
+            modal_transition::complete(env, this, modal_vc, false, animated);
+        }
+        if still_presented(env) {
+            crate::frameworks::uikit::ui_view::ui_web_view::retry_pending_loads_in_subtree(
+                env, modal_view,
+            );
+        }
     }
-    // A controller can dismiss itself in viewDidAppear:.
-    retain(env, modal_vc);
-    () = msg![env; modal_vc viewWillAppear:animated];
-    () = msg![env; window addSubview:modal_view];
-    if is_full_screen(style) {
-        ui_orientation::full_screen_presented(env, window, animated);
-    }
-    () = msg![env; modal_vc viewWillLayoutSubviews];
-    () = msg![env; modal_view layoutSubviews];
-    () = msg![env; modal_vc viewDidLayoutSubviews];
-    let style = env
-        .objc
-        .borrow::<UIViewControllerHostObject>(modal_vc)
-        .modal_transition_style;
-    // Cover-vertical (0) slides, cross-dissolve (2) fades. Any
-    // other style has no renderer yet, so it settles immediately.
-    if animated && style == 0 {
-        modal_transition::animate(env, this, modal_vc, false);
-    } else if animated && style == 2 {
-        modal_transition::animate_fade(env, this, modal_vc, false);
-    } else {
-        modal_transition::complete(env, this, modal_vc, false, animated);
-    }
-
-
-    // The modal hierarchy is now fully attached to a window. Any UIWebView
-    // load deferred because the view had no on-screen extent yet (e.g.
-    // Chrome's ToS screen, whose webview never receives -setFrame: again)
-    // gets another chance right now, synchronously — the NSTimer-based
-    // poll has never been observed to fire on Android.
-    crate::frameworks::uikit::ui_view::ui_web_view::retry_pending_loads_in_subtree(
-        env, modal_view,
-    );
+    release(env, modal_view);
     release(env, modal_vc);
+    release(env, this);
 }
 
 - (id)modalViewController {
@@ -973,6 +1028,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     // Apple docs: "If you call this method on the modal view controller
     // itself, it automatically forwards the message to the presenting view
     // controller."
+    if env.objc.borrow::<UIViewControllerHostObject>(this).is_being_dismissed {
+        return;
+    }
     let presented = env
         .objc
         .borrow::<UIViewControllerHostObject>(this)
@@ -994,12 +1052,14 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
+    retain(env, this);
     if env
     .objc
     .borrow::<UIViewControllerHostObject>(presented)
     .is_being_dismissed
     {
-    return;
+        release(env, this);
+        return;
     }
     // Captured before the view is detached, for the orientation update below.
     let presented_view: id = msg![env; presented view];
@@ -1023,6 +1083,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     ui_orientation::controller_attached(env, window);
     invoke_void_block(env, completion);
+    release(env, this);
 }
 
 // Apple docs: The style used to transition the receiver's modal view controller
@@ -1479,5 +1540,87 @@ pub(crate) fn set_storyboard(env: &mut Environment, vc: id, storyboard: id) {
     host.storyboard = storyboard;
     if old != nil {
         release(env, old);
+    }
+}
+
+#[cfg(test)]
+mod modal_dismissal_tests {
+    use super::*;
+    use crate::objc::{class_addMethod, objc_allocateClassPair, objc_registerClassPair, SEL};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DISAPPEAR_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn view_will_disappear(env: &mut Environment, this: id, _sel: SEL, _animated: bool) {
+        assert_eq!(DISAPPEAR_CALLS.fetch_add(1, Ordering::Relaxed), 0);
+        // A movie controller can call its stop/dismiss method during teardown.
+        () = msg![env; this dismissModalViewControllerAnimated:false];
+    }
+
+    #[test]
+    fn reentrant_modal_dismiss_removes_view_once() {
+        let _lock = crate::environment::ENVIRONMENT_TEST_LOCK.lock().unwrap();
+        let options = crate::options::Options {
+            headless: true,
+            popup_errors: false,
+            ..Default::default()
+        };
+        let icon = crate::image::Image::from_pixels(1, 1, vec![0; 4]);
+        let mut env = Environment::new_without_app(options, icon).unwrap();
+        let env = &mut env;
+        let pool: id = msg_class![env; NSAutoreleasePool new];
+        let presenter: id = msg_class![env; UIViewController new];
+        let parent = env.objc.get_known_class("UIViewController", &mut env.mem);
+        let name = env
+            .mem
+            .alloc_and_write_cstr(b"ReentrantDismissTestController");
+        let class = objc_allocateClassPair(env, parent, name.cast_const(), 0);
+        objc_registerClassPair(env, class);
+        let selector = env
+            .objc
+            .lookup_selector_or_register("viewWillDisappear:", &mut env.mem);
+        let types = env.mem.alloc_and_write_cstr(b"v@:c");
+        let imp = env.dyld.create_guest_function(
+            &mut env.mem,
+            "[test reentrant dismiss]",
+            &(view_will_disappear as fn(&mut Environment, id, SEL, bool)),
+        );
+        assert!(class_addMethod(
+            env,
+            class,
+            selector,
+            imp.to_ptr(),
+            types.cast_const()
+        ));
+        let modal: id = msg![env; class new];
+        let parent_view: id = msg_class![env; UIView new];
+        let modal_view: id = msg_class![env; UIView new];
+        () = msg![env; presenter setView:parent_view];
+        () = msg![env; modal setView:modal_view];
+        () = msg![env; parent_view addSubview:modal_view];
+
+        // Model an already-attached modal without creating a host window.
+        retain(env, modal);
+        env.objc
+            .borrow_mut::<UIViewControllerHostObject>(presenter)
+            .presented_view_controller = modal;
+        env.objc
+            .borrow_mut::<UIViewControllerHostObject>(modal)
+            .presenting_view_controller = presenter;
+        DISAPPEAR_CALLS.store(0, Ordering::Relaxed);
+        () = msg![env; presenter dismissModalViewControllerAnimated:false];
+
+        assert_eq!(DISAPPEAR_CALLS.load(Ordering::Relaxed), 1);
+        let superview: id = msg![env; modal_view superview];
+        assert_eq!(superview, nil);
+        let presented: id = msg![env; presenter presentedViewController];
+        let presenting: id = msg![env; modal presentingViewController];
+        assert_eq!(presented, nil);
+        assert_eq!(presenting, nil);
+        release(env, modal);
+        release(env, presenter);
+        release(env, modal_view);
+        release(env, parent_view);
+        release(env, pool);
     }
 }

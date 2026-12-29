@@ -681,6 +681,10 @@ mod null_write_probe_tests {
 }
 
 pub struct Mem {
+    /// Headless execution treats guest null writes as memory errors.
+    pub(crate) strict_null_writes: bool,
+    null_write_seen: bool,
+    pub(crate) pending_null_write: Option<VAddr>,
     /// This array is 4GiB in size so that it can cover the entire 32-bit
     /// virtual address space, but it should not use that much physical memory,
     /// assuming that the host OS backs it with lazily-allocated pages and we
@@ -751,6 +755,19 @@ impl Drop for Mem {
 }
 
 impl Mem {
+    /// Report the first discarded store at the next CPU boundary without
+    /// changing which instruction caused the CPU to stop.
+    pub(crate) fn guest_write_fault(&mut self, addr: VAddr) -> bool {
+        if addr >= self.null_segment_size {
+            return false;
+        }
+        if !self.null_write_seen {
+            self.null_write_seen = true;
+            self.pending_null_write = Some(addr);
+        }
+        self.strict_null_writes
+    }
+
     /// [According to Apple](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/Multithreading/CreatingThreads/CreatingThreads.html)
     /// among others, the iPhone OS main thread stack size is 1MiB.
     pub const MAIN_THREAD_STACK_SIZE: GuestUSize = 1024 * 1024;
@@ -823,6 +840,9 @@ impl Mem {
         LARGE_RELEASE_LOGS.store(0, std::sync::atomic::Ordering::Relaxed);
         Mem {
             bytes,
+            strict_null_writes: true,
+            null_write_seen: false,
+            pending_null_write: None,
             null_segment_size: 0,
             allocator,
             zero_memory_on_free: false,
@@ -1630,6 +1650,14 @@ impl Mem {
             self.bytes_at_mut(Ptr::from_bits(base), size).fill(0);
         }
         true
+    }
+
+    /// Reserve image pages outside the guest malloc budget, like segments
+    /// loaded from disk. Never place an image at address zero.
+    pub(crate) fn reserve_pages(&mut self, size: GuestUSize) -> Option<VAddr> {
+        let base = self.allocator.find_aligned(size, 0, PAGE_SIZE)?;
+        self.reserve(base, size);
+        Some(base)
     }
 
     /// Allocate pages satisfying an alignment mask and minimum address.

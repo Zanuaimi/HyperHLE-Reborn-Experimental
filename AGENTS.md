@@ -12,35 +12,22 @@ Also present: `telegram_bot/` (app-fix request bot), `android/` (Gradle app),
 
 ## Rules for emulator changes
 
-These come from bugs that reached trunk and apply to every agent.
+These rules come from bugs that reached trunk. They apply to every agent and environment.
 
-1. **Run the test suite.** `cargo test` covers the unit tests and TestApp. If you
-   cannot run TestApp, write "TestApp not run" and why. Never delete, skip or
-   weaken a failing test or CI step: fix the cause, or leave it failing and report
-   it.
-2. **Do not change shared behavior for one game.** Anything affecting every app
-   must match real iOS. Per-game differences go in a general option in
-   `src/options.rs`, enabled for that bundle ID in `touchHLE_default_options.txt`;
-   no new `bundle_identifier()` checks in code.
-3. **Find the root cause before any fallback.** Check the last emulated API calls,
-   loader, CPU, memory, audio and graphics state against Apple's documentation
-   first. Fix the subsystem and add a regression test (TestApp, else a Rust unit
-   test). `--headless` and TestApp stay strict: never mask guest `exit`, `abort`,
-   uncaught exceptions or fatal signals. GUI fallbacks (legacy DRM/anti-tamper
-   `exit()`/`abort()`, unhandled `SIGPIPE` from old ad SDKs) stay scoped to
-   non-headless sessions and never replace a real fix.
-4. **Match iOS and cite the source.** Check Apple's documentation (old references
-   are on web.archive.org) and touchHLE before implementing or changing an API;
-   link the source in the commit message or test.
-5. **Search before adding.** Check for an existing class, method, function or
-   constant first; the `no_duplicate_*` tests fail on duplicates.
-
-## Applying edits
-
-Read the file first. Use `edit` with an exact `oldString`, including blank
-lines and indentation, and enough context to match once; set `replaceAll` only
-when every occurrence should change. Use `write` for new files or full rewrites,
-never shell redirection or `sed`. Run `git diff --check` after editing.
+1. **Run the full test suite.** Run it in CI, or locally if your environment is strong enough (see the owner's rules above). TestApp needs LLVM 12 in `tests/llvm` and the common-3.0 SDK in `tests/common-3.0.sdk`; the macOS job in `.github/workflows/HyperHLE_release.yml` shows where to get them. Run `cargo test` with `test_app` and check the result before you consider a PR done (CI is the final check). If CI cannot run TestApp, write "TestApp not run" in the PR. Never delete, skip or weaken a failing test or CI step to get a green run: fix the cause, or leave it failing and report it.
+2. **Do not change shared behavior for one game.** A change that affects every app must match real iOS. If one game needs different behavior, add a general option in `src/options.rs` and enable it for that bundle ID in `HyperHLE_default_options.txt`. Do not add new `bundle_identifier()` checks in code.
+3. **When a game crashes, find and fix the root cause first.**
+   - Investigate the last emulated API calls, loader, CPU, memory, audio or graphics state against Apple's documentation before considering any fallback.
+   - If the emulator is wrong, fix the underlying API or subsystem and add a regression test (`TestApp` where possible, otherwise a Rust unit test).
+   - Keep `--headless` (and `TestApp`) strict: headless runs must never mask guest `exit`, `abort`, uncaught exceptions or fatal signals, so automated tests always surface regressions immediately.
+   - GUI compatibility fallbacks (such as surviving legacy DRM/anti-tamper `exit()`/`abort()` checks or ignoring unhandled `SIGPIPE` from old ad SDKs) must remain scoped to non-headless sessions and must never replace fixing an actual HLE bug.
+4. **Match iOS and cite the source.** Before you implement or change an API, check Apple's documentation (old references are on web.archive.org) and touchHLE. Link the source in the commit message or the test.
+5. **Expose new user-facing options in the emulator settings.** When adding
+   a user-facing option, wire it into the built-in graphical settings, localize
+   its label, persist the selection, and verify it after reopening settings.
+   Keep related in-game controls in sync. Preserve per-app defaults when the
+   user has not chosen an override. Explain where to find it in the interface.
+6. **Search before adding.** Before you add a class, method, function or constant, search for an existing one. The `no_duplicate_*` tests fail on duplicates.
 
 ## Agent working notes (from past sessions)
 

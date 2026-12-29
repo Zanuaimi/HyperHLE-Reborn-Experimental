@@ -640,7 +640,13 @@ fn run_session<T: Iterator<Item = String>>(
     // Apply global Settings first. The app-specific bundled and user profiles
     // must be able to override these values, even if an old saved Settings
     // file contains the opposite switch state. Real CLI arguments go last.
+    // Defer explicit picker speeds until both app profiles have loaded.
+    let mut picker_speed = None;
     for option_arg in &picker_option_args {
+        if option_arg.starts_with("--game-speed=") {
+            picker_speed = Some(option_arg);
+            continue;
+        }
         let parse_result = options.parse_argument(option_arg);
         assert!(parse_result == Ok(true));
     }
@@ -699,6 +705,11 @@ fn run_session<T: Iterator<Item = String>>(
         ),
     }
     echo!();
+    // Explicit picker speeds override profiles, including normal (1x).
+    // Default emits no argument. The command line still has final priority.
+    if let Some(arg) = picker_speed {
+        options.parse_argument(arg)?;
+    }
     // Apply command-line options
     for option_arg in option_args {
         let parse_result = options.parse_argument(&option_arg);

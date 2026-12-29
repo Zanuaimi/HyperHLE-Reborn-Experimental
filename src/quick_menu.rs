@@ -33,6 +33,7 @@ const COL_VALUE: (f32, f32, f32, f32) = (0.22, 0.33, 0.53, 1.0);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FpsChoice {
     Default,
+    Fifteen,
     Thirty,
     Sixty,
     Off,
@@ -42,6 +43,7 @@ impl FpsChoice {
     fn label(self) -> &'static str {
         match self {
             FpsChoice::Default => "DEFAULT",
+            FpsChoice::Fifteen => "15 FPS",
             FpsChoice::Thirty => "30 FPS",
             FpsChoice::Sixty => "60 FPS",
             FpsChoice::Off => "OFF",
@@ -52,6 +54,7 @@ impl FpsChoice {
     pub fn limit(self) -> Option<f64> {
         match self {
             FpsChoice::Default | FpsChoice::Sixty => Some(60.0),
+            FpsChoice::Fifteen => Some(15.0),
             FpsChoice::Thirty => Some(30.0),
             FpsChoice::Off => None,
         }
@@ -59,7 +62,8 @@ impl FpsChoice {
 
     fn next(self) -> Self {
         match self {
-            FpsChoice::Default => FpsChoice::Thirty,
+            FpsChoice::Default => FpsChoice::Fifteen,
+            FpsChoice::Fifteen => FpsChoice::Thirty,
             FpsChoice::Thirty => FpsChoice::Sixty,
             FpsChoice::Sixty => FpsChoice::Off,
             FpsChoice::Off => FpsChoice::Default,
@@ -69,6 +73,7 @@ impl FpsChoice {
     pub fn from_limit(limit: Option<f64>) -> Self {
         match limit {
             None => FpsChoice::Off,
+            Some(15.0) => FpsChoice::Fifteen,
             Some(fps) if fps <= 31.0 => FpsChoice::Thirty,
             Some(_) => FpsChoice::Sixty,
         }
@@ -154,7 +159,7 @@ impl QuickMenuUi {
 
     fn fps_label(&self) -> String {
         match self.fps_limit {
-            Some(fps) if fps != 30.0 && fps != 60.0 => format!("{fps} FPS"),
+            Some(fps) if fps != 15.0 && fps != 30.0 && fps != 60.0 => format!("{fps} FPS"),
             _ => self.fps.label().to_string(),
         }
     }
@@ -334,6 +339,7 @@ fn compute_layout(ui: &QuickMenuUi, viewport: (u32, u32, u32, u32)) -> Layout {
 unsafe fn build_scene(
     gles: &mut dyn GLES,
     viewport: (u32, u32, u32, u32),
+    context_token: usize,
 ) -> Option<crate::trainer_ui::OverlayScene> {
     let ui = UI.lock().ok()?;
     if !ui.enabled {
@@ -342,7 +348,7 @@ unsafe fn build_scene(
     let layout = compute_layout(&ui, viewport);
     let (vw, vh) = (viewport.2 as f32, viewport.3 as f32);
     let s = (vh / 480.0).min(vw / 320.0).clamp(0.35, 3.0);
-    let mut scene = crate::trainer_ui::OverlayScene::new();
+    let mut scene = crate::trainer_ui::OverlayScene::new(context_token);
 
     // The button: a pause glyph (two bars) in a dark rounded-ish square.
     scene.rect(
@@ -410,8 +416,12 @@ unsafe fn build_scene(
 }
 
 /// Draws the quick menu on a fixed-function (GLES 1.x) present path.
-pub unsafe fn draw(gles: &mut dyn GLES, viewport: (u32, u32, u32, u32)) {
-    let Some(scene) = build_scene(gles, viewport) else {
+pub unsafe fn draw(
+    gles: &mut dyn GLES,
+    viewport: (u32, u32, u32, u32),
+    context_token: usize,
+) {
+    let Some(scene) = build_scene(gles, viewport, context_token) else {
         return;
     };
     crate::trainer_ui::draw_scene(gles, viewport, &scene);
@@ -423,11 +433,10 @@ pub unsafe fn draw_es2(
     viewport: (u32, u32, u32, u32),
     context_token: usize,
 ) {
-    crate::trainer_ui::prepare_overlay_context(context_token);
-    let Some(scene) = build_scene(gles, viewport) else {
+    let Some(scene) = build_scene(gles, viewport, context_token) else {
         return;
     };
-    crate::trainer_ui::draw_scene_es2(gles, viewport, context_token, &scene);
+    crate::trainer_ui::draw_scene_es2(gles, viewport, &scene);
 }
 
 /// Takes a touch that lands on the button or the panel.
@@ -562,7 +571,10 @@ mod tests {
         assert_eq!(FpsChoice::Thirty.limit(), Some(30.0));
         assert_eq!(FpsChoice::Sixty.limit(), Some(60.0));
         assert_eq!(FpsChoice::Off.limit(), None);
-        assert_eq!(FpsChoice::Default.next(), FpsChoice::Thirty);
+        assert_eq!(FpsChoice::Default.next(), FpsChoice::Fifteen);
+        assert_eq!(FpsChoice::Fifteen.next(), FpsChoice::Thirty);
+        assert_eq!(FpsChoice::Fifteen.limit(), Some(15.0));
+        assert_eq!(FpsChoice::from_limit(Some(15.0)), FpsChoice::Fifteen);
         assert_eq!(FpsChoice::Thirty.next(), FpsChoice::Sixty);
         assert_eq!(FpsChoice::Sixty.next(), FpsChoice::Off);
         assert_eq!(FpsChoice::Off.next(), FpsChoice::Default);

@@ -159,6 +159,50 @@ impl SectionPredicate for SectionType {
     }
 }
 
+/// Classic external relocations can reference definitions in this image.
+/// Apple's ImageLoaderMachOClassic::doBindExternalRelocations recovers
+/// the addend from the original pointer before binding the definition.
+/// https://github.com/apple-oss-distributions/dyld/blob/dyld-210.2.3/src/ImageLoaderMachOClassic.cpp
+fn relocate_defined_pointer(
+    entry: u32,
+    desc: u16,
+    initial: u32,
+    slide: u32,
+    prebound: bool,
+    in_same_section: impl FnOnce() -> bool,
+) -> u32 {
+    let thumb = if desc & N_ARM_THUMB_DEF != 0 {
+        GuestFunction::THUMB_BIT
+    } else {
+        0
+    };
+    let target = entry | thumb;
+    let addend = if initial == 0 {
+        // Some classic linkers leave the relocation slot empty. Bind it
+        // to the definition without trying to recover an existing addend.
+        0
+    } else if desc & mach_object::N_WEAK_DEF != 0 {
+        // A prebound weak reference may point into another image. In
+        // that case the original addend cannot be recovered.
+        if prebound && initial != entry && initial != target && !in_same_section() {
+            0
+        } else {
+            // Non-prebound weak pointers have already been rebased.
+            let base = if prebound {
+                entry
+            } else {
+                entry.wrapping_add(slide)
+            };
+            initial.wrapping_sub(base) & !thumb
+        }
+    } else if prebound {
+        initial.wrapping_sub(target)
+    } else {
+        initial
+    };
+    target.wrapping_add(slide).wrapping_add(addend)
+}
+
 fn get_sym_by_idx<'a>(
     idx: u32,
     (symoff, nsyms, stroff, strsize): (u32, u32, u32, u32),
@@ -828,7 +872,9 @@ impl MachO {
                     let indirectsyms = {
                         let start = indirectsymoff as usize;
                         let len = nindirectsyms as usize * 4;
-                        if len == 0 || start >= bytes.len() || start + len > bytes.len() {
+                        if len == 0 {
+                            &[][..]
+                        } else if start >= bytes.len() || start + len > bytes.len() {
                             log!(
                                 "Warning: indirect symbol table out of bounds (offset {:#x}, {} entries, file size {:#x}); skipping.",
                                 indirectsymoff,
@@ -1000,22 +1046,25 @@ impl MachO {
                                 external_relocations.push((addr, String::from(n)));
                             }
                             Some(Symbol::Defined { entry, desc, .. }) => {
-                                // Apparently these are used for internal
-                                // (intra-binary) relocations, despite being
-                                // in the external section?
-                                //
-                                // Resolve them immediately, there is no value
-                                // in passing these on to Dyld.
                                 let addr = Ptr::from_bits(addr);
-                                let addend: u32 = into_mem.read(addr);
+                                let initial: u32 = into_mem.read(addr);
                                 let entry = entry as u32;
-                                let entry = if desc & N_ARM_THUMB_DEF != 0 {
-                                    entry | GuestFunction::THUMB_BIT
-                                } else {
-                                    entry
-                                };
-                                into_mem
-                                    .write(addr, entry.wrapping_add(slide).wrapping_add(addend));
+                                let value = relocate_defined_pointer(
+                                    entry,
+                                    desc,
+                                    initial,
+                                    slide,
+                                    header.flags & mach_object::MH_PREBOUND != 0,
+                                    || {
+                                        all_sections.iter().any(|section| {
+                                            let start = section.addr;
+                                            let range = start..start.saturating_add(section.size);
+                                            range.contains(&(entry as usize))
+                                                && range.contains(&(initial as usize))
+                                        })
+                                    },
+                                );
+                                into_mem.write(addr, value);
                             }
                             Some(Symbol::Prebound { name: Some(n), .. }) => {
                                 let ptr_ptr = Ptr::<u32, true>::from_bits(addr);
@@ -1641,6 +1690,24 @@ mod segment_validation_tests {
     use super::*;
 
     #[test]
+    fn classic_defined_pointers_preserve_offsets_and_thumb_state() {
+        let weak = mach_object::N_WEAK_DEF;
+        let thumb = N_ARM_THUMB_DEF;
+        let bind = |desc, initial, prebound, local| {
+            relocate_defined_pointer(0x2400, desc, initial, 0x4000, prebound, || local)
+        };
+        assert_eq!(bind(weak | thumb, 0x2401, true, true), 0x6401);
+        assert_eq!(bind(weak | thumb, 0x2404, true, true), 0x6405);
+        assert_eq!(bind(weak, 0x2413, true, true), 0x6413);
+        assert_eq!(bind(weak, 0x9000, true, false), 0x6400);
+        assert_eq!(bind(weak | thumb, 0x6405, false, true), 0x6405);
+        assert_eq!(bind(weak | thumb, 0, false, false), 0x6401);
+        assert_eq!(bind(thumb, 0x2405, true, true), 0x6405);
+        assert_eq!(bind(thumb, 4, false, false), 0x6405);
+        assert_eq!(bind(0, 0xffff_fffc, false, false), 0x63fc);
+    }
+
+    #[test]
     fn function_starts_are_relative_to_the_slid_header() {
         // 0x2005 is Thumb and 0x2010 is ARM. Bytes after zero are ignored.
         assert_eq!(
@@ -1709,6 +1776,55 @@ mod segment_validation_tests {
         }
         assert_eq!(bytes.len(), 84);
         bytes
+    }
+
+    #[test]
+    fn classic_weak_method_pointers_are_bound_once() {
+        // A prebound ARM executable with one weak definition and two
+        // external relocations. One vtable slot already names the method,
+        // the other is empty. Neither is a second copy of the address.
+        // https://github.com/apple-oss-distributions/dyld/blob/dyld-210.2.3/src/ImageLoaderMachOClassic.cpp
+        let mut bytes = thin(6, 0x9000, 0x180);
+        bytes[16..20].copy_from_slice(&3u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&228u32.to_le_bytes());
+        bytes[24..28].copy_from_slice(&mach_object::MH_PREBOUND.to_le_bytes());
+        bytes[32..36].copy_from_slice(&124u32.to_le_bytes());
+        bytes[76..80].copy_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(b"__text\0\0\0\0\0\0\0\0\0\0");
+        bytes.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0");
+        for word in [0x9140u32, 0x40, 0x140, 2, 0, 0, 0, 0, 0] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        // LC_SYMTAB, LC_DYSYMTAB, nlist, strings, then ARM_RELOC_VANILLA.
+        let mut dysymtab = [0u32; 20];
+        dysymtab[0] = 0xb;
+        dysymtab[1] = 80;
+        dysymtab[5] = 1;
+        dysymtab[16] = 0x118;
+        dysymtab[17] = 2;
+        for word in [2u32, 24, 0x100, 1, 0x10c, 12].into_iter().chain(dysymtab) {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(bytes.len(), 0x100);
+        for word in [1u32, 0x0080_010f, 0x9160] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"\0_method\0\0\0\0");
+        for word in [0x140u32, 0x0c00_0000, 0x144, 0x0c00_0000] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.resize(0x180, 0);
+        bytes[0x140..0x144].copy_from_slice(&0x9160u32.to_le_bytes());
+        for slide in [0, 0x20000] {
+            let mut mem = Mem::new();
+            MachO::load_from_bytes(&bytes, &mut mem, "weak".into(), slide).unwrap();
+            for slot in [0x9140, 0x9144] {
+                assert_eq!(
+                    mem.read::<u32, false>(Ptr::from_bits(slot + slide)),
+                    0x9160 + slide
+                );
+            }
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::frameworks::core_graphics::cg_affine_transform::{
     CGAffineTransform, CGAffineTransformIdentity,
 };
 use crate::frameworks::core_graphics::cg_bitmap_context::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetData,
+    self, CGBitmapContextCreate, CGBitmapContextCreateImage,
     CGBitmapContextGetHeight, CGBitmapContextGetWidth,
 };
 use crate::frameworks::core_graphics::cg_color::{CGColorHostObject, CGColorRef};
@@ -26,7 +26,8 @@ use crate::frameworks::core_graphics::cg_context::{
     CGContextSaveGState, CGContextScaleCTM, CGContextSetRGBFillColor, CGContextTranslateCTM,
 };
 use crate::frameworks::core_graphics::cg_image::{
-    kCGImageAlphaPremultipliedLast, kCGImageByteOrder32Big,
+    kCGImageAlphaNoneSkipFirst, kCGImageAlphaPremultipliedLast, kCGImageByteOrder32Big,
+    kCGImageByteOrder32Little,
 };
 use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::{self, get_static_str, to_rust_string};
@@ -278,6 +279,13 @@ pub(super) fn release_transition_tree(env: &mut Environment, tree: TransitionTre
 }
 
 impl CALayerHostObject {
+    // UIView starts opaque. An explicit translucent background still
+    // needs alpha for the parts of drawRect: left clear by the guest.
+    // https://developer.apple.com/documentation/uikit/uiview/clearscontextbeforedrawing
+    fn can_discard_drawing_alpha(&self) -> bool {
+        self.opaque && self.background_color.is_none_or(|color| color.a == 1.0)
+    }
+
     pub(super) fn compare_z_position(objc: &ObjC, a: id, b: id) -> std::cmp::Ordering {
         let z_a = objc.borrow::<Self>(a).z_position;
         let z_b = objc.borrow::<Self>(b).z_position;
@@ -1101,7 +1109,14 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (bool)isOpaque { env.objc.borrow::<CALayerHostObject>(this).opaque }
-- (())setOpaque:(bool)opaque { env.objc.borrow_mut::<CALayerHostObject>(this).opaque = opaque; }
+- (())setOpaque:(bool)opaque {
+    let host = env.objc.borrow_mut::<CALayerHostObject>(this);
+    let old_format = host.can_discard_drawing_alpha();
+    host.opaque = opaque;
+    if host.cg_context.is_some() && old_format != host.can_discard_drawing_alpha() {
+        host.needs_display = true;
+    }
+}
 
 - (f32)opacity { env.objc.borrow::<CALayerHostObject>(this).opacity }
 - (())setOpacity:(f32)opacity {
@@ -1126,7 +1141,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     let new_color = if new_color_ref == nil { None } else { Some(*env.objc.borrow::<CGColorHostObject>(new_color_ref)) };
     let host_object = env.objc.borrow_mut::<CALayerHostObject>(this);
     let use_implicit = host_object.use_implicit_animations;
+    let old_format = host_object.can_discard_drawing_alpha();
     host_object.background_color = new_color;
+    if host_object.cg_context.is_some() && old_format != host_object.can_discard_drawing_alpha() {
+        host_object.needs_display = true;
+    }
     if use_implicit && old_color_ref != nil && new_color_ref != nil {
         add_default_implied_basic_animation(env, this, "backgroundColor", old_color_ref, new_color_ref);
     }
@@ -1221,27 +1240,54 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
 
-    // Rasterize layer contents at --ui-scale times the point size, so text
-    // and vector-drawn UI stay sharp on high-resolution displays. The
-    // compositor samples the bitmap onto a proportionally larger quad, so
-    // guest code still works in (unmultiplied) point coordinates.
-    let ui_scale: GuestUSize = env.options.ui_scale.get() as GuestUSize;
-    let scaled_width = int_width.checked_mul(ui_scale).unwrap();
-    let scaled_height = int_height.checked_mul(ui_scale).unwrap();
+    // Guest drawing code can keep the bitmap pointer and index it using
+    // the layer's pixel dimensions. Reserve host supersampling for host
+    // callbacks. A guest drawRect: is invoked via UIView's host delegate.
+    // https://developer.apple.com/documentation/quartzcore/calayer/contentsscale
+    let drawer = if delegate_draws { delegate } else { this };
+    let guest_draws = ["drawRect:", "drawLayer:inContext:", "drawInContext:"]
+        .iter()
+        .filter_map(|name| env.objc.lookup_selector(name))
+        .any(|sel| env.objc.object_get_method_signature(&env.mem, drawer, sel).is_some());
+    let host = env.objc.borrow::<CALayerHostObject>(this);
+    let bgrx = guest_draws && host.can_discard_drawing_alpha();
+    let scale = if guest_draws {
+        host.contents_scale
+    } else {
+        env.options.ui_scale.get() as CGFloat
+    };
+    let scaled_width = (size.width * scale).round() as GuestUSize;
+    let scaled_height = (size.height * scale).round() as GuestUSize;
+    let Some(row_bytes) = scaled_width.checked_mul(4) else { return; };
+    if row_bytes == 0 || scaled_height == 0 || row_bytes.checked_mul(scaled_height).is_none() {
+        return;
+    }
 
     let need_new_context = cg_context.is_none_or(|existing|
             CGBitmapContextGetWidth(env, existing) != scaled_width ||
-            CGBitmapContextGetHeight(env, existing) != scaled_height
+            CGBitmapContextGetHeight(env, existing) != scaled_height ||
+            cg_bitmap_context::is_bgrx(&env.objc, existing) != bgrx
     );
+    let cg_context_before_resize = cg_context;
     let cg_context = if need_new_context {
-        if let Some(old_context) = cg_context { CGContextRelease(env, old_context); }
         let color_space = CGColorSpaceCreateDeviceRGB(env);
         let cg_context = CGBitmapContextCreate(
             env, Ptr::null(), scaled_width, scaled_height, 8,
-            scaled_width.checked_mul(4).unwrap(), color_space,
-            kCGImageByteOrder32Big | kCGImageAlphaPremultipliedLast
+            row_bytes, color_space,
+            if bgrx {
+                kCGImageByteOrder32Little | kCGImageAlphaNoneSkipFirst
+            } else {
+                kCGImageByteOrder32Big | kCGImageAlphaPremultipliedLast
+            }
         );
+        crate::frameworks::core_graphics::cg_color_space::CGColorSpaceRelease(env, color_space);
+        if cg_context == nil {
+            return;
+        }
         env.objc.borrow_mut::<CALayerHostObject>(this).cg_context = Some(cg_context);
+        if let Some(old_context) = cg_context_before_resize {
+            CGContextRelease(env, old_context);
+        }
         cg_context
     } else {
         cg_context.unwrap()
@@ -1249,7 +1295,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     // Save/restore so the scale/translate below never accumulate across
     // redraws of the same context.
     CGContextSaveGState(env, cg_context);
-    CGContextScaleCTM(env, cg_context, ui_scale as CGFloat, ui_scale as CGFloat);
+    cg_bitmap_context::set_layer_rows_top_down(env, cg_context, guest_draws);
+    if guest_draws {
+        // Match the row order exposed to guest drawing code while keeping
+        // the layer's drawing coordinates unchanged.
+        CGContextTranslateCTM(env, cg_context, 0.0, scaled_height as CGFloat);
+        CGContextScaleCTM(env, cg_context, scale, -scale);
+    } else {
+        CGContextScaleCTM(env, cg_context, scale, scale);
+    }
     CGContextTranslateCTM(env, cg_context, -origin.x, -origin.y);
     CGContextClearRect(env, cg_context, CGRect { origin, size });
     if delegate_draws {
@@ -1264,7 +1318,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         // nothing, whatever frames it reports.
         let delegate_class = ObjC::read_isa(if delegate != nil { delegate } else { this }, &env.mem);
         let delegate_class_name = env.objc.get_class_name(delegate_class).to_owned();
-        let data = CGBitmapContextGetData(env, cg_context);
+        let (_, _, data) = cg_bitmap_context::get_data(&env.objc, cg_context);
         // CGRect is packed, so referencing its fields (as format_args does)
         // would be an unaligned reference; copy them out first.
         let (origin_x, origin_y) = (origin.x, origin.y);
@@ -1277,7 +1331,7 @@ pub const CLASSES: ClassExports = objc_classes! {
             0
         } else {
             let bytes = env.mem.bytes_at(data.cast(), byte_count);
-            bytes.chunks_exact(4).filter(|p| p[3] != 0).count()
+            bytes.chunks_exact(4).filter(|p| if bgrx { p[..3] != [0; 3] } else { p[3] != 0 }).count()
         };
         log!(
             "LAYER-DRAW {:?} {} {}x{} at {:.1},{:.1} painted={}/{}",
@@ -1636,7 +1690,11 @@ fn render_layer_in_context(env: &mut Environment, layer: id, ctx: CGContextRef, 
             // The layer backing was drawn with positive device Y pointing
             // down in layer space, so its bitmap rows are reversed.
             let image = CGBitmapContextCreateImage(env, backing);
-            CGContextDrawImage(env, ctx, bounds, image);
+            if cg_bitmap_context::layer_rows_top_down(&env.objc, backing) {
+                draw_image_from_top_left(env, ctx, bounds, image);
+            } else {
+                CGContextDrawImage(env, ctx, bounds, image);
+            }
             crate::frameworks::core_graphics::cg_image::CGImageRelease(env, image);
         }
     }
@@ -1773,6 +1831,25 @@ mod tests {
                 height: h,
             },
         }
+    }
+
+    #[test]
+    fn translucent_background_keeps_clear_pixels_in_guest_drawing() {
+        let mut layer = CALayerHostObject::default();
+        layer.opaque = true;
+        assert!(layer.can_discard_drawing_alpha());
+        for alpha in [0.0, 0.5, 1.0] {
+            layer.background_color = Some(CGColorHostObject {
+                color_space_name: "RGB",
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: alpha,
+            });
+            assert_eq!(layer.can_discard_drawing_alpha(), alpha == 1.0);
+        }
+        layer.opaque = false;
+        assert!(!layer.can_discard_drawing_alpha());
     }
 
     #[test]

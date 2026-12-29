@@ -12,6 +12,7 @@
 
 mod path_algorithms;
 
+use super::ns_property_list_serialization::{deserialize_plist, NSPropertyListImmutable};
 use super::{_nib_archive_decoder, ns_array, unichar, NSInteger};
 use super::{
     NSComparisonResult, NSNotFound, NSOrderedAscending, NSOrderedDescending, NSOrderedSame,
@@ -1992,7 +1993,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     let font_key = get_static_str(env, "NSFont");
     let font: id = msg![env; attributes objectForKey:font_key];
     let font: id = if font == nil {
-        msg_class![env; UIFont systemFontOfSize:12.0]
+        msg_class![env; UIFont systemFontOfSize:12.0f32]
     } else {
         font
     };
@@ -2209,6 +2210,28 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 // MARK: - Property list parsing
+
+// https://developer.apple.com/documentation/foundation/nsstring/propertylist()
+- (id)propertyList {
+    let source = env.objc.borrow_mut::<StringHostObject>(this).to_utf8();
+    if let Ok(source) = source {
+        match crate::property_list::read(source.as_bytes()) {
+            Ok(value) => {
+                let object = deserialize_plist(env, &value, NSPropertyListImmutable);
+                return autorelease(env, object);
+            }
+            Err(error) => log_dbg!("NSString propertyList failed: {}", error),
+        }
+    }
+
+    let name = get_static_str(env, "NSParseErrorException");
+    let reason = get_static_str(env, "Could not parse NSString as a property list");
+    let exception: id = msg_class![env; NSException exceptionWithName:name
+                                                              reason:reason
+                                                            userInfo:nil];
+    () = msg![env; exception raise];
+    nil
+}
 
 - (id)propertyListFromStringsFileFormat {
     // Parses the .strings file format: "key" = "value"; pairs separated by
@@ -3215,6 +3238,53 @@ pub(crate) fn data_from_encoded_bytes(env: &mut Environment, bytes: &[u8]) -> id
     msg_class![env; NSData dataWithBytesNoCopy:(buf_ptr.cast_void()) length:length]
 }
 
+// Guest constructors can finish populating writable string storage after
+// dyld has registered the Objective-C objects. Keep their identities and
+// avoid reallocating unchanged text, including static UTF-16 literals.
+// https://github.com/apple-oss-distributions/CF/blob/main/CFString.c
+fn refresh_text(host: &mut StringHostObject, raw: &[u8], flags: u32) {
+    match host {
+        StringHostObject::Utf8(value) if flags == 0x7c8 && value.as_bytes() != raw => {
+            *value = Cow::Owned(String::from_utf8_lossy(raw).into_owned());
+        }
+        StringHostObject::Utf16(value) if flags == 0x7d0 => {
+            let units = raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+            if !value.iter().copied().eq(units.clone()) {
+                *value = units.collect();
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn refresh_constant_strings(bin: &MachO, mem: &Mem, objc: &mut ObjC) {
+    let Some(section) = bin.get_section("__cfstring") else {
+        return;
+    };
+    let base: ConstPtr<cfstringStruct> = Ptr::from_bits(section.addr);
+    for i in 0..section.size / guest_size_of::<cfstringStruct>() {
+        let ptr = base + i;
+        let cfstringStruct { flags, bytes, length, .. } = mem.read(ptr);
+        let size = match flags {
+            0x7c8 => length,
+            0x7d0 => length.saturating_mul(2),
+            _ => continue,
+        };
+        let host = objc.borrow_mut::<StringHostObject>(ptr.cast().cast_mut());
+        refresh_text(host, mem.bytes_at(bytes, size), flags);
+    }
+}
+
+#[test]
+fn initialized_constants_replace_early_string_snapshots() {
+    let mut ascii = StringHostObject::Utf8(Cow::Borrowed("before"));
+    refresh_text(&mut ascii, b"after", 0x7c8);
+    assert_eq!(ascii.to_utf8().unwrap(), "after");
+    let mut wide = StringHostObject::Utf16(vec![0]);
+    refresh_text(&mut wide, &[0x3d, 0xd8, 0x00, 0xde], 0x7d0);
+    assert_eq!(wide.to_utf8().unwrap(), "😀");
+}
+
 pub fn register_constant_strings(bin: &MachO, mem: &mut Mem, objc: &mut ObjC) {
     let Some(cfstrings) = bin.get_section("__cfstring") else {
         return;
@@ -3276,6 +3346,13 @@ pub fn get_static_str(env: &mut Environment, from: &'static str) -> id {
         State::get(env).static_str_pool.insert(from, new);
         new
     }
+}
+
+/// For immutable properties owned for the lifetime of the guest.
+pub(super) fn permanent_string(env: &mut Environment, value: String) -> id {
+    let string: id = msg_class![env; _touchHLE_NSString_Static alloc];
+    *env.objc.borrow_mut(string) = StringHostObject::Utf8(Cow::Owned(value));
+    string
 }
 
 pub fn from_rust_string(env: &mut Environment, from: String) -> id {

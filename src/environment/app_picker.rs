@@ -7,6 +7,7 @@ mod localization;
 mod software_update;
 
 use self::localization::{Language, LanguagePreference, LocalizedViews, Text};
+use crate::guest_clock::Speed;
 use crate::bundle::Bundle;
 use crate::frameworks::core_graphics::cg_affine_transform::{
     CGAffineTransform, CGAffineTransformIdentity,
@@ -632,6 +633,7 @@ struct AppPickerDelegateHostObject {
     zero_memory_on_alloc: Option<bool>,
     ignore_main_runloop_stop: Option<bool>,
     debug_log: Option<bool>,
+    speed_tag: Option<i32>,
     log_filter_choice: Option<crate::log::LogFilter>,
     /// `Some(..)` only when the user just flipped the switch: `None` means no
     /// change is pending. The saved state is tri-state (see `PickerSettings`).
@@ -824,6 +826,7 @@ struct PickerSettings {
     stick_to_touch: Option<(f32, f32, f32, f32)>,
     fps_limit: Option<f64>,
     debug_log: Option<bool>,
+    game_speed: Option<Speed>,
     log_filter: crate::log::LogFilter,
     overlay_mode: PerformanceOverlayMode,
     overlay_corner: PerformanceOverlayCorner,
@@ -1079,12 +1082,16 @@ fn saved_renderer_mode(contents: &str) -> Option<RendererMode> {
 
 impl PickerSettings {
     fn load(options: &Options, angle_backend_available: bool) -> Self {
-        let mut settings = Self::from_options(options, angle_backend_available);
         let path = paths::user_data_base_path().join(paths::PICKER_SETTINGS_FILE);
-        let Ok(contents) = std::fs::read_to_string(path) else {
-            return settings;
-        };
-        if let Some(mode) = saved_renderer_mode(&contents) {
+        match std::fs::read_to_string(path) {
+            Ok(contents) => Self::from_saved(options, angle_backend_available, &contents),
+            Err(_) => Self::from_options(options, angle_backend_available),
+        }
+    }
+
+    fn from_saved(options: &Options, angle_backend_available: bool, contents: &str) -> Self {
+        let mut settings = Self::from_options(options, angle_backend_available);
+        if let Some(mode) = saved_renderer_mode(contents) {
             settings.renderer_mode = mode;
         }
         for line in contents.lines() {
@@ -1200,6 +1207,7 @@ impl PickerSettings {
                         parse_clamped_u64(value, 0, u64::MAX).unwrap_or(settings.corruption_seed)
                 }
                 "debug_log" => set_bool_override(value, &mut settings.debug_log),
+                "game_speed" => settings.game_speed = Speed::from_label(value),
                 "log_filter" => {
                     settings.log_filter =
                         crate::log::LogFilter::from_name(value).unwrap_or_default()
@@ -1329,6 +1337,7 @@ impl PickerSettings {
             stick_to_touch: options.stick_to_touch,
             fps_limit: options.fps_limit,
             debug_log: options.debug_log.then_some(true),
+            game_speed: None,
             log_filter: options.log_filter,
             quick_menu: options.quick_menu,
             touch_move_merge: options.touch_move_merge != 0,
@@ -1370,6 +1379,10 @@ impl PickerSettings {
 
     fn save(&self) -> std::io::Result<()> {
         let path = paths::user_data_base_path().join(paths::PICKER_SETTINGS_FILE);
+        atomic_write_picker_settings(&path, self.saved_contents().as_bytes())
+    }
+
+    fn saved_contents(&self) -> String {
         let orientation = match self.orientation {
             None => "default",
             Some(DeviceOrientation::LandscapeLeft) => "landscape-left",
@@ -1377,8 +1390,8 @@ impl PickerSettings {
             Some(DeviceOrientation::PortraitUpsideDown) => "upside-down",
             Some(DeviceOrientation::Portrait) => "default",
         };
-        let contents = format!(
-        "# Saved by the graphical settings screen.\n\
+        format!(
+            "# Saved by the graphical settings screen.\n\
              scale_hack={}\n\
              orientation={orientation}\n\
              fullscreen={}\n\
@@ -1407,6 +1420,7 @@ impl PickerSettings {
              stick_to_touch={}\n\
              fps_limit={}\n\
              debug_log={}\n\
+             game_speed={}\n\
              log_filter={}\n\
              overlay_mode={}\n\
              overlay_corner={}\n\
@@ -1428,7 +1442,6 @@ impl PickerSettings {
              corruption_seed={}\n\
              gles2_mode={}\n\
              legacy_gles_buffers={}\n\
-             fps_limit={}\n\
              memory_limit_mb={}\n\
              cheat_engine={}\n\
              quick_menu={}\n\
@@ -1474,6 +1487,7 @@ impl PickerSettings {
             self.fps_limit
                 .map_or_else(|| "off".to_string(), |value| value.to_string()),
             optional_bool(self.debug_log),
+            self.game_speed.map_or("default", Speed::label),
             self.log_filter.name(),
             self.overlay_mode.short_name(),
             self.overlay_corner.short_name(),
@@ -1496,8 +1510,6 @@ impl PickerSettings {
             self.corruption_seed,
             self.gles2_mode.short_name(),
             optional_bool(self.legacy_gles_buffers),
-            self.fps_limit
-                .map_or_else(|| "off".to_string(), |value| value.to_string()),
             self.memory_limit_mb
                 .map_or_else(|| "default".to_string(), |mb| mb.to_string()),
             self.cheat_engine,
@@ -1510,8 +1522,7 @@ impl PickerSettings {
             optional_tag(self.device_model_tag),
             optional_tag(self.language_tag),
             self.ui_language.saved(),
-        );
-        atomic_write_picker_settings(&path, contents.as_bytes())
+        )
     }
 }
 
@@ -2485,6 +2496,10 @@ const CLASSES: ClassExports = objc_classes! {
     let switch_state: bool = msg![env; switch isSelected];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).debug_log = Some(switch_state);
 }
+- (())gameSpeed:(id)sender {
+    let tag: NSInteger = msg![env; sender tag];
+    env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).speed_tag = Some(tag as i32);
+}
 - (())logFilter:(id)sender {
     let tag: NSInteger = msg![env; sender tag];
     env.objc.borrow_mut::<AppPickerDelegateHostObject>(this).log_filter_choice =
@@ -2981,6 +2996,7 @@ fn app_picker_inner(
         env, &settings, ui_language, picker_settings.ui_language, &ui_language_state,
     );
 
+    refresh_speed(env, &settings, ui_language, picker_settings.game_speed);
     refresh_log_filter_dropdown(
         env,
         &settings,
@@ -3708,6 +3724,9 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 language_label_for_tag(ui_language, language_state.selected),
                 &language_state,
             );
+        } else if let Some(tag) = host_obj.speed_tag.take() {
+            picker_settings.game_speed = speed_for_tag(tag);
+            refresh_speed(env, &settings, ui_language, picker_settings.game_speed);
         } else if let Some(mode) = host_obj.log_filter_choice.take() {
             picker_settings.log_filter = mode;
             log_filter_state.selected = Some(mode as i32);
@@ -4086,6 +4105,8 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
                 &memory_limit_label(language, picker_settings.memory_limit_mb),
                 &memory_limit_state,
             );
+            update_dropdown_titles(env, &settings.speed_dropdown, speed_dropdown_spec(language));
+            refresh_speed(env, &settings, language, picker_settings.game_speed);
             update_dropdown_titles(
                 env,
                 &settings.log_filter_dropdown,
@@ -4236,6 +4257,9 @@ log!("Warning: Couldn't inspect the last app's bundle; some app-specific options
     // this app's bundled defaults and options files still override it.
     option_args
         .push(quick_options_renderer_mode_argument(picker_settings.renderer_mode).to_string());
+    if let Some(speed) = picker_settings.game_speed {
+        option_args.push(format!("--game-speed={}", speed.label()));
+    }
     option_args.extend(quick_options_ram_limiter_arguments(
         picker_settings.memory_limit_mb,
     ));
@@ -7171,6 +7195,7 @@ enum SettingsRow {
     /// The "Launcher language" row (its dropdown is a root-level overlay).
     UiLanguageDropdown(&'static str, &'static str),
     /// The log filter row (its dropdown opens a list like the other rows).
+    SpeedDropdown(&'static str, &'static str),
     LogFilterDropdown(&'static str, &'static str),
     /// Title and description with switch: selector, initial state, enabled.
     Toggle(&'static str, &'static str, &'static str, bool, bool),
@@ -7266,6 +7291,7 @@ fn settings_row_height(env: &mut Environment, row: &SettingsRow, inner_width: CG
         SettingsRow::DeviceDropdown(..)
         | SettingsRow::LanguageDropdown(..)
         | SettingsRow::UiLanguageDropdown(..)
+        | SettingsRow::SpeedDropdown(..)
         | SettingsRow::LogFilterDropdown(..)
         | SettingsRow::RendererDropdown(..)
         | SettingsRow::MemoryLimitDropdown(..) => 44.0,
@@ -7339,6 +7365,7 @@ struct SettingsStuff {
     renderer_dropdown: SettingsDropdown,
     /// The "Launcher language" dropdown (Android only).
     ui_language_dropdown: Option<SettingsDropdown>,
+    speed_dropdown: SettingsDropdown,
     log_filter_dropdown: SettingsDropdown,
     /// The "RAM Limiter" dropdown.
     memory_limit_dropdown: SettingsDropdown,
@@ -7472,6 +7499,40 @@ fn refresh_ui_language_dropdown(
     if let Some(dropdown) = &settings.ui_language_dropdown {
         refresh_dropdown(env, dropdown, language.text(preference.title()), state);
     }
+}
+
+// Tag zero inherits app options. Selecting 1x explicitly overrides them.
+fn speed_tag(speed: Option<Speed>) -> i32 {
+    Speed::ALL.iter().position(|&s| Some(s) == speed).map_or(0, |i| i as i32 + 1)
+}
+
+fn speed_for_tag(tag: i32) -> Option<Speed> {
+    Speed::ALL.get(usize::try_from(tag).ok()?.checked_sub(1)?).copied()
+}
+
+fn speed_dropdown_spec(language: Language) -> DropdownSpec {
+    let mut entries = vec![(language.text(Text::Default).to_owned(), 0)];
+    entries.extend(Speed::ALL.into_iter().map(|s| {
+        (s.label().to_owned(), speed_tag(Some(s)) as NSInteger)
+    }));
+    DropdownSpec {
+        entries,
+        item_selector: "gameSpeed:",
+    }
+}
+
+fn refresh_speed(
+    env: &mut Environment,
+    settings: &SettingsStuff,
+    language: Language,
+    speed: Option<Speed>,
+) {
+    let state = DropdownState {
+        selected: Some(speed_tag(speed)),
+        ..Default::default()
+    };
+    let title = speed.map_or(language.text(Text::Default), Speed::label);
+    refresh_dropdown(env, &settings.speed_dropdown, title, &state);
 }
 
 fn log_filter_title(language: Language, mode: crate::log::LogFilter) -> &'static str {
@@ -8096,6 +8157,10 @@ fn setup_settings(
                 picker_settings.debug_log.unwrap_or(false),
                 true,
             ),
+            SettingsRow::SpeedDropdown(
+                language.text(Text::GameSpeed),
+                "Default uses the app's speed. Choose 1x for normal timing. Other speeds affect timers, the FPS limit and audio sync.",
+            ),
             SettingsRow::LogFilterDropdown(
                 "Select log",
                 "Choose which log messages are shown. Default keeps the normal log; the other choices narrow it or show specific diagnostics.",
@@ -8216,6 +8281,7 @@ fn setup_settings(
     let mut language_dropdown: Option<SettingsDropdown> = None;
     let mut renderer_dropdown: Option<SettingsDropdown> = None;
     let mut ui_language_dropdown: Option<SettingsDropdown> = None;
+    let mut speed_dropdown: Option<SettingsDropdown> = None;
     let mut log_filter_dropdown: Option<SettingsDropdown> = None;
     let mut memory_limit_dropdown: Option<SettingsDropdown> = None;
     let mut overlay_mode_buttons = Vec::new();
@@ -8435,6 +8501,34 @@ fn setup_settings(
                             .map(|(t, tag)| (t, item_selector, tag))
                             .collect(),
                         kind: Some(2),
+                        value: value_label,
+                        row_button,
+                        input: None,
+                    });
+                }
+                SettingsRow::SpeedDropdown(title, description) => {
+                    let (value_label, row_button) = dropdown_value_row(
+                        env,
+                        delegate,
+                        group,
+                        [inner_width, side, row_y, row_height],
+                        title,
+                        category_page_count + 1 + pending_options.len(),
+                        [black, value_blue, gray_text],
+                    );
+                    let spec = speed_dropdown_spec(language);
+                    let item_selector = spec.item_selector;
+                    pending_options.push(PendingOptionPage {
+                        page: category_page_count + 1 + pending_options.len(),
+                        parent: current_page,
+                        title: title.to_string(),
+                        description: description.to_string(),
+                        entries: spec
+                            .entries
+                            .into_iter()
+                            .map(|(t, tag)| (t, item_selector, tag))
+                            .collect(),
+                        kind: Some(6),
                         value: value_label,
                         row_button,
                         input: None,
@@ -8918,6 +9012,7 @@ fn setup_settings(
                     () = msg![env; row_button setEnabled:renderer_mode_dropdown_enabled];
                     renderer_dropdown = Some(dropdown);
                 }
+                6 => speed_dropdown = Some(dropdown),
                 5 => log_filter_dropdown = Some(dropdown),
                 _ => unreachable!(),
             }
@@ -9028,6 +9123,7 @@ fn setup_settings(
         renderer_dropdown: renderer_dropdown
             .expect("the settings screen always has a renderer mode row"),
         ui_language_dropdown,
+        speed_dropdown: speed_dropdown.expect("Emulation has a Game speed row"),
         log_filter_dropdown: log_filter_dropdown.expect("Emulation has a Select log row"),
         memory_limit_dropdown: memory_limit_dropdown
             .expect("the settings screen always has a RAM limiter row"),
@@ -9722,6 +9818,7 @@ fn handle_reset_settings_request(
                         language_label_for_tag(language, language_state.selected),
                         language_state,
                     );
+                    refresh_speed(env, settings, language, picker_settings.game_speed);
                     log_filter_state.selected = Some(picker_settings.log_filter as i32);
                     refresh_log_filter_dropdown(
                         env,
@@ -10977,6 +11074,41 @@ mod manual_settings_tests {
 #[cfg(test)]
 mod limiter_option_tests {
     use super::*;
+
+    #[test]
+    fn game_speed_survives_save_and_reset_preserves_inheritance() {
+        let options = Options::default();
+        let mut settings = PickerSettings::factory_defaults(true);
+        assert_eq!(settings.game_speed, None);
+        for speed in Speed::ALL.into_iter().map(Some).chain(std::iter::once(None)) {
+            settings.game_speed = speed;
+            let saved = settings.saved_contents();
+            assert_eq!(saved.matches("game_speed=").count(), 1);
+            assert_eq!(saved.matches("fps_limit=").count(), 1);
+            let restored = PickerSettings::from_saved(&options, true, &saved);
+            assert_eq!(restored.game_speed, speed);
+            assert_eq!(restored.fps_limit, settings.fps_limit);
+        }
+        for old in ["", "game_speed=invalid", "game_speed=default"] {
+            assert_eq!(PickerSettings::from_saved(&options, true, old).game_speed, None);
+        }
+    }
+
+    #[test]
+    fn speed_dropdown_round_trips_and_keeps_default_distinct_from_normal() {
+        let entries = speed_dropdown_spec(Language::English).entries;
+        assert_eq!(entries.len(), Speed::ALL.len() + 1);
+        assert_eq!(speed_for_tag(0), None);
+        assert_eq!(speed_for_tag(-1), None);
+        assert_eq!(Speed::from_label("default"), None);
+        for speed in Speed::ALL {
+            let tag = speed_tag(Some(speed));
+            let (label, item_tag) = &entries[tag as usize];
+            assert_eq!(*item_tag, tag as NSInteger);
+            assert_eq!(speed_for_tag(tag), Some(speed));
+            assert_eq!(Speed::from_label(label), Some(speed));
+        }
+    }
 
     #[test]
     fn ram_limiter_choices_map_to_labels_and_tags() {

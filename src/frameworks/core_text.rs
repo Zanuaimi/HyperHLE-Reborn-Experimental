@@ -389,6 +389,44 @@ pub(crate) fn measure_attributed_string(
     CGSize { width, height }
 }
 
+/// Match the first effective style used by measure_attributed_string.
+/// https://developer.apple.com/documentation/foundation/nsattributedstring/draw(in:)
+pub(crate) fn draw_attributed_string(
+    env: &mut Environment,
+    string: id,
+    origin: CGPoint,
+    bounds: Option<CGSize>,
+) {
+    use crate::frameworks::uikit::{ui_font, ui_graphics::UIGraphicsGetCurrentContext};
+
+    let context = UIGraphicsGetCurrentContext(env);
+    if context == nil || bounds.is_some_and(|s| s.width <= 0.0 || s.height <= 0.0) {
+        return;
+    }
+    let (text, font, attrs) = string_and_font_from_attr_string(env, string);
+    let text = to_rust_string(env, text).into_owned();
+    if text.is_empty() {
+        return;
+    }
+    let key = get_static_str(env, "NSColor");
+    let mut color: id = msg![env; attrs objectForKey:key];
+    if color == nil {
+        color = msg_class![env; UIColor blackColor];
+    }
+    CGContextSaveGState(env, context);
+    () = msg![env; color setFill];
+    if let Some(size) = bounds {
+        let key = get_static_str(env, "NSParagraphStyle");
+        let style: id = msg![env; attrs objectForKey:key];
+        let alignment = msg![env; style alignment];
+        let mode = msg![env; style lineBreakMode];
+        ui_font::draw_in_rect(env, font, &text, CGRect { origin, size }, mode, alignment);
+    } else {
+        ui_font::draw_at_point(env, font, &text, origin, None);
+    }
+    CGContextRestoreGState(env, context);
+}
+
 fn attributed_string_parts(env: &mut Environment, attr_string: CFAttributedStringRef) -> (id, id) {
     if attr_string == nil {
         return (nil, nil);
@@ -413,7 +451,7 @@ fn string_and_font_from_attr_string(
 ) -> (id, id, id) {
     let (string, attrs) = attributed_string_parts(env, attr_string);
     let font = if attrs == nil {
-        msg_class![env; UIFont systemFontOfSize:12.0]
+        msg_class![env; UIFont systemFontOfSize:12.0f32]
     } else {
         let key = get_static_str(env, "NSFont");
         let maybe_font = msg![env; attrs objectForKey:key];
@@ -427,7 +465,7 @@ fn string_and_font_from_attr_string(
                 .unwrap_or(nil)
         };
         if ui_font == nil {
-            msg_class![env; UIFont systemFontOfSize:12.0]
+            msg_class![env; UIFont systemFontOfSize:12.0f32]
         } else {
             ui_font
         }
@@ -1113,6 +1151,22 @@ fn CTFontDrawGlyphs(
     }
 }
 
+// https://developer.apple.com/documentation/coretext/ctfontgetunitsperem(_:)
+fn CTFontGetUnitsPerEm(env: &mut Environment, font: CTFontRef) -> u32 {
+    let ui = ui_font_for_ct_font(env, font);
+    font_from_uifont(env, ui).map_or(0, |face| u32::from(face.units_per_em()))
+}
+
+fn CTFontGetCapHeight(env: &mut Environment, font: CTFontRef) -> CGFloat {
+    let ui = ui_font_for_ct_font(env, font);
+    msg![env; ui capHeight]
+}
+
+fn CTFontGetXHeight(env: &mut Environment, font: CTFontRef) -> CGFloat {
+    let ui = ui_font_for_ct_font(env, font);
+    msg![env; ui xHeight]
+}
+
 fn CTFontGetAscent(env: &mut Environment, font: CTFontRef) -> CGFloat {
     let ui = ui_font_for_ct_font(env, font);
     if !fix_text(env) {
@@ -1213,7 +1267,7 @@ fn CTTypesetterCreateLine(
     let specified: id = msg![env; attributes objectForKey:font_key];
     let font = ui_font_for_ct_font(env, specified);
     let font = if font == nil {
-        msg_class![env; UIFont systemFontOfSize:12.0]
+        msg_class![env; UIFont systemFontOfSize:12.0f32]
     } else {
         font
     };
@@ -2380,6 +2434,29 @@ fn font_registration_error(env: &mut Environment, error: MutPtr<id>, code: i32) 
     env.mem.write(error, value);
 }
 
+// https://developer.apple.com/documentation/coretext/ctfontmanagerregisterfontsforurl(_:_:_:)
+fn CTFontManagerRegisterFontsForURL(
+    env: &mut Environment,
+    url: id,
+    scope: u32,
+    error: MutPtr<id>,
+) -> bool {
+    if scope != 1 || !msg![env; url isFileURL] {
+        font_registration_error(env, error, 103);
+        return false;
+    }
+    let path = crate::frameworks::foundation::ns_url::to_rust_path(env, url);
+    let Ok(bytes) = env.fs.read(&path) else {
+        font_registration_error(env, error, 101);
+        return false;
+    };
+    let Some(face) = Font::from_vec(bytes) else {
+        font_registration_error(env, error, 104);
+        return false;
+    };
+    register_face(env, face, error)
+}
+
 fn CTFontManagerRegisterGraphicsFont(
     env: &mut Environment,
     font: CGFontRef,
@@ -2398,6 +2475,10 @@ fn CTFontManagerRegisterGraphicsFont(
         font_registration_error(env, error, 104);
         return false;
     };
+    register_face(env, face, error)
+}
+
+fn register_face(env: &mut Environment, face: Font, error: MutPtr<id>) -> bool {
     if face.name(6).is_none_or(|name| name.is_empty()) {
         font_registration_error(env, error, 104);
         return false;
@@ -2740,7 +2821,11 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CTFontDescriptorCreateMatchingFontDescriptors(_, _)),
     export_c_func!(CTFontDescriptorCreateMatchingFontDescriptor(_, _)),
     export_c_func!(CTFontDescriptorCopyAttribute(_, _)),
+    export_c_func!(CTFontManagerRegisterFontsForURL(_, _, _)),
     export_c_func!(CTFontManagerRegisterGraphicsFont(_, _)),
+    export_c_func!(CTFontGetUnitsPerEm(_)),
+    export_c_func!(CTFontGetCapHeight(_)),
+    export_c_func!(CTFontGetXHeight(_)),
     export_c_func!(CTFontGetAscent(_)),
     export_c_func!(CTFontGetDescent(_)),
     export_c_func!(CTFontGetLeading(_)),
