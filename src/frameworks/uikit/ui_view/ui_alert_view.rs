@@ -139,13 +139,13 @@ pub(crate) fn present_alert_panel(
 
     let panel: id = msg_class![env; UIView alloc];
     let panel: id = msg![env; panel initWithFrame:panel_rect];
-    let panel_color: id = msg_class![env; UIColor colorWithRed:0.12 green:0.19 blue:0.31 alpha:0.98];
+    let panel_color: id = msg_class![env; UIColor colorWithRed:0.12f32 green:0.19f32 blue:0.31f32 alpha:0.98f32];
     let _: () = msg![env; panel setBackgroundColor:panel_color];
-    let border: id = msg_class![env; UIColor colorWithRed:0.60 green:0.70 blue:0.83 alpha:1.0];
+    let border: id = msg_class![env; UIColor colorWithRed:0.60f32 green:0.70f32 blue:0.83f32 alpha:1.0f32];
     let border: crate::frameworks::core_graphics::cg_color::CGColorRef = msg![env; border CGColor];
     let layer: id = msg![env; panel layer];
-    () = msg![env; layer setCornerRadius:12.0];
-    () = msg![env; layer setBorderWidth:1.0];
+    () = msg![env; layer setCornerRadius:12.0f32];
+    () = msg![env; layer setBorderWidth:1.0f32];
     () = msg![env; layer setBorderColor:border];
 
     let inner_width = panel_width - 24.0;
@@ -223,7 +223,7 @@ pub(crate) fn present_alert_panel(
         .register_host_selector(button_selector.to_string(), &mut env.mem);
     let button_width =
         (inner_width - 8.0 * (columns - 1) as CGFloat) / columns as CGFloat;
-    let background: id = msg_class![env; UIColor colorWithRed:0.29 green:0.40 blue:0.56 alpha:1.0];
+    let background: id = msg_class![env; UIColor colorWithRed:0.29f32 green:0.40f32 blue:0.56f32 alpha:1.0f32];
     let white: id = msg_class![env; UIColor whiteColor];
     for (index, title) in button_titles.iter().enumerate() {
         let button_frame = CGRect {
@@ -241,7 +241,7 @@ pub(crate) fn present_alert_panel(
         () = msg![env; button setTitleColor:white forState:UIControlStateNormal];
         () = msg![env; button setBackgroundColor:background];
         let layer: id = msg![env; button layer];
-        () = msg![env; layer setCornerRadius:6.0];
+        () = msg![env; layer setCornerRadius:6.0f32];
         let button_index = index as NSInteger;
         () = msg![env; button setTag:button_index];
         () = msg![env; button addTarget:target action:action
@@ -315,6 +315,8 @@ pub(crate) fn remove_alert_panel(env: &mut crate::Environment, panel: id) {
     }
     env.framework_state.uikit.ui_alert_view.panels.retain(|&view| view != panel);
     let _: () = msg![env; panel removeFromSuperview];
+    // Clear the last composited frame even if EAGL has stopped presenting.
+    crate::frameworks::core_animation::request_recomposite(env);
     release(env, panel);
 }
 
@@ -789,6 +791,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         return;
     }
     let button_index: NSInteger = msg![env; sender tag];
+    log!("UIAlertView: tapped button {button_index}, dismissing {this:?}");
     () = msg![env; this dismissWithClickedButtonIndex:button_index animated:false];
 }
 
