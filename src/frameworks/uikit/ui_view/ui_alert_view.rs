@@ -384,6 +384,16 @@ pub(crate) fn poll_native_alert(env: &mut crate::Environment) -> Option<std::tim
     })
 }
 
+fn alert_delegate_for(env: &mut crate::Environment, alert: id, selector: &str) -> Option<id> {
+    let delegate = env.objc.borrow::<UIAlertViewHostObject>(alert).delegate;
+    if delegate == nil || env.mem.read(delegate.cast::<u32>()) == 0 {
+        return None;
+    }
+    let sel = env.objc.lookup_selector(selector)?;
+    let responds: bool = msg![env; delegate respondsToSelector:sel];
+    responds.then_some(delegate)
+}
+
 /// Undoes [present_alert_panel] for a `UIAlertView`, stops editing. Safe to
 /// call for alerts that never had a text field.
 fn teardown_alert_view(env: &mut crate::Environment, alert: id) {
@@ -897,25 +907,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     };
     env.objc.borrow_mut::<UIAlertViewHostObject>(this).visible = false;
     teardown_alert_view(env, this);
-    let delegate = env.objc.borrow::<UIAlertViewHostObject>(this).delegate;
-
-    // Честно проверяем, не был ли делегат удален (isa != 0)
-    if delegate != nil {
-        let isa: u32 = env.mem.read(delegate.cast());
-        if isa != 0 {
-            if let Some(sel) = env.objc.lookup_selector("alertView:clickedButtonAtIndex:") {
-                let responds: bool = msg![env; delegate respondsToSelector:sel];
-                if responds { let _: () = msg![env; delegate alertView:this clickedButtonAtIndex:button_index]; }
-            }
-            if let Some(sel) = env.objc.lookup_selector("alertView:willDismissWithButtonIndex:") {
-                let responds: bool = msg![env; delegate respondsToSelector:sel];
-                if responds { let _: () = msg![env; delegate alertView:this willDismissWithButtonIndex:button_index]; }
-            }
-            if let Some(sel) = env.objc.lookup_selector("alertView:didDismissWithButtonIndex:") {
-                let responds: bool = msg![env; delegate respondsToSelector:sel];
-                if responds { let _: () = msg![env; delegate alertView:this didDismissWithButtonIndex:button_index]; }
-            }
-        }
+    // A guest callback may clear the non-owning delegate during teardown.
+    // Recheck it before each message instead of reusing a stale pointer.
+    if let Some(delegate) = alert_delegate_for(env, this, "alertView:clickedButtonAtIndex:") {
+        log!("UIAlertView: entering clickedButtonAtIndex for button {button_index}");
+        let _: () = msg![env; delegate alertView:this clickedButtonAtIndex:button_index];
+        log!("UIAlertView: returned from clickedButtonAtIndex");
+    }
+    if let Some(delegate) = alert_delegate_for(env, this, "alertView:willDismissWithButtonIndex:") {
+        log!("UIAlertView: entering willDismissWithButtonIndex for button {button_index}");
+        let _: () = msg![env; delegate alertView:this willDismissWithButtonIndex:button_index];
+        log!("UIAlertView: returned from willDismissWithButtonIndex");
+    }
+    if let Some(delegate) = alert_delegate_for(env, this, "alertView:didDismissWithButtonIndex:") {
+        log!("UIAlertView: entering didDismissWithButtonIndex for button {button_index}");
+        let _: () = msg![env; delegate alertView:this didDismissWithButtonIndex:button_index];
+        log!("UIAlertView: returned from didDismissWithButtonIndex");
     }
     if was_shown {
         release(env, this);

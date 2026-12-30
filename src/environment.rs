@@ -1685,6 +1685,32 @@ impl Environment {
     /// before the register and stack dumps so a stall can be read at a glance
     /// (which thread is spinning, which one is parked, and on what).
     fn dump_thread_summary(&self) {
+        // A guest-only loop leaves the host-call ring unchanged. Inspect the
+        // live PC on the emulator thread, using fallible reads at page edges.
+        let regs = self.cpu.regs();
+        let pc = regs[cpu::Cpu::PC] & !1;
+        let lr = regs[cpu::Cpu::LR];
+        let start = pc.saturating_sub(16);
+        echo_no_panic!(
+            "STALL-DIAG thread #{} PC={:#010x} CPSR={:#010x} halfwords from {:#010x}: {}",
+            self.current_thread,
+            pc,
+            self.cpu.cpsr(),
+            start,
+            self.guest_code_words(start)
+        );
+        if let Some((site, target)) = decode_direct_call_before(
+            lr,
+            |addr| self.read_guest_u16_fallible(addr),
+            |addr| self.read_guest_u32_fallible(addr),
+        ) {
+            echo_no_panic!(
+                "STALL-DIAG caller {:#010x} -> {:#010x} halfwords at entry: {}",
+                site,
+                target,
+                self.guest_code_words(target)
+            );
+        }
         echo_no_panic!(
             "STALL-DIAG app executable: {}",
             self.bundle.executable_path().as_str()
