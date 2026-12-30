@@ -78,6 +78,13 @@ public class MainActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        synchronized (MainActivity.class) {
+            if (gameAlert != null && gameAlert.getOwnerActivity() == this) {
+                gameAlert.dismiss();
+                gameAlert = null;
+                alertResult = -1;
+            }
+        }
         try {
             if (multicastLock != null) {
                 if (multicastLock.isHeld()) {
@@ -89,6 +96,63 @@ public class MainActivity extends SDLActivity {
             Log.w(TAG, "Couldn't release Wi-Fi multicast lock", e);
         }
         super.onDestroy();
+    }
+
+    // Only the emulator thread runs guest callbacks. A token prevents a late
+    // UI event from acknowledging the next alert after a programmatic close.
+    private static int alertToken;
+    private static int alertResult;
+    private static android.app.AlertDialog gameAlert;
+
+    public static synchronized int showGameAlert(String title, String message,
+            String first, String second, String third) {
+        final android.app.Activity activity = mSingleton;
+        if (activity == null || activity.isFinishing()) return -1;
+        final int token = ++alertToken;
+        alertResult = 0;
+        activity.runOnUiThread(() -> {
+            synchronized (MainActivity.class) {
+                if (token != alertToken) return;
+                try {
+                    if (gameAlert != null) gameAlert.dismiss();
+                    if (activity != mSingleton || activity.isDestroyed() || activity.isFinishing()) {
+                        alertResult = -1;
+                        return;
+                    }
+                    android.app.AlertDialog.Builder builder =
+                            new android.app.AlertDialog.Builder(activity).setCancelable(false);
+                    if (!title.isEmpty()) builder.setTitle(title);
+                    if (!message.isEmpty()) builder.setMessage(message);
+                    builder.setPositiveButton(first, (d, w) -> chooseGameAlert(token, 1));
+                    if (second != null) builder.setNegativeButton(second, (d, w) -> chooseGameAlert(token, 2));
+                    if (third != null) builder.setNeutralButton(third, (d, w) -> chooseGameAlert(token, 3));
+                    gameAlert = builder.create();
+                    gameAlert.setOwnerActivity(activity);
+                    gameAlert.show();
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "Could not present game alert", e);
+                    gameAlert = null;
+                    alertResult = -1;
+                }
+            }
+        });
+        return token;
+    }
+
+    private static synchronized void chooseGameAlert(int token, int result) {
+        if (token == alertToken) alertResult = result;
+    }
+
+    public static synchronized int pollGameAlert(int token) {
+        return token == alertToken ? alertResult : -1;
+    }
+
+    public static synchronized void closeGameAlert(int token) {
+        if (token != alertToken) return;
+        ++alertToken;
+        final android.app.AlertDialog dialog = gameAlert;
+        gameAlert = null;
+        if (dialog != null) dialog.getOwnerActivity().runOnUiThread(dialog::dismiss);
     }
 
     // Message ID sent from the Rust app picker (see window.rs) to open the

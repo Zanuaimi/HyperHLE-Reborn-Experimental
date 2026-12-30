@@ -63,6 +63,8 @@ pub struct State {
     /// The alert whose text field is currently the first responder, if any.
     pub active_text_alert: Option<id>,
     panels: Vec<id>,
+    #[cfg(target_os = "android")]
+    native: Option<NativeAlert>,
 }
 
 /// Builds a host-rendered alert panel and adds it to the app's key window.
@@ -321,9 +323,67 @@ pub(crate) fn remove_alert_panel(env: &mut crate::Environment, panel: id) {
     release(env, panel);
 }
 
+#[cfg(any(target_os = "android", test))]
+fn native_button_index(result: i32, count: usize) -> Option<NSInteger> {
+    // Android reserves zero for pending and negative values for errors.
+    (result > 0 && result as usize <= count).then(|| (result - 1) as NSInteger)
+}
+
+#[cfg(target_os = "android")]
+struct NativeAlert {
+    alert: id,
+    token: i32,
+    title: String,
+    message: String,
+    buttons: Vec<String>,
+}
+
+#[cfg(target_os = "android")]
+impl Drop for NativeAlert {
+    fn drop(&mut self) {
+        crate::android_web_view::close_game_alert(self.token);
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn poll_native_alert(env: &mut crate::Environment) -> Option<std::time::Instant> {
+    let pending = &mut env.framework_state.uikit.ui_alert_view.native;
+    let result = crate::android_web_view::poll_game_alert(pending.as_ref()?.token);
+    if result == 0 {
+        return Some(std::time::Instant::now() + std::time::Duration::from_millis(16));
+    }
+    let native = pending.take()?;
+    let alert = native.alert;
+    if let Some(index) = native_button_index(result, native.buttons.len()) {
+        // Detach before calling guest code, which can immediately show another alert.
+        drop(native);
+        log!("UIAlertView: Android selected button {index}");
+        let _: () = msg![env; alert dismissWithClickedButtonIndex:index animated:false];
+        log!("UIAlertView: finished dismissal callbacks for button {index}");
+    } else {
+        // Presentation failed. Never synthesize a click on behalf of the user.
+        let host = env.objc.borrow::<UIAlertViewHostObject>(alert);
+        let (hidden, alpha) = (host.hidden, host.alpha);
+        if let Some(panel) = present_alert_panel(
+            env, alert, "_touchHLE_alertButtonTapped:", &native.title,
+            &native.message, &native.buttons, nil, hidden, alpha,
+        ) {
+            env.objc.borrow_mut::<UIAlertViewHostObject>(alert).panel = panel;
+        }
+    }
+    None
+}
+
 /// Undoes [present_alert_panel] for a `UIAlertView`, stops editing. Safe to
 /// call for alerts that never had a text field.
 fn teardown_alert_view(env: &mut crate::Environment, alert: id) {
+    #[cfg(target_os = "android")]
+    {
+        let pending = &mut env.framework_state.uikit.ui_alert_view.native;
+        if pending.as_ref().is_some_and(|native| native.alert == alert) {
+            *pending = None;
+        }
+    }
     let (panel, text_field) = {
         let host = env.objc.borrow::<UIAlertViewHostObject>(alert);
         (host.panel, host.text_field)
@@ -755,10 +815,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     retain(env, this);
     env.objc.borrow_mut::<UIAlertViewHostObject>(this).retained_by_host = true;
 
-    // Present the alert as an in-engine panel instead of a blocking SDL
-    // dialog: real iOS `-[UIAlertView show]` returns immediately and keeps
-    // the run loop alive. This also ensures delegate callbacks are
-    // delivered from the touch handler, not nested inside `-show`.
+    // Use Android's native dialog without blocking the guest inside -show.
+    #[cfg(target_os = "android")]
+    if env.window.is_some() && text_field == nil && !hidden && alpha == 1.0
+        && (1..=3).contains(&btn_strings.len())
+        && env.framework_state.uikit.ui_alert_view.native.is_none()
+    {
+        if let Some(token) = crate::android_web_view::show_game_alert(
+            &raw_title, &raw_message, &btn_strings,
+        ) {
+            env.framework_state.uikit.ui_alert_view.native = Some(NativeAlert {
+                alert: this, token, title: raw_title, message: raw_message, buttons: btn_strings,
+            });
+            return;
+        }
+    }
+
     let panel = present_alert_panel(
         env,
         this,
@@ -856,6 +928,16 @@ pub const CLASSES: ClassExports = objc_classes! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_alert_results_preserve_guest_indices() {
+        assert_eq!(native_button_index(1, 1), Some(0));
+        assert_eq!(native_button_index(2, 3), Some(1));
+        assert_eq!(native_button_index(3, 3), Some(2));
+        for result in [-1, 0, 2] {
+            assert_eq!(native_button_index(result, 1), None);
+        }
+    }
 
     #[test]
     fn alert_centers_on_the_active_compositor_canvas() {

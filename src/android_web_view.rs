@@ -426,6 +426,9 @@ mod imp {
     /// of every static bridge method, resolved once at startup.
     struct JniCache {
         class: *mut c_void,
+        alert: *mut c_void,
+        poll_alert: *mut c_void,
+        close_alert: *mut c_void,
         show: *mut c_void,
         navigate: *mut c_void,
         load_data: *mut c_void,
@@ -472,6 +475,9 @@ mod imp {
         fn resolve_methods(jni: &Jni, class: *mut c_void) -> Option<JniCache> {
             Some(JniCache {
                 class,
+                alert: method(jni, class, "showGameAlert", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I")?,
+                poll_alert: method(jni, class, "pollGameAlert", "(I)I")?,
+                close_alert: method(jni, class, "closeGameAlert", "(I)V")?,
                 show: method(jni, class, "showWebOverlay", "(IIIIZ)I")?,
                 navigate: method(jni, class, "navigateWebOverlay", "(ILjava/lang/String;I)V")?,
                 load_data: method(
@@ -520,6 +526,36 @@ mod imp {
         if let Some(cache) = resolve(&jni) {
             log!("Native WebView bridge ready");
             let _ = CACHE.set(cache);
+        }
+    }
+
+    pub fn show_game_alert(title: &str, message: &str, buttons: &[String]) -> Option<i32> {
+        let jni = Jni::attach()?;
+        let c = cached()?;
+        let mut strings = [std::ptr::null_mut(); 5];
+        for (slot, text) in strings.iter_mut().zip(
+            [title, message].into_iter().chain(buttons.iter().map(String::as_str)),
+        ) {
+            *slot = jni.new_jstring(text);
+        }
+        let args = strings.map(|l| JValue { l });
+        let token = jni.call_static_int(c.class, c.alert, &args);
+        for string in strings {
+            if !string.is_null() {
+                jni.delete_local_ref(string);
+            }
+        }
+        (token > 0).then_some(token)
+    }
+
+    pub fn poll_game_alert(token: i32) -> i32 {
+        let (Some(jni), Some(c)) = (Jni::attach(), cached()) else { return -1 };
+        jni.call_static_int(c.class, c.poll_alert, &[JValue { i: token }])
+    }
+
+    pub fn close_game_alert(token: i32) {
+        if let (Some(jni), Some(c)) = (Jni::attach(), cached()) {
+            jni.call_static_void(c.class, c.close_alert, &[JValue { i: token }]);
         }
     }
 

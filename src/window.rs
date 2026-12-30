@@ -3057,12 +3057,15 @@ impl Window {
                 }
                 E::AppWillEnterForeground { .. } => {
                     log_dbg!("Received app-will-enter-foreground event.");
-                    #[cfg(target_os = "android")]
-                    prepare_android_gl_context_for_resume(&self.window);
                     Event::AppWillEnterForeground
                 }
                 E::AppDidEnterForeground { .. } => {
                     log_dbg!("Received app-did-become-active event.");
+                    // Wait for SDL to finish the foreground transition. Clearing
+                    // the binding earlier can strand us without a current context
+                    // if the replacement surface is not ready yet.
+                    #[cfg(target_os = "android")]
+                    prepare_android_gl_context_for_resume(&self.window);
                     Event::AppDidBecomeActive
                 }
                 E::AppTerminating { .. } => {
