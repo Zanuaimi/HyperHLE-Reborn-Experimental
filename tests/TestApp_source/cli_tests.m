@@ -1428,6 +1428,46 @@ static id (*const relocatedSuper)(struct HyperHLESuperContext *, SEL, id) =
 static HyperHLESuperValues (*const relocatedSuperStret)(
     struct HyperHLESuperContext *, SEL, int, int, int) = objc_msgSendSuper_stret;
 
+// Model the compiler-generated Objective-C++ hooks without requiring a
+// separate Objective-C++ translation unit. The empty tree points to itself.
+// https://github.com/apple-oss-distributions/objc4/blob/objc4-779.1/runtime/objc-class.mm
+static int alertConstructed, alertDestroyed;
+static size_t alertEndOffset;
+static id alertConstruct(id self, SEL cmd) {
+  (void)cmd;
+  id *end = (id *)((char *)self + alertEndOffset);
+  *end = self;
+  ++alertConstructed;
+  return self;
+}
+
+static void alertDestroy(id self, SEL cmd) {
+  (void)cmd;
+  id *end = (id *)((char *)self + alertEndOffset);
+  if (*end == self)
+    ++alertDestroyed;
+}
+
+int test_UIAlertView_subclass_lifetime(void) {
+  Class cls = objc_allocateClassPair([UIAlertView class], "AlertLifetimeProbe", 0);
+  if (!cls || !class_addIvar(cls, "end", sizeof(id), 2, "@") ||
+      !class_addMethod(cls, sel_registerName(".cxx_construct"),
+                       (IMP)alertConstruct, "@@:") ||
+      !class_addMethod(cls, sel_registerName(".cxx_destruct"),
+                       (IMP)alertDestroy, "v@:"))
+    return -1;
+  objc_registerClassPair(cls);
+  Ivar end = class_getInstanceVariable(cls, "end");
+  if (!end)
+    return -2;
+  alertEndOffset = ivar_getOffset(end);
+  id alert = [cls alloc];
+  if (!alert || alertConstructed != 1)
+    return -3;
+  [alert release];
+  return alertDestroyed == 1 ? 0 : -4;
+}
+
 // MonoTouch builds its AppDelegate through this public runtime sequence.
 // Check the class/metaclass graph, publication, inherited dispatch and ivars.
 // https://github.com/apple-oss-distributions/objc4/blob/objc4-532.2/runtime/objc-runtime-new.mm
@@ -10130,6 +10170,7 @@ struct {
     FUNC_DEF(test_CFStream_socket_pair_open_fails),
     FUNC_DEF(test_UIImage_failedInitialization),
     FUNC_DEF(test_NSManagedObject_attribute_accessors),
+    FUNC_DEF(test_UIAlertView_subclass_lifetime),
     FUNC_DEF(test_objc_dynamic_class_pair),
     FUNC_DEF(test_UIViewController_nib_name_selection),
     FUNC_DEF(test_UIView_flexible_margins),

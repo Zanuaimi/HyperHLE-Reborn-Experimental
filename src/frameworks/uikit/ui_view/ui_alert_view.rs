@@ -539,7 +539,10 @@ pub const CLASSES: ClassExports = objc_classes! {
         hidden:              false,
         alpha:               1.0,
     });
-    env.objc.alloc_object(this, host_object, &mut env.mem)
+    // Guest subclasses can store C++ callback containers whose empty state
+    // includes self-pointers. Zero-filled ivars alone are not sufficient.
+    let object = env.objc.alloc_object(this, host_object, &mut env.mem);
+    crate::frameworks::foundation::ns_object::invoke_cxx_constructors(env, object)
 }
 
 - (id)initWithTitle:(id)title
@@ -596,7 +599,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     if panel != nil {
         remove_alert_panel(env, panel);
     }
-    env.objc.dealloc_object(this, &mut env.mem)
+    msg_super![env; this dealloc]
 }
 
 - (id)title   { env.objc.borrow::<UIAlertViewHostObject>(this).title }
