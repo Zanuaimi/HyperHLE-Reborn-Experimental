@@ -1258,14 +1258,16 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
         }
     }
 
-    #[cfg(target_os = "android")]
-    let next_rotation = next_rotation.into_iter()
-        .chain(ui_view::ui_alert_view::poll_native_alert(env)).min();
     let (webview_deadline, _) = ui_view::ui_web_view::handle_native_load_events(env);
+    #[cfg(target_os = "android")]
+    let alert_deadline = ui_view::ui_alert_view::poll_native_alert(env);
+    #[cfg(not(target_os = "android"))]
+    let alert_deadline = None::<Instant>;
     next_rotation
         .into_iter()
         .chain(ui_accelerometer::handle_accelerometer(env))
         .chain(webview_deadline)
+        .chain(alert_deadline)
         .min()
 }
 

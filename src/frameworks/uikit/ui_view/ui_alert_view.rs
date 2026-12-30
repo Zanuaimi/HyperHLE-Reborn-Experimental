@@ -324,6 +324,11 @@ pub(crate) fn remove_alert_panel(env: &mut crate::Environment, panel: id) {
 }
 
 #[cfg(any(target_os = "android", test))]
+fn native_alert_supported(hidden: bool, alpha: CGFloat, buttons: usize) -> bool {
+    !hidden && alpha == 1.0 && (1..=3).contains(&buttons)
+}
+
+#[cfg(any(target_os = "android", test))]
 fn native_button_index(result: i32, count: usize) -> Option<NSInteger> {
     // Android reserves zero for pending and negative values for errors.
     (result > 0 && result as usize <= count).then(|| (result - 1) as NSInteger)
@@ -348,8 +353,11 @@ impl Drop for NativeAlert {
 #[cfg(target_os = "android")]
 pub(crate) fn poll_native_alert(env: &mut crate::Environment) -> Option<std::time::Instant> {
     let pending = &mut env.framework_state.uikit.ui_alert_view.native;
-    let result = crate::android_web_view::poll_game_alert(pending.as_ref()?.token);
-    if result == 0 {
+    let request = pending.as_ref()?;
+    let result = crate::android_web_view::poll_game_alert(request.token);
+    let host = env.objc.borrow::<UIAlertViewHostObject>(request.alert);
+    let (hidden, alpha) = (host.hidden, host.alpha);
+    if result == 0 && native_alert_supported(hidden, alpha, request.buttons.len()) {
         return Some(std::time::Instant::now() + std::time::Duration::from_millis(16));
     }
     let native = pending.take()?;
@@ -361,9 +369,8 @@ pub(crate) fn poll_native_alert(env: &mut crate::Environment) -> Option<std::tim
         let _: () = msg![env; alert dismissWithClickedButtonIndex:index animated:false];
         log!("UIAlertView: finished dismissal callbacks for button {index}");
     } else {
-        // Presentation failed. Never synthesize a click on behalf of the user.
-        let host = env.objc.borrow::<UIAlertViewHostObject>(alert);
-        let (hidden, alpha) = (host.hidden, host.alpha);
+        // Android can't represent a guest visibility change. Use the same
+        // fallback as a failed presentation, without inventing a click.
         if let Some(panel) = present_alert_panel(
             env, alert, "_touchHLE_alertButtonTapped:", &native.title,
             &native.message, &native.buttons, nil, hidden, alpha,
@@ -371,7 +378,10 @@ pub(crate) fn poll_native_alert(env: &mut crate::Environment) -> Option<std::tim
             env.objc.borrow_mut::<UIAlertViewHostObject>(alert).panel = panel;
         }
     }
-    None
+    // A delegate can show the next alert from a dismissal callback.
+    env.framework_state.uikit.ui_alert_view.native.as_ref().map(|_| {
+        std::time::Instant::now() + std::time::Duration::from_millis(16)
+    })
 }
 
 /// Undoes [present_alert_panel] for a `UIAlertView`, stops editing. Safe to
@@ -817,8 +827,8 @@ pub const CLASSES: ClassExports = objc_classes! {
 
     // Use Android's native dialog without blocking the guest inside -show.
     #[cfg(target_os = "android")]
-    if env.window.is_some() && text_field == nil && !hidden && alpha == 1.0
-        && (1..=3).contains(&btn_strings.len())
+    if env.window.is_some() && text_field == nil
+        && native_alert_supported(hidden, alpha, btn_strings.len())
         && env.framework_state.uikit.ui_alert_view.native.is_none()
     {
         if let Some(token) = crate::android_web_view::show_game_alert(
@@ -928,6 +938,17 @@ pub const CLASSES: ClassExports = objc_classes! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_alert_requires_an_opaque_visible_dialog_with_buttons() {
+        for count in 1..=3 {
+            assert!(native_alert_supported(false, 1.0, count));
+        }
+        assert!(!native_alert_supported(false, 1.0, 0));
+        assert!(!native_alert_supported(false, 1.0, 4));
+        assert!(!native_alert_supported(true, 1.0, 1));
+        assert!(!native_alert_supported(false, 0.5, 1));
+    }
 
     #[test]
     fn native_alert_results_preserve_guest_indices() {

@@ -78,12 +78,10 @@ public class MainActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
-        synchronized (MainActivity.class) {
-            if (gameAlert != null && gameAlert.getOwnerActivity() == this) {
-                gameAlert.dismiss();
-                gameAlert = null;
-                alertResult = -1;
-            }
+        GameAlert alert = gameAlert;
+        if (alert != null && alert.owner == this) {
+            alert.dismiss();
+            if (alert.result == 0) alert.result = alert.selection == 0 ? -1 : alert.selection;
         }
         try {
             if (multicastLock != null) {
@@ -100,59 +98,81 @@ public class MainActivity extends SDLActivity {
 
     // Only the emulator thread runs guest callbacks. A token prevents a late
     // UI event from acknowledging the next alert after a programmatic close.
+    // The emulator thread owns the active request. Only the UI thread
+    // touches the Dialog. Never hold a monitor across Android window calls.
+    private static volatile GameAlert gameAlert;
     private static int alertToken;
-    private static int alertResult;
-    private static android.app.AlertDialog gameAlert;
 
-    public static synchronized int showGameAlert(String title, String message,
-            String first, String second, String third) {
-        final android.app.Activity activity = mSingleton;
-        if (activity == null || activity.isFinishing()) return -1;
-        final int token = ++alertToken;
-        alertResult = 0;
-        activity.runOnUiThread(() -> {
-            synchronized (MainActivity.class) {
-                if (token != alertToken) return;
-                try {
-                    if (gameAlert != null) gameAlert.dismiss();
-                    if (activity != mSingleton || activity.isDestroyed() || activity.isFinishing()) {
-                        alertResult = -1;
-                        return;
-                    }
-                    android.app.AlertDialog.Builder builder =
-                            new android.app.AlertDialog.Builder(activity).setCancelable(false);
-                    if (!title.isEmpty()) builder.setTitle(title);
-                    if (!message.isEmpty()) builder.setMessage(message);
-                    builder.setPositiveButton(first, (d, w) -> chooseGameAlert(token, 1));
-                    if (second != null) builder.setNegativeButton(second, (d, w) -> chooseGameAlert(token, 2));
-                    if (third != null) builder.setNeutralButton(third, (d, w) -> chooseGameAlert(token, 3));
-                    gameAlert = builder.create();
-                    gameAlert.setOwnerActivity(activity);
-                    gameAlert.show();
-                } catch (RuntimeException e) {
-                    Log.w(TAG, "Could not present game alert", e);
-                    gameAlert = null;
-                    alertResult = -1;
-                }
+    private static final class GameAlert {
+        final int token;
+        final android.app.Activity owner;
+        volatile int result;
+        android.app.AlertDialog dialog;
+        int selection;
+
+        GameAlert(int token, android.app.Activity owner) {
+            this.token = token;
+            this.owner = owner;
+        }
+
+        void dismiss() {
+            if (dialog != null) {
+                dialog.dismiss();
+                dialog = null;
             }
-        });
-        return token;
+        }
+
+        void show(String title, String message, String first, String second, String third) {
+            if (gameAlert != this) return;
+            if (owner != mSingleton || owner.isDestroyed() || owner.isFinishing()) {
+                result = -1;
+                return;
+            }
+            try {
+                android.app.AlertDialog.Builder builder =
+                        new android.app.AlertDialog.Builder(owner).setCancelable(false);
+                if (!title.isEmpty()) builder.setTitle(title);
+                if (!message.isEmpty()) builder.setMessage(message);
+                builder.setPositiveButton(first, (d, w) -> selection = 1);
+                if (second != null) builder.setNegativeButton(second, (d, w) -> selection = 2);
+                if (third != null) builder.setNeutralButton(third, (d, w) -> selection = 3);
+                dialog = builder.create();
+                // Publish only after the window closes. An unexpected dismissal
+                // with no selection asks UIKit to present its fallback panel.
+                dialog.setOnDismissListener(d -> {
+                    dialog = null;
+                    result = selection == 0 ? -1 : selection;
+                });
+                dialog.show();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Could not present game alert", e);
+                dialog = null;
+                result = -1;
+            }
+        }
     }
 
-    private static synchronized void chooseGameAlert(int token, int result) {
-        if (token == alertToken) alertResult = result;
+    public static int showGameAlert(String title, String message,
+            String first, String second, String third) {
+        android.app.Activity owner = mSingleton;
+        if (owner == null || owner.isFinishing() || gameAlert != null) return -1;
+        if (alertToken == Integer.MAX_VALUE) alertToken = 0;
+        GameAlert alert = new GameAlert(++alertToken, owner);
+        gameAlert = alert;
+        owner.runOnUiThread(() -> alert.show(title, message, first, second, third));
+        return alert.token;
     }
 
-    public static synchronized int pollGameAlert(int token) {
-        return token == alertToken ? alertResult : -1;
+    public static int pollGameAlert(int token) {
+        GameAlert alert = gameAlert;
+        return alert != null && alert.token == token ? alert.result : -1;
     }
 
-    public static synchronized void closeGameAlert(int token) {
-        if (token != alertToken) return;
-        ++alertToken;
-        final android.app.AlertDialog dialog = gameAlert;
+    public static void closeGameAlert(int token) {
+        GameAlert alert = gameAlert;
+        if (alert == null || alert.token != token) return;
         gameAlert = null;
-        if (dialog != null) dialog.getOwnerActivity().runOnUiThread(dialog::dismiss);
+        alert.owner.runOnUiThread(alert::dismiss);
     }
 
     // Message ID sent from the Rust app picker (see window.rs) to open the

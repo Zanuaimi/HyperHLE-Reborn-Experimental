@@ -422,13 +422,31 @@ mod imp {
         out
     }
 
+    struct AlertMethods {
+        show: *mut c_void,
+        poll: *mut c_void,
+        close: *mut c_void,
+    }
+
+    impl AlertMethods {
+        fn resolve(jni: &Jni, class: *mut c_void) -> Option<Self> {
+            Some(Self {
+                show: jni.get_static_method(
+                    class,
+                    "showGameAlert",
+                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+                )?,
+                poll: jni.get_static_method(class, "pollGameAlert", "(I)I")?,
+                close: jni.get_static_method(class, "closeGameAlert", "(I)V")?,
+            })
+        }
+    }
+
     /// The MainActivity class (as a global reference) plus the method IDs
     /// of every static bridge method, resolved once at startup.
     struct JniCache {
         class: *mut c_void,
-        alert: *mut c_void,
-        poll_alert: *mut c_void,
-        close_alert: *mut c_void,
+        alert_methods: Option<AlertMethods>,
         show: *mut c_void,
         navigate: *mut c_void,
         load_data: *mut c_void,
@@ -475,9 +493,7 @@ mod imp {
         fn resolve_methods(jni: &Jni, class: *mut c_void) -> Option<JniCache> {
             Some(JniCache {
                 class,
-                alert: method(jni, class, "showGameAlert", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I")?,
-                poll_alert: method(jni, class, "pollGameAlert", "(I)I")?,
-                close_alert: method(jni, class, "closeGameAlert", "(I)V")?,
+                alert_methods: AlertMethods::resolve(jni, class),
                 show: method(jni, class, "showWebOverlay", "(IIIIZ)I")?,
                 navigate: method(jni, class, "navigateWebOverlay", "(ILjava/lang/String;I)V")?,
                 load_data: method(
@@ -532,14 +548,22 @@ mod imp {
     pub fn show_game_alert(title: &str, message: &str, buttons: &[String]) -> Option<i32> {
         let jni = Jni::attach()?;
         let c = cached()?;
+        if !(1..=3).contains(&buttons.len()) {
+            return None;
+        }
+        let methods = c.alert_methods.as_ref()?;
         let mut strings = [std::ptr::null_mut(); 5];
         for (slot, text) in strings.iter_mut().zip(
             [title, message].into_iter().chain(buttons.iter().map(String::as_str)),
         ) {
             *slot = jni.new_jstring(text);
         }
-        let args = strings.map(|l| JValue { l });
-        let token = jni.call_static_int(c.class, c.alert, &args);
+        let token = if strings[..2 + buttons.len()].iter().any(|s| s.is_null()) {
+            -1
+        } else {
+            let args = strings.map(|l| JValue { l });
+            jni.call_static_int(c.class, methods.show, &args)
+        };
         for string in strings {
             if !string.is_null() {
                 jni.delete_local_ref(string);
@@ -550,12 +574,14 @@ mod imp {
 
     pub fn poll_game_alert(token: i32) -> i32 {
         let (Some(jni), Some(c)) = (Jni::attach(), cached()) else { return -1 };
-        jni.call_static_int(c.class, c.poll_alert, &[JValue { i: token }])
+        let Some(methods) = &c.alert_methods else { return -1 };
+        jni.call_static_int(c.class, methods.poll, &[JValue { i: token }])
     }
 
     pub fn close_game_alert(token: i32) {
         if let (Some(jni), Some(c)) = (Jni::attach(), cached()) {
-            jni.call_static_void(c.class, c.close_alert, &[JValue { i: token }]);
+            let Some(methods) = &c.alert_methods else { return };
+            jni.call_static_void(c.class, methods.close, &[JValue { i: token }]);
         }
     }
 
