@@ -462,6 +462,70 @@ int test_UIAlertView_show_is_nonblocking(void) {
   return result;
 }
 
+// Model the compiler-generated Objective-C++ hooks without requiring a
+// separate Objective-C++ translation unit. The empty tree points to itself.
+// https://github.com/apple-oss-distributions/objc4/blob/objc4-779.1/runtime/objc-class.mm
+static int alertConstructed, alertDismissed, alertDestroyed;
+static size_t alertEndOffset;
+static id alertConstruct(id self, SEL cmd) {
+  (void)cmd;
+  id *end = (id *)((char *)self + alertEndOffset);
+  *end = self;
+  ++alertConstructed;
+  return self;
+}
+
+static void alertDidDismiss(id self, SEL cmd, id alert, NSInteger index) {
+  (void)cmd;
+  id *end = (id *)((char *)self + alertEndOffset);
+  if (alert == self && index == 0 && *end == self && !alertDestroyed)
+    ++alertDismissed;
+}
+
+static void alertDestroy(id self, SEL cmd) {
+  (void)cmd;
+  id *end = (id *)((char *)self + alertEndOffset);
+  if (*end == self)
+    ++alertDestroyed;
+}
+
+int test_UIAlertView_subclass_lifetime(void) {
+  Class cls = objc_allocateClassPair([UIAlertView class], "AlertLifetimeProbe", 0);
+  if (!cls || !class_addIvar(cls, "end", sizeof(id), 2, "@") ||
+      !class_addMethod(cls, sel_registerName(".cxx_construct"),
+                       (IMP)alertConstruct, "@@:") ||
+      !class_addMethod(cls, sel_registerName("alertView:didDismissWithButtonIndex:"),
+                       (IMP)alertDidDismiss, "v@:@i") ||
+      !class_addMethod(cls, sel_registerName(".cxx_destruct"),
+                       (IMP)alertDestroy, "v@:"))
+    return -1;
+  objc_registerClassPair(cls);
+  Ivar end = class_getInstanceVariable(cls, "end");
+  if (!end)
+    return -2;
+  alertEndOffset = ivar_getOffset(end);
+  NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+  UIAlertView *alert = [cls alloc];
+  int result = 0;
+  if (!alert || alertConstructed != 1) {
+    result = -3;
+  } else {
+    // The subclass is its own delegate and uses the constructed ivar on Reload.
+    alert = [alert initWithTitle:@"Error" message:@"Connection failed"
+                        delegate:alert cancelButtonTitle:@"Reload"
+               otherButtonTitles:nil];
+    [alert show];
+    [alert dismissWithClickedButtonIndex:0 animated:NO];
+    if (alertDismissed != 1 || [alert isVisible] || alertDestroyed != 0)
+      result = -4;
+  }
+  [alert release];
+  [pool drain];
+  if (result == 0 && (alertConstructed != 1 || alertDestroyed != 1))
+    result = -5;
+  return result;
+}
+
 @interface NibTopLevelProbe : NSObject
 - (id)initWithCoder:(id)coder;
 @end
@@ -1427,46 +1491,6 @@ static id (*const relocatedSuper)(struct HyperHLESuperContext *, SEL, id) =
     objc_msgSendSuper;
 static HyperHLESuperValues (*const relocatedSuperStret)(
     struct HyperHLESuperContext *, SEL, int, int, int) = objc_msgSendSuper_stret;
-
-// Model the compiler-generated Objective-C++ hooks without requiring a
-// separate Objective-C++ translation unit. The empty tree points to itself.
-// https://github.com/apple-oss-distributions/objc4/blob/objc4-779.1/runtime/objc-class.mm
-static int alertConstructed, alertDestroyed;
-static size_t alertEndOffset;
-static id alertConstruct(id self, SEL cmd) {
-  (void)cmd;
-  id *end = (id *)((char *)self + alertEndOffset);
-  *end = self;
-  ++alertConstructed;
-  return self;
-}
-
-static void alertDestroy(id self, SEL cmd) {
-  (void)cmd;
-  id *end = (id *)((char *)self + alertEndOffset);
-  if (*end == self)
-    ++alertDestroyed;
-}
-
-int test_UIAlertView_subclass_lifetime(void) {
-  Class cls = objc_allocateClassPair([UIAlertView class], "AlertLifetimeProbe", 0);
-  if (!cls || !class_addIvar(cls, "end", sizeof(id), 2, "@") ||
-      !class_addMethod(cls, sel_registerName(".cxx_construct"),
-                       (IMP)alertConstruct, "@@:") ||
-      !class_addMethod(cls, sel_registerName(".cxx_destruct"),
-                       (IMP)alertDestroy, "v@:"))
-    return -1;
-  objc_registerClassPair(cls);
-  Ivar end = class_getInstanceVariable(cls, "end");
-  if (!end)
-    return -2;
-  alertEndOffset = ivar_getOffset(end);
-  id alert = [cls alloc];
-  if (!alert || alertConstructed != 1)
-    return -3;
-  [alert release];
-  return alertDestroyed == 1 ? 0 : -4;
-}
 
 // MonoTouch builds its AppDelegate through this public runtime sequence.
 // Check the class/metaclass graph, publication, inherited dispatch and ivars.
@@ -10035,6 +10059,7 @@ struct {
     FUNC_DEF(test_UITextField_return_in_alert),
     FUNC_DEF(test_UIAlertView_text_field_with_empty_title_message),
     FUNC_DEF(test_UIAlertView_show_is_nonblocking),
+    FUNC_DEF(test_UIAlertView_subclass_lifetime),
     FUNC_DEF(test_c_locale_codecs_and_collation),
     FUNC_DEF(test_time_format_buffer_limits),
     FUNC_DEF(test_wide_numeric_prefixes),
@@ -10170,7 +10195,6 @@ struct {
     FUNC_DEF(test_CFStream_socket_pair_open_fails),
     FUNC_DEF(test_UIImage_failedInitialization),
     FUNC_DEF(test_NSManagedObject_attribute_accessors),
-    FUNC_DEF(test_UIAlertView_subclass_lifetime),
     FUNC_DEF(test_objc_dynamic_class_pair),
     FUNC_DEF(test_UIViewController_nib_name_selection),
     FUNC_DEF(test_UIView_flexible_margins),
