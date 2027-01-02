@@ -67,6 +67,7 @@ arabic! {
     Hacks = "الغش",
     Asphalt8MoneyHack = "Asphalt 8: أموال مجانية",
     GrannyInvincible = "Granny: الحصانة",
+    FruitNinjaInvincible = "Fruit Ninja: الحصانة",
     QuickMenu = "القائمة السريعة",
     ImplementDladdr = "تفعيل dladdr",
     DebugLog = "سجل التصحيح",
