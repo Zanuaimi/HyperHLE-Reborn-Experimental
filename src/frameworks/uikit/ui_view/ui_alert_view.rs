@@ -426,7 +426,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     {
         let hidden: bool = msg![env; this isHidden];
         let alpha: CGFloat = msg![env; this alpha];
-        let titles = ui_alert_panel::titles(env, host.button_titles);
+        let button_titles = env.objc.borrow::<UIAlertViewHostObject>(this).button_titles;
+        let titles = ui_alert_panel::titles(env, button_titles);
         if env.window.is_some()
             && native_alert_supported(hidden, alpha, titles.len())
             && env.framework_state.uikit.ui_alert_view.native.is_none()
