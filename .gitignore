@@ -12,7 +12,10 @@ HyperHLE_log.txt
 /touchHLE_sandbox
 /touchHLE_apps/
 touchHLE_log.txt
-/touchHLE_dumps
+/touchHLE_dumpsHyperHLE_achievements.sqlite3*
+/HyperHLE_achievement_data/
+/HyperHLE_achievement_photos/
+HyperHLE_shader_cache.bin
 
 # Xcode (integration testing app)
 

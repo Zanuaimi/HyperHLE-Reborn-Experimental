@@ -6,6 +6,7 @@
  */
 //! Passthrough for a native OpenGL ES 1.1 driver.
 
+use super::proc_addresses::ProcAddresses;
 use super::gles11_raw as gles11;
 use super::gles11_raw::types::*;
 use super::gles_generic::GLES;
@@ -39,6 +40,7 @@ fn c_string_from_gl(pointer: *const GLubyte) -> String {
 pub struct GLES1NativeContext {
     gl_ctx: GLContext,
     is_loaded: bool,
+    proc_addresses: ProcAddresses,
     /// Whether the underlying OpenGL ES 1.1 driver advertises
     /// `GL_IMG_texture_compression_pvrtc`. Apps shipped for iPhone OS use
     /// PVRTC textures pervasively (Apple's recommended compression format on
@@ -105,6 +107,7 @@ impl GLESContext for GLES1NativeContext {
         Ok(Self {
             gl_ctx: window.create_gl_context(GLVersion::GLES11)?,
             is_loaded: false,
+            proc_addresses: ProcAddresses::default(),
             pvrtc_native: false,
             pvrtc_native_checked: false,
             discard_ext: false,
@@ -130,7 +133,9 @@ impl GLESContext for GLES1NativeContext {
         unsafe {
             window.make_gl_context_current(&self.gl_ctx);
         }
-        gles11::load_with(|s| window.gl_get_proc_address(s));
+        let mut load = self.proc_addresses.loader(|s| window.gl_get_proc_address(s));
+        gles11::load_with(&mut load);
+        drop(load);
         self.is_loaded = true;
         if !self.pvrtc_native_checked {
             // One `GL_EXTENSIONS` query answers every capability question
@@ -201,7 +206,9 @@ impl GLESContext for GLES1NativeContext {
         }
 
         make_current_fn(&self.gl_ctx);
-        gles11::load_with(loader_fn);
+        let mut load = self.proc_addresses.loader(&mut *loader_fn);
+        gles11::load_with(&mut load);
+        drop(load);
         self.is_loaded = true;
         if !self.pvrtc_native_checked {
             let extensions = host_extension_list();
@@ -227,6 +234,22 @@ impl GLESContext for GLES1NativeContext {
 }
 
 /// Whether a space-separated `GL_EXTENSIONS` list contains `name`.
+/// <https://registry.khronos.org/EGL/sdk/docs/man/html/eglGetProcAddress.xhtml>
+unsafe fn has_oes_mapbuffer() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let extensions = gles11::GetString(gles11::EXTENSIONS);
+        let supported = !extensions.is_null()
+            && CStr::from_ptr(extensions.cast())
+                .to_bytes()
+                .split(|b| b.is_ascii_whitespace())
+                .any(|extension| extension == b"GL_OES_mapbuffer");
+        supported && gles11::MapBufferOES::is_loaded() && gles11::UnmapBufferOES::is_loaded()
+    })
+}
+
+/// Query `GL_EXTENSIONS` on the currently-bound OpenGL ES 1.1 context and
+/// return whether it advertises `GL_IMG_texture_compression_pvrtc`.
 ///
 /// GL extension strings are space-separated and conventionally end with a
 /// space, so splitting on `' '` yields a trailing empty token; comparing whole
@@ -1410,9 +1433,15 @@ impl GLES for GLES1Native<'_> {
         gles11::GetBufferParameteriv(target, pname, params)
     }
     unsafe fn MapBufferOES(&mut self, target: GLenum, access: GLenum) -> *mut GLvoid {
+        if !has_oes_mapbuffer() {
+            return std::ptr::null_mut();
+        }
         gles11::MapBufferOES(target, access)
     }
     unsafe fn UnmapBufferOES(&mut self, target: GLenum) -> GLboolean {
+        if !has_oes_mapbuffer() {
+            return gles11::FALSE;
+        }
         gles11::UnmapBufferOES(target)
     }
 

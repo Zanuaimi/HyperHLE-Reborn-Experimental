@@ -22,12 +22,19 @@ pub fn main() {
     // Build the version string shown in the UI (app picker label, window
     // title, etc). Always include the short commit hash so the exact build
     // is identifiable, e.g. "v1.0.35 (a1b2c3d)".
+    // Cargo.toml's version is only a fallback, see below.
     let toml_version = std::env::var("CARGO_PKG_VERSION").unwrap();
     rerun_if_env_changed("HYPERHLE_VERSION");
     rerun_if_env_changed("HYPERHLE_RELEASE_CHANNEL");
 
     rerun_if_changed(&workspace_root.join(".git/HEAD"));
     rerun_if_changed(&workspace_root.join(".git/refs"));
+    // Fetched tags can be stored here rather than in .git/refs. Cargo would
+    // rerun this script every time if the file didn't exist.
+    let packed_refs = workspace_root.join(".git/packed-refs");
+    if packed_refs.exists() {
+        rerun_if_changed(&packed_refs);
+    }
     rerun_if_changed(&workspace_root.join("Cargo.toml"));
 
     let git_output = |args: &[&str]| -> Option<String> {
@@ -54,33 +61,35 @@ pub fn main() {
     let commit_hash_for_label = commit_hash.as_deref().unwrap_or("git rev. unknown");
     std::fs::write(out_dir.join("commit_hash.txt"), commit_hash_for_label).unwrap();
 
-    // Release versions come from tags, not Cargo.toml (which stays at 0.3.0):
-    // the version CI is about to tag, else the latest vMAJOR.MINOR.PATCH tag,
-    // else Cargo.toml. Android derives its versionCode from this, so a nightly
-    // shares the code of the stable it follows and the next stable is higher.
-    let is_release_tag =
-        |t: &str| t.strip_prefix('v').is_some_and(|v| {
-            v.split('.').count() == 3 && v.split('.').all(|p| p.parse::<u32>().is_ok())
-        });
-    let base_version = std::env::var("HYPERHLE_VERSION")
+    // Releases are numbered by their Git tags, which CI creates (see
+    // dev-scripts/hyperhle-should-release.sh). The tag of a release doesn't
+    // exist yet while that release is being built, so CI passes its number in
+    // HYPERHLE_VERSION. Other builds use the latest release they contain.
+    // platform/ios/scripts/build-host.sh picks the iOS version the same way.
+    let release_version = std::env::var("HYPERHLE_VERSION")
         .ok()
-        .filter(|v| is_release_tag(v))
+        .filter(|v| !v.is_empty())
         .or_else(|| {
-            git_output(&["tag", "-l", "v[0-9]*", "--sort=-v:refname"])?
-                .lines()
-                .find(|t| is_release_tag(t))
-                .map(str::to_string)
+            git_output(&[
+                "describe",
+                "--tags",
+                "--abbrev=0",
+                "--match",
+                "v[0-9]*.[0-9]*.[0-9]*",
+                "--exclude",
+                "*-*",
+            ])
         })
         .unwrap_or_else(|| format!("v{toml_version}"));
     let channel = match std::env::var("HYPERHLE_RELEASE_CHANNEL").as_deref() {
         Ok("nightly") => " nightly",
         _ => "",
     };
-    let toml_version = format!("{}{channel}", &base_version[1..]);
+    let release_version = format!("{release_version}{channel}");
 
     let version = match &commit_hash {
         Some(hash) => {
-            let mut v = format!("v{toml_version} ({hash}");
+            let mut v = format!("{release_version} ({hash}");
             if dirty {
                 v.push_str("-dirty");
             }
@@ -88,7 +97,7 @@ pub fn main() {
             v
         }
         None => {
-            let mut v = format!("v{toml_version} (git rev. unknown");
+            let mut v = format!("{release_version} (git rev. unknown");
             if dirty {
                 v.push_str("-dirty");
             }

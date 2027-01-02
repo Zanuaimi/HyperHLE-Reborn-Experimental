@@ -9,11 +9,18 @@ use super::posix_io::{
     self, off_t, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, STDERR_FILENO,
     STDIN_FILENO, STDOUT_FILENO,
 };
-use crate::dyld::{export_c_func, export_c_func_aliased, ConstantExports, FunctionExports, HostConstant};
+use crate::dyld::{
+    export_c_func, export_c_func_aliased, ConstantExports, FunctionExports, HostConstant,
+};
 use crate::fs::{FsError, GuestPath};
-use crate::libc::errno::{set_errno, EACCES, EBADF, EINVAL, ENOENT, ENOTDIR, ENOTEMPTY, EOVERFLOW};
+use crate::libc::errno::{
+    get_errno, set_errno, EACCES, EBADF, EILSEQ, EINVAL, ENOENT, ENOTDIR, ENOTEMPTY, EOVERFLOW,
+};
 use crate::libc::string::strlen;
-use crate::mem::{ConstPtr, ConstVoidPtr, GuestUSize, Mem, MutPtr, MutVoidPtr, Ptr, SafeRead};
+use crate::libc::wchar::{wchar_t, wint_t, WEOF};
+use crate::mem::{
+    guest_size_of, ConstPtr, ConstVoidPtr, GuestUSize, Mem, MutPtr, MutVoidPtr, Ptr, SafeRead,
+};
 use crate::Environment;
 
 use std::collections::HashMap;
@@ -32,16 +39,202 @@ struct FILEHostObject {
 }
 
 #[allow(clippy::upper_case_acronyms)]
-/// C `FILE` struct. This is an opaque type in C, so the definition here is our
-/// own.
+#[repr(C)]
+/// C `FILE` struct (`struct __sFILE`), with Darwin's 32-bit layout.
+///
+/// Apple's `stdio.h` declares this struct publicly, and its `getc()`, `putc()`,
+/// `feof()`, `ferror()`, `clearerr()` and `fileno()` macros and inline
+/// functions compile accesses to these fields straight into the app:
+///
+/// ```c
+/// #define __sgetc(p) (--(p)->_r < 0 ? __srget(p) : (int)(*(p)->_p++))
+/// #define __sputc(c, p) (--(p)->_w >= 0 || ... ? ... : __swbuf(c, p))
+/// ```
+///
+/// HyperHLE does not buffer in guest memory, so `_r` and `_w` always stay 0
+/// between calls. That sends every macro use to `__srget()`/`__swbuf()`.
+///
+/// Source: <https://github.com/apple-oss-distributions/Libc/blob/main/include/_stdio.h>
 struct FILE {
-    fd: posix_io::FileDescriptor,
+    /// Current position in the buffer.
+    _p: MutPtr<u8>,
+    /// Read space left for `getc()`.
+    _r: i32,
+    /// Write space left for `putc()`.
+    _w: i32,
+    /// `__SRD`, `__SEOF` etc.
+    _flags: i16,
+    /// The file descriptor.
+    _file: i16,
+    _bf_base: MutPtr<u8>,
+    _bf_size: i32,
+    _lbfsize: i32,
+    _cookie: MutVoidPtr,
+    _close: MutVoidPtr,
+    _read: MutVoidPtr,
+    _seek: MutVoidPtr,
+    _write: MutVoidPtr,
+    _ub_base: MutPtr<u8>,
+    _ub_size: i32,
+    _extra: MutVoidPtr,
+    _ur: i32,
+    _ubuf_and_nbuf: [u8; 4],
+    _lb_base: MutPtr<u8>,
+    _lb_size: i32,
+    _blksize: i32,
+    _offset: [u32; 2],
 }
 unsafe impl SafeRead for FILE {}
+
+const __SNBF: i16 = 0x0002;
+const __SRD: i16 = 0x0004;
+const __SWR: i16 = 0x0008;
+const __SRW: i16 = 0x0010;
+const __SEOF: i16 = 0x0020;
+const __SERR: i16 = 0x0040;
+
+const FILE_R_OFFSET: GuestUSize = std::mem::offset_of!(FILE, _r) as GuestUSize;
+const FILE_W_OFFSET: GuestUSize = std::mem::offset_of!(FILE, _w) as GuestUSize;
+const FILE_FLAGS_OFFSET: GuestUSize = std::mem::offset_of!(FILE, _flags) as GuestUSize;
+const FILE_FD_OFFSET: GuestUSize = std::mem::offset_of!(FILE, _file) as GuestUSize;
+
+impl FILE {
+    /// An unbuffered stream for `fd`. `flags` is one of [__SRD], [__SWR] and
+    /// [__SRW].
+    fn new(fd: posix_io::FileDescriptor, flags: i16) -> Self {
+        FILE {
+            _p: Ptr::null(),
+            _r: 0,
+            _w: 0,
+            _flags: flags | __SNBF,
+            // Descriptors are allocated lowest-first, so they stay far below
+            // the limit Darwin has here too.
+            _file: fd.try_into().unwrap_or(-1),
+            _bf_base: Ptr::null(),
+            _bf_size: 0,
+            _lbfsize: 0,
+            _cookie: Ptr::null(),
+            _close: Ptr::null(),
+            _read: Ptr::null(),
+            _seek: Ptr::null(),
+            _write: Ptr::null(),
+            _ub_base: Ptr::null(),
+            _ub_size: 0,
+            _extra: Ptr::null(),
+            _ur: 0,
+            _ubuf_and_nbuf: [0; 4],
+            _lb_base: Ptr::null(),
+            _lb_size: 0,
+            _blksize: 0,
+            _offset: [0; 2],
+        }
+    }
+
+    /// Stream flags matching `open()` flags.
+    fn flags_for_open_flags(open_flags: i32) -> i16 {
+        if open_flags & O_RDWR != 0 {
+            __SRW
+        } else if open_flags & O_WRONLY != 0 {
+            __SWR
+        } else {
+            __SRD
+        }
+    }
+}
+
+/// Descriptor of a guest stream (the `_file` field).
+fn stream_fd(mem: &Mem, file_ptr: MutPtr<FILE>) -> posix_io::FileDescriptor {
+    let fd: i16 = mem.read((file_ptr.cast::<u8>() + FILE_FD_OFFSET).cast::<i16>());
+    fd.into()
+}
+
+/// How many streams are added at a time once all others are in use
+/// (`NDYNAMIC` in Apple's Libc).
+const STREAMS_PER_BLOCK: GuestUSize = 10;
+/// Size of the `struct glue` that precedes the streams of a block. It also
+/// means that no stream has the address of a heap allocation, so a mistaken
+/// `free(stream)` is rejected, as it is on iOS.
+const GLUE_SIZE: GuestUSize = 16;
+
+/// Flags of a guest stream. A stream without any is not open.
+fn stream_flags(mem: &Mem, file_ptr: MutPtr<FILE>) -> i16 {
+    mem.read((file_ptr.cast::<u8>() + FILE_FLAGS_OFFSET).cast())
+}
+
+/// Take a closed stream for `fopen()` and friends, and set it up as `file`.
+///
+/// Darwin never gives the memory of a stream back to the heap: it reuses the
+/// first one that has been closed. Apps that touch a stream after closing it,
+/// or close it twice, therefore find a closed stream, rather than some other
+/// object or the descriptor of an unrelated file.
+/// <https://github.com/apple-oss-distributions/Libc/blob/Libc-763.13/stdio/FreeBSD/findfp.c>
+fn acquire_stream(env: &mut Environment, file: FILE) -> MutPtr<FILE> {
+    let pool = &env.libc_state.stdio.stream_pool;
+    let closed = pool
+        .iter()
+        .copied()
+        .find(|&stream| stream_flags(&env.mem, stream) == 0);
+    let stream = closed.unwrap_or_else(|| {
+        let size = guest_size_of::<FILE>() * STREAMS_PER_BLOCK;
+        let block: MutPtr<u8> = env.mem.calloc(GLUE_SIZE + size).cast();
+        let first: MutPtr<FILE> = (block + GLUE_SIZE).cast();
+        env.libc_state
+            .stdio
+            .stream_pool
+            .extend((0..STREAMS_PER_BLOCK).map(|i| first + i));
+        first
+    });
+    env.mem.write(stream, file);
+    State::get_mut(env).file_streams.insert(
+        stream,
+        FILEHostObject {
+            pushbacks: Vec::new(),
+            error: false,
+        },
+    );
+    stream
+}
+
+/// Mark a stream as closed, which makes it available for reuse.
+fn release_stream(env: &mut Environment, stream: MutPtr<FILE>) {
+    State::get_mut(env).file_streams.remove(&stream);
+    let mut closed = FILE::new(-1, 0);
+    closed._flags = 0;
+    env.mem.write(stream, closed);
+}
+
+/// Bring the fields that `stdio.h` macros access in line with the host state:
+/// no buffered bytes, and the current EOF and error indicators.
+fn sync_stream(env: &mut Environment, file_ptr: MutPtr<FILE>) {
+    // The flags of a closed stream must stay clear, or it would look open.
+    if file_ptr.is_null() || stream_flags(&env.mem, file_ptr) == 0 {
+        return;
+    }
+    let fd = stream_fd(&env.mem, file_ptr);
+    let eof = posix_io::eof(env, fd) != 0;
+    let error = State::get_mut(env)
+        .file_streams
+        .get(&file_ptr)
+        .is_some_and(|host_object| host_object.error);
+    let base = file_ptr.cast::<u8>();
+    env.mem.write((base + FILE_R_OFFSET).cast::<i32>(), 0);
+    env.mem.write((base + FILE_W_OFFSET).cast::<i32>(), 0);
+    let flags_ptr: MutPtr<i16> = (base + FILE_FLAGS_OFFSET).cast();
+    let mut flags = env.mem.read(flags_ptr) & !(__SEOF | __SERR);
+    if eof {
+        flags |= __SEOF;
+    }
+    if error {
+        flags |= __SERR;
+    }
+    env.mem.write(flags_ptr, flags);
+}
 
 #[derive(Default)]
 pub struct State {
     file_streams: HashMap<MutPtr<FILE>, FILEHostObject>,
+    /// Every stream that [acquire_stream] has allocated, open or closed.
+    stream_pool: Vec<MutPtr<FILE>>,
     next_temporary_file_id: u64,
     tmpnam_buffer: Option<MutPtr<u8>>,
 }
@@ -74,7 +267,7 @@ impl State {
         //    and let the surrounding code report errors via `errno` /
         //    `ferror()` if the underlying `fd` turns out to be invalid.
         self.file_streams.entry(file_ptr).or_insert_with(|| {
-            let FILE { fd } = mem.read(file_ptr);
+            let fd = stream_fd(mem, file_ptr);
             if !matches!(fd, STDIN_FILENO | STDOUT_FILENO | STDERR_FILENO) {
                 log!(
                     "Warning: stdio host object for FILE* {:?} (fd {}) was \
@@ -176,22 +369,8 @@ fn fopen(env: &mut Environment, filename: ConstPtr<u8>, mode: ConstPtr<u8>) -> M
     match posix_io::open_direct(env, filename, flags) {
         -1 => Ptr::null(),
         fd => {
-            let res = env.mem.alloc_and_write(FILE { fd });
-            // Без заглушек: игры часто грешат тем, что вызывают free() на
-            // указатель FILE*,
-            // минуя вызов fclose(). В результате память освобождается,
-            // аллокатор выдает
-            // этот же адрес при следующем fopen, но в нашей мапе остаётся
-            // старый "призрак".
-            // Мы просто перезаписываем его новым состоянием, так как память уже
-            // легально наша.
-            State::get_mut(env).file_streams.insert(
-                res,
-                FILEHostObject {
-                    pushbacks: Vec::new(),
-                    error: false,
-                },
-            );
+            let file = FILE::new(fd, FILE::flags_for_open_flags(flags));
+            let res = acquire_stream(env, file);
             if let Some(name) = music_track {
                 crate::audio::music_bypass::register_music_file(res.to_bits(), name);
             }
@@ -203,20 +382,21 @@ fn fopen(env: &mut Environment, filename: ConstPtr<u8>, mode: ConstPtr<u8>) -> M
 /// `FILE *fdopen(int fd, const char *mode)` — wrap an already-open
 /// descriptor. The mode string is advisory here; the descriptor's flags were
 /// fixed at open() time.
-fn fdopen(env: &mut Environment, fd: posix_io::FileDescriptor, _mode: ConstPtr<u8>) -> MutPtr<FILE> {
+fn fdopen(env: &mut Environment, fd: posix_io::FileDescriptor, mode: ConstPtr<u8>) -> MutPtr<FILE> {
     if !env.libc_state.posix_io.is_fd_open(fd) {
         set_errno(env, EBADF);
         return Ptr::null();
     }
-    let res = env.mem.alloc_and_write(FILE { fd });
-    State::get_mut(env).file_streams.insert(
-        res,
-        FILEHostObject {
-            pushbacks: Vec::new(),
-            error: false,
-        },
-    );
-    res
+    let flags = if mode.is_null() {
+        __SRW
+    } else {
+        match env.mem.cstr_at(mode) {
+            mode if mode.contains(&b'+') => __SRW,
+            [b'r', ..] => __SRD,
+            _ => __SWR,
+        }
+    };
+    acquire_stream(env, FILE::new(fd, flags))
 }
 
 fn freopen(
@@ -232,7 +412,7 @@ fn freopen(
     }
 
     // 1. Сбрасываем буфер и закрываем старый дескриптор
-    let FILE { fd: old_fd } = env.mem.read(stream);
+    let old_fd = stream_fd(&env.mem, stream);
     let _ = posix_io::fflush(env, old_fd);
     let _ = posix_io::close(env, old_fd);
 
@@ -246,6 +426,7 @@ fn freopen(
 
     if filename.is_null() {
         log!("Warning: freopen() with NULL filename (changing mode) is not fully supported, returning NULL.");
+        release_stream(env, stream);
         return Ptr::null();
     }
 
@@ -256,6 +437,7 @@ fn freopen(
             "freopen(): Unexpected or missing mode first character: {:?}",
             mode_str.first()
         );
+        release_stream(env, stream);
         return Ptr::null();
     };
 
@@ -290,13 +472,17 @@ fn freopen(
     let new_fd = posix_io::open_direct(env, filename, open_flags);
 
     if new_fd == -1 {
-        // Ошибка открытия, возвращаем NULL
+        // The original stream is closed even if the new file does not open.
+        release_stream(env, stream);
         return Ptr::null();
     }
 
     // 4. Связываем новый дескриптор со старым потоком
     // В памяти гостя перезаписываем структуру FILE
-    env.mem.write(stream, FILE { fd: new_fd });
+    env.mem.write(
+        stream,
+        FILE::new(new_fd, FILE::flags_for_open_flags(open_flags)),
+    );
 
     log_dbg!(
         "freopen() successfully reopened fd {} as new fd {} for stream {:?}",
@@ -309,6 +495,17 @@ fn freopen(
 }
 
 fn fread(
+    env: &mut Environment,
+    buffer: MutVoidPtr,
+    item_size: GuestUSize,
+    n_items: GuestUSize,
+    file_ptr: MutPtr<FILE>,
+) -> GuestUSize {
+    let res = fread_inner(env, buffer, item_size, n_items, file_ptr);
+    sync_stream(env, file_ptr);
+    res
+}
+fn fread_inner(
     env: &mut Environment,
     mut buffer: MutVoidPtr,
     item_size: GuestUSize,
@@ -341,7 +538,7 @@ fn fread(
     if total_size == 0 {
         return 0;
     }
-    let FILE { fd } = env.mem.read(file_ptr);
+    let fd = stream_fd(&env.mem, file_ptr);
     let FILEHostObject {
         ref mut pushbacks, ..
     } = env
@@ -418,7 +615,12 @@ fn fread(
     (total_read + already_read) / item_size
 }
 
-fn getline(env: &mut Environment, line: MutPtr<MutPtr<u8>>, cap: MutPtr<GuestUSize>, stream: MutPtr<FILE>) -> i32 {
+fn getline(
+    env: &mut Environment,
+    line: MutPtr<MutPtr<u8>>,
+    cap: MutPtr<GuestUSize>,
+    stream: MutPtr<FILE>,
+) -> i32 {
     if line.is_null() || cap.is_null() || stream.is_null() {
         set_errno(env, crate::libc::errno::EINVAL);
         return -1;
@@ -429,11 +631,17 @@ fn getline(env: &mut Environment, line: MutPtr<MutPtr<u8>>, cap: MutPtr<GuestUSi
     loop {
         let c = fgetc(env, stream);
         if c == EOF {
-            if length == 0 || ferror(env, stream) != 0 { return -1; }
+            if length == 0 || ferror(env, stream) != 0 {
+                return -1;
+            }
             break;
         }
         if buf.is_null() || length + 1 >= capacity {
-            let new_capacity = if buf.is_null() { 128 } else { capacity.saturating_mul(2).max(128) };
+            let new_capacity = if buf.is_null() {
+                128
+            } else {
+                capacity.saturating_mul(2).max(128)
+            };
             if new_capacity > i32::MAX as u32 {
                 set_errno(env, crate::libc::errno::ENOMEM);
                 return -1;
@@ -449,7 +657,9 @@ fn getline(env: &mut Environment, line: MutPtr<MutPtr<u8>>, cap: MutPtr<GuestUSi
         }
         env.mem.write(buf + length, c as u8);
         length += 1;
-        if c == i32::from(b'\n') { break; }
+        if c == i32::from(b'\n') {
+            break;
+        }
     }
     env.mem.write(buf + length, 0u8);
     length as i32
@@ -460,11 +670,16 @@ fn __swbuf(env: &mut Environment, c: i32, stream: MutPtr<FILE>) -> i32 {
 }
 
 fn fgetc(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
+    let res = fgetc_inner(env, file_ptr);
+    sync_stream(env, file_ptr);
+    res
+}
+fn fgetc_inner(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
     // errno is cleared at entry; posix_io (and explicit error paths)
     // set the real errno when an operation fails.
     set_errno(env, 0);
 
-    let FILE { fd } = env.mem.read(file_ptr);
+    let fd = stream_fd(&env.mem, file_ptr);
     let FILEHostObject {
         ref mut pushbacks, ..
     } = env
@@ -513,13 +728,23 @@ fn getc(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
     fgetc(env, file_ptr)
 }
 
+fn getchar(_env: &mut Environment) -> i32 {
+    // The standard input of an iOS app is /dev/null.
+    EOF
+}
+
 fn ungetc(env: &mut Environment, c: i32, file_ptr: MutPtr<FILE>) -> i32 {
+    let res = ungetc_inner(env, c, file_ptr);
+    sync_stream(env, file_ptr);
+    res
+}
+fn ungetc_inner(env: &mut Environment, c: i32, file_ptr: MutPtr<FILE>) -> i32 {
     // POSIX: ungetc(EOF) is a no-op returning EOF; failed seeks leave the
     // stream unchanged and return EOF rather than aborting.
     if c == EOF {
         return EOF;
     }
-    let FILE { fd } = env.mem.read(file_ptr);
+    let fd = stream_fd(&env.mem, file_ptr);
     if posix_io::lseek(env, fd, 0, SEEK_CUR) < 0 {
         return EOF;
     }
@@ -571,6 +796,89 @@ fn fgets(
     str
 }
 
+/// Read one character, encoded as UTF-8 like in every iPhone OS locale.
+///
+/// The bytes of an invalid sequence are consumed, and `errno` tells the error
+/// and the end of the file apart.
+fn getwc(env: &mut Environment, stream: MutPtr<FILE>) -> wint_t {
+    let Ok(first) = u8::try_from(fgetc(env, stream)) else {
+        return WEOF;
+    };
+    let length = match first {
+        0x00..=0x7f => 1,
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => {
+            set_errno(env, EILSEQ);
+            return WEOF;
+        }
+    };
+    let mut bytes = [first, 0, 0, 0];
+    for byte in &mut bytes[1..length] {
+        match u8::try_from(fgetc(env, stream)) {
+            Ok(next) => *byte = next,
+            Err(_) => {
+                set_errno(env, EILSEQ);
+                return WEOF;
+            }
+        }
+    }
+    match std::str::from_utf8(&bytes[..length]) {
+        Ok(string) => string.chars().next().unwrap() as wint_t,
+        Err(_) => {
+            set_errno(env, EILSEQ);
+            WEOF
+        }
+    }
+}
+
+fn fgetwc(env: &mut Environment, stream: MutPtr<FILE>) -> wint_t {
+    getwc(env, stream)
+}
+
+fn ungetwc(env: &mut Environment, c: wint_t, stream: MutPtr<FILE>) -> wint_t {
+    let Some(character) = u32::try_from(c).ok().and_then(char::from_u32) else {
+        return WEOF;
+    };
+    for &byte in character.encode_utf8(&mut [0; 4]).as_bytes().iter().rev() {
+        if ungetc(env, byte.into(), stream) == EOF {
+            return WEOF;
+        }
+    }
+    c
+}
+
+/// `wchar_t *fgetws(wchar_t *ws, int n, FILE *stream)`
+/// <https://pubs.opengroup.org/onlinepubs/9699919799/functions/fgetws.html>
+fn fgetws(
+    env: &mut Environment,
+    ws: MutPtr<wchar_t>,
+    n: i32,
+    stream: MutPtr<FILE>,
+) -> MutPtr<wchar_t> {
+    let mut read = 0;
+    while (read as i32) < n - 1 {
+        let c = getwc(env, stream);
+        if c == WEOF {
+            if get_errno(env) == EILSEQ || ferror(env, stream) != 0 {
+                return Ptr::null();
+            }
+            break;
+        }
+        env.mem.write(ws + read, c);
+        read += 1;
+        if c == '\n' as wint_t {
+            break;
+        }
+    }
+    if read == 0 {
+        return Ptr::null();
+    }
+    env.mem.write(ws + read, 0);
+    ws
+}
+
 fn fputs(env: &mut Environment, str: ConstPtr<u8>, stream: MutPtr<FILE>) -> i32 {
     // errno is cleared at entry; posix_io (and explicit error paths)
     // set the real errno when an operation fails.
@@ -616,6 +924,17 @@ fn fwrite(
     n_items: GuestUSize,
     file_ptr: MutPtr<FILE>,
 ) -> GuestUSize {
+    let res = fwrite_inner(env, buffer, item_size, n_items, file_ptr);
+    sync_stream(env, file_ptr);
+    res
+}
+fn fwrite_inner(
+    env: &mut Environment,
+    buffer: ConstVoidPtr,
+    item_size: GuestUSize,
+    n_items: GuestUSize,
+    file_ptr: MutPtr<FILE>,
+) -> GuestUSize {
     // errno is cleared at entry; posix_io (and explicit error paths)
     // set the real errno when an operation fails.
     set_errno(env, 0);
@@ -624,7 +943,7 @@ fn fwrite(
         return 0;
     }
 
-    let FILE { fd } = env.mem.read(file_ptr);
+    let fd = stream_fd(&env.mem, file_ptr);
 
     let total_size = match item_size.checked_mul(n_items) {
         Some(total_size) => total_size,
@@ -639,7 +958,10 @@ fn fwrite(
 
     match posix_io::write(env, fd, buffer, total_size) {
         -1 => {
-            env.libc_state.stdio.get_file_host_obj_mut(&mut env.mem, file_ptr).error = true;
+            env.libc_state
+                .stdio
+                .get_file_host_obj_mut(&mut env.mem, file_ptr)
+                .error = true;
             0
         }
         bytes_written => bytes_written as GuestUSize / item_size,
@@ -653,11 +975,16 @@ fn fseek(env: &mut Environment, file_ptr: MutPtr<FILE>, offset: i32, whence: i32
     fseeko(env, file_ptr, offset.into(), whence)
 }
 fn fseeko(env: &mut Environment, file_ptr: MutPtr<FILE>, offset: off_t, whence: i32) -> i32 {
+    let res = fseeko_inner(env, file_ptr, offset, whence);
+    sync_stream(env, file_ptr);
+    res
+}
+fn fseeko_inner(env: &mut Environment, file_ptr: MutPtr<FILE>, offset: off_t, whence: i32) -> i32 {
     // errno is cleared at entry; posix_io (and explicit error paths)
     // set the real errno when an operation fails.
     set_errno(env, 0);
 
-    let FILE { fd } = env.mem.read(file_ptr);
+    let fd = stream_fd(&env.mem, file_ptr);
 
     if ![SEEK_SET, SEEK_CUR, SEEK_END].contains(&whence) {
         log!("fseeko: invalid whence {}, returning -1", whence);
@@ -694,7 +1021,7 @@ fn ftello(env: &mut Environment, file_ptr: MutPtr<FILE>) -> off_t {
     // set the real errno when an operation fails.
     set_errno(env, 0);
 
-    let FILE { fd } = env.mem.read(file_ptr);
+    let fd = stream_fd(&env.mem, file_ptr);
     posix_io::lseek(env, fd, 0, posix_io::SEEK_CUR)
 }
 
@@ -722,14 +1049,16 @@ fn fclose(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
         return EOF;
     }
 
-    // This is needed in order to force lazy instantiation
-    // of stdin-like host object.
-    _ = env
-        .libc_state
-        .stdio
-        .get_file_host_obj_mut(&mut env.mem, file_ptr);
+    // Closing a stream twice is an error, and must not close the descriptor
+    // again: it can belong to another file by now.
+    // https://github.com/apple-oss-distributions/Libc/blob/Libc-763.13/stdio/FreeBSD/fclose.c
+    if stream_flags(&env.mem, file_ptr) == 0 {
+        log_dbg!("fclose({:?}): the stream is not open", file_ptr);
+        set_errno(env, EBADF);
+        return EOF;
+    }
 
-    let FILE { fd } = env.mem.read(file_ptr);
+    let fd = stream_fd(&env.mem, file_ptr);
     if matches!(fd, STDIN_FILENO | STDOUT_FILENO | STDERR_FILENO) {
         log!(
             "Warning! fclose({:?}) is called for standard descriptor {}.",
@@ -738,23 +1067,9 @@ fn fclose(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
         );
     }
 
-    // Честное поведение C-рантайма: защита от double-close или закрытия
-    // невалидного потока.
-    // Если игра вызывает fclose два раза для одного адреса, не крашим эмулятор
-    // assert-ом,
-    // а легально возвращаем EOF (ошибку), как и делают реальные ОС.
-    if State::get_mut(env).file_streams.remove(&file_ptr).is_none() {
-        log!(
-            "Warning: fclose called on unknown or already closed stream {:?}",
-            file_ptr
-        );
-        // Matches close(2) on a descriptor that is no longer open.
-        set_errno(env, EBADF);
-        return EOF;
-    }
     crate::audio::music_bypass::unregister_music_file(file_ptr.to_bits());
 
-    env.mem.free(file_ptr.cast());
+    release_stream(env, file_ptr);
 
     let close_result = match posix_io::close(env, fd) {
         0 => 0,
@@ -791,11 +1106,16 @@ fn ferror(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
 }
 
 fn fsetpos(env: &mut Environment, file_ptr: MutPtr<FILE>, pos: ConstPtr<fpos_t>) -> i32 {
+    let res = fsetpos_inner(env, file_ptr, pos);
+    sync_stream(env, file_ptr);
+    res
+}
+fn fsetpos_inner(env: &mut Environment, file_ptr: MutPtr<FILE>, pos: ConstPtr<fpos_t>) -> i32 {
     // errno is cleared at entry; posix_io (and explicit error paths)
     // set the real errno when an operation fails.
     set_errno(env, 0);
 
-    let FILE { fd } = env.mem.read(file_ptr);
+    let fd = stream_fd(&env.mem, file_ptr);
 
     let res = posix_io::lseek(env, fd, env.mem.read(pos), SEEK_SET);
     if res == -1 {
@@ -817,7 +1137,7 @@ fn fgetpos(env: &mut Environment, file_ptr: MutPtr<FILE>, pos: MutPtr<fpos_t>) -
     // set the real errno when an operation fails.
     set_errno(env, 0);
 
-    let FILE { fd } = env.mem.read(file_ptr);
+    let fd = stream_fd(&env.mem, file_ptr);
 
     let res = posix_io::lseek(env, fd, 0, posix_io::SEEK_CUR);
     if res == -1 {
@@ -832,7 +1152,7 @@ fn feof(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
     // set the real errno when an operation fails.
     set_errno(env, 0);
 
-    let FILE { fd } = env.mem.read(file_ptr);
+    let fd = stream_fd(&env.mem, file_ptr);
     posix_io::eof(env, fd)
 }
 
@@ -846,8 +1166,9 @@ fn clearerr(env: &mut Environment, file_ptr: MutPtr<FILE>) {
         .get_file_host_obj_mut(&mut env.mem, file_ptr)
         .error = false;
 
-    let FILE { fd } = env.mem.read(file_ptr);
-    posix_io::clearerr(env, fd)
+    let fd = stream_fd(&env.mem, file_ptr);
+    posix_io::clearerr(env, fd);
+    sync_stream(env, file_ptr);
 }
 
 fn fflush(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
@@ -855,7 +1176,7 @@ fn fflush(env: &mut Environment, file_ptr: MutPtr<FILE>) -> i32 {
     // set the real errno when an operation fails.
     set_errno(env, 0);
 
-    let FILE { fd } = env.mem.read(file_ptr);
+    let fd = stream_fd(&env.mem, file_ptr);
     posix_io::fflush(env, fd)
 }
 
@@ -931,7 +1252,10 @@ fn remove(env: &mut Environment, path: ConstPtr<u8>) -> i32 {
 // argument requests storage reused on the next call.
 fn tmpnam(env: &mut Environment, buffer: MutPtr<u8>) -> MutPtr<u8> {
     let dst = if buffer.is_null() {
-        *env.libc_state.stdio.tmpnam_buffer.get_or_insert_with(|| env.mem.alloc(1024).cast())
+        *env.libc_state
+            .stdio
+            .tmpnam_buffer
+            .get_or_insert_with(|| env.mem.alloc(1024).cast())
     } else {
         buffer
     };
@@ -941,7 +1265,9 @@ fn tmpnam(env: &mut Environment, buffer: MutPtr<u8>) -> MutPtr<u8> {
         let name = format!("/tmp/tmp.{:016x}", *counter);
         if !env.fs.exists(GuestPath::new(&name)) {
             let len = name.len() as GuestUSize;
-            env.mem.bytes_at_mut(dst, len).copy_from_slice(name.as_bytes());
+            env.mem
+                .bytes_at_mut(dst, len)
+                .copy_from_slice(name.as_bytes());
             env.mem.write(dst + len, 0);
             return dst;
         }
@@ -1006,7 +1332,7 @@ fn setvbuf(
 // POSIX-specific functions
 
 fn fileno(env: &mut Environment, file_ptr: MutPtr<FILE>) -> posix_io::FileDescriptor {
-    let FILE { fd } = env.mem.read(file_ptr);
+    let fd = stream_fd(&env.mem, file_ptr);
     fd
 }
 
@@ -1038,18 +1364,11 @@ fn ftrylockfile(_env: &mut Environment, _file_ptr: MutPtr<FILE>) -> i32 {
     0 // success
 }
 
-/// Size of Darwin's `__sFILE` struct on 32-bit ARM (88 bytes).
-/// Apps compiled against the real SDK use `___sF` as an array of 3 such
-/// structs, indexed by file descriptor number: `&___sF[0]` = stdin,
-/// `&___sF[1]` = stdout, `&___sF[2]` = stderr. We must match this stride
-/// even though our internal FILE only uses the first 4 bytes (the fd field).
-const DARWIN_SFILE_SIZE: u32 = 88;
-
 pub const CONSTANTS: ConstantExports = &[
     (
         "___stdinp",
         HostConstant::Custom(|env| -> ConstVoidPtr {
-            let ptr = env.mem.alloc_and_write(FILE { fd: STDIN_FILENO });
+            let ptr = env.mem.alloc_and_write(FILE::new(STDIN_FILENO, __SRD));
             // Note: Host object would be created lazily
             env.mem.alloc_and_write(ptr).cast().cast_const()
         }),
@@ -1057,7 +1376,7 @@ pub const CONSTANTS: ConstantExports = &[
     (
         "___stdoutp",
         HostConstant::Custom(|env| -> ConstVoidPtr {
-            let ptr = env.mem.alloc_and_write(FILE { fd: STDOUT_FILENO });
+            let ptr = env.mem.alloc_and_write(FILE::new(STDOUT_FILENO, __SWR));
             // Note: Host object would be created lazily
             env.mem.alloc_and_write(ptr).cast().cast_const()
         }),
@@ -1065,7 +1384,7 @@ pub const CONSTANTS: ConstantExports = &[
     (
         "___stderrp",
         HostConstant::Custom(|env| -> ConstVoidPtr {
-            let ptr = env.mem.alloc_and_write(FILE { fd: STDERR_FILENO });
+            let ptr = env.mem.alloc_and_write(FILE::new(STDERR_FILENO, __SWR));
             // Note: Host object would be created lazily
             env.mem.alloc_and_write(ptr).cast().cast_const()
         }),
@@ -1078,24 +1397,10 @@ pub const CONSTANTS: ConstantExports = &[
     (
         "___sF",
         HostConstant::Custom(|env| -> ConstVoidPtr {
-            // Allocate a contiguous block of 3 * 88 bytes (zero-filled).
-            let total_size = DARWIN_SFILE_SIZE * 3;
-            let base: MutPtr<u8> = env.mem.alloc(total_size).cast();
-            // Zero the entire block first
-            for i in 0..total_size {
-                env.mem.write((base + i).cast::<u8>(), 0u8);
-            }
-            // Write the fd field at the start of each __sFILE slot.
-            // Offset 0 of each struct is `_p` (char*) on real Darwin,
-            // but since our FILE only needs the fd and apps using ___sF
-            // typically pass the pointer to fprintf/fscanf which reads
-            // our FILE.fd, we place fd at offset 0.
-            let stdin_ptr: MutPtr<i32> = base.cast();
-            env.mem.write(stdin_ptr, STDIN_FILENO);
-            let stdout_ptr: MutPtr<i32> = Ptr::from_bits(base.to_bits() + DARWIN_SFILE_SIZE);
-            env.mem.write(stdout_ptr, STDOUT_FILENO);
-            let stderr_ptr: MutPtr<i32> = Ptr::from_bits(base.to_bits() + DARWIN_SFILE_SIZE * 2);
-            env.mem.write(stderr_ptr, STDERR_FILENO);
+            let base: MutPtr<FILE> = env.mem.alloc(guest_size_of::<FILE>() * 3).cast();
+            env.mem.write(base, FILE::new(STDIN_FILENO, __SRD));
+            env.mem.write(base + 1, FILE::new(STDOUT_FILENO, __SWR));
+            env.mem.write(base + 2, FILE::new(STDERR_FILENO, __SWR));
             base.cast_const().cast()
         }),
     ),
@@ -1113,8 +1418,13 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(getline(_, _, _)),
     export_c_func!(__swbuf(_, _)),
     export_c_func!(getc(_)),
+    export_c_func!(getchar()),
     export_c_func!(ungetc(_, _)),
     export_c_func!(fgets(_, _, _)),
+    export_c_func!(getwc(_)),
+    export_c_func!(fgetwc(_)),
+    export_c_func!(ungetwc(_, _)),
+    export_c_func!(fgetws(_, _, _)),
     export_c_func!(fputs(_, _)),
     export_c_func!(fputc(_, _)),
     export_c_func!(putc(_, _)),
@@ -1155,3 +1465,33 @@ pub const FUNCTIONS: FunctionExports = &[
         &(fgetc as fn(&mut crate::Environment, MutPtr<FILE>) -> i32),
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The offsets are part of the ABI: Apple's stdio.h macros access them.
+    // https://github.com/apple-oss-distributions/Libc/blob/main/include/_stdio.h
+    #[test]
+    fn file_struct_has_darwin_layout() {
+        assert_eq!(guest_size_of::<FILE>(), 88);
+        assert_eq!(std::mem::offset_of!(FILE, _p), 0);
+        assert_eq!(FILE_R_OFFSET, 4);
+        assert_eq!(FILE_W_OFFSET, 8);
+        assert_eq!(FILE_FLAGS_OFFSET, 12);
+        assert_eq!(FILE_FD_OFFSET, 14);
+        assert_eq!(std::mem::offset_of!(FILE, _lbfsize), 24);
+        assert_eq!(std::mem::offset_of!(FILE, _ub_base), 48);
+        assert_eq!(std::mem::offset_of!(FILE, _offset), 80);
+    }
+
+    #[test]
+    fn stream_flags_follow_the_open_mode() {
+        assert_eq!(FILE::flags_for_open_flags(O_RDONLY), __SRD);
+        assert_eq!(
+            FILE::flags_for_open_flags(O_WRONLY | O_CREAT | O_TRUNC),
+            __SWR
+        );
+        assert_eq!(FILE::flags_for_open_flags(O_RDWR | O_CREAT), __SRW);
+    }
+}

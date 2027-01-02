@@ -218,6 +218,54 @@ fn days_in_month(year: i32, month: i32) -> i32 {
     }
 }
 
+/// How many whole `smaller` units lie between the start of the `bigger` unit
+/// that a time is in and that time. This follows Apple's
+/// `__CFCalendarGetOrdinalityOfUnit3`:
+/// <https://github.com/swiftlang/swift-corelibs-foundation/blob/main/Sources/CoreFoundation/CFCalendar.c>
+fn units_before(
+    date: &CFGregorianDate,
+    time_interval: NSTimeInterval,
+    smaller: NSCalendarUnit,
+    bigger: NSCalendarUnit,
+) -> Option<i64> {
+    /// Start of the era that `-[NSDate distantPast]` is in, 1 January 1.
+    const ERA_START: NSTimeInterval = -63114076800.0;
+
+    let months = i64::from(date.month) - 1;
+    let within = |unit, per_unit: i64, value: i64| {
+        if bigger == unit {
+            Some(value)
+        } else {
+            Some(units_before(date, time_interval, unit, bigger)? * per_unit + value)
+        }
+    };
+    match (smaller, bigger) {
+        (NSYearCalendarUnit, NSEraCalendarUnit) => Some(i64::from(date.year) - 1),
+        (NSMonthCalendarUnit, NSEraCalendarUnit) => Some((i64::from(date.year) - 1) * 12 + months),
+        (NSMonthCalendarUnit, NSYearCalendarUnit) => Some(months),
+        (NSDayCalendarUnit, NSEraCalendarUnit) => {
+            Some(((time_interval - ERA_START) / 86400.0).floor() as i64)
+        }
+        (NSDayCalendarUnit, NSYearCalendarUnit) => {
+            let full_months: i32 = (1..i32::from(date.month))
+                .map(|month| days_in_month(date.year, month))
+                .sum();
+            Some(i64::from(full_months) + i64::from(date.day) - 1)
+        }
+        (NSDayCalendarUnit, NSMonthCalendarUnit) => Some(i64::from(date.day) - 1),
+        (NSHourCalendarUnit, _) => {
+            within(NSDayCalendarUnit, 24, date.hours.into())
+        }
+        (NSMinuteCalendarUnit, _) => {
+            within(NSHourCalendarUnit, 60, date.minutes.into())
+        }
+        (NSSecondCalendarUnit, _) => {
+            within(NSMinuteCalendarUnit, 60, date.seconds as i64)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct NSCalendarHostObject {
     calendar_identifier: id,
@@ -330,42 +378,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     autorelease(env, components)
 }
 
-// `- (NSUInteger)ordinalityOfUnit:(NSCalendarUnit)smaller
-//                          inUnit:(NSCalendarUnit)larger
-//                         forDate:(NSDate *)date;`
-//
-// Per Apple's
-// [NSCalendar Reference](https://developer.apple.com/documentation/foundation/nscalendar/1415804-ordinalityofunit):
-// "Returns the ordinal number of the smaller unit within the larger one, such
-// as the day of the year or the hour of the day." Counting starts at 1 and
-// returns NSNotFound when the two units are not nested. Blockheads calls this
-// while generating a world; a missing selector previously gave it 0.
-- (NSUInteger)ordinalityOfUnit:(NSCalendarUnit)smaller_unit
-                        inUnit:(NSCalendarUnit)larger_unit
-                       forDate:(id)date {
+// "Returns, for a given absolute time, the ordinal number of a smaller calendar
+// unit (such as a day) within a specified larger calendar unit (such as a
+// week)." Apps compare the day in the era to count the days between two dates.
+// https://developer.apple.com/documentation/foundation/nscalendar/ordinality(of:in:for:)
+- (NSUInteger)ordinalityOfUnit:(NSCalendarUnit)smaller
+                        inUnit:(NSCalendarUnit)bigger
+                       forDate:(id)date { // NSDate *
     if date == nil {
         return NSNotFound as NSUInteger;
     }
     let time_interval: NSTimeInterval = msg![env; date timeIntervalSinceReferenceDate];
     let greg_date = CFAbsoluteTimeGetGregorianDate(env, time_interval, nil);
-    let mut day_of_year = greg_date.day as NSUInteger;
-    for month in 1..greg_date.month as i32 {
-        day_of_year += days_in_month(greg_date.year, month) as NSUInteger;
-    }
-    match (smaller_unit, larger_unit) {
-        (NSDayCalendarUnit, NSYearCalendarUnit) => day_of_year,
-        (NSMonthCalendarUnit, NSYearCalendarUnit) => greg_date.month as NSUInteger,
-        (NSDayCalendarUnit, NSMonthCalendarUnit) => greg_date.day as NSUInteger,
-        (NSHourCalendarUnit, NSDayCalendarUnit) => (greg_date.hours as NSUInteger) + 1,
-        (NSMinuteCalendarUnit, NSHourCalendarUnit) => (greg_date.minutes as NSUInteger) + 1,
-        (NSSecondCalendarUnit, NSMinuteCalendarUnit) => (greg_date.seconds as NSUInteger) + 1,
-        (NSWeekdayCalendarUnit, NSMonthCalendarUnit) => (greg_date.day as NSUInteger - 1) / 7 + 1,
-        (NSWeekdayCalendarUnit, NSYearCalendarUnit) => (day_of_year - 1) / 7 + 1,
-        (NSWeekCalendarUnit, NSYearCalendarUnit) => (day_of_year - 1) / 7 + 1,
-        _ => NSNotFound as NSUInteger,
-    }
+    units_before(&greg_date, time_interval, smaller, bigger)
+        .and_then(|units| NSInteger::try_from(units + 1).ok())
+        .unwrap_or(NSNotFound) as NSUInteger
 }
-
 // `- (NSDateComponents *)components:(NSCalendarUnit)unitFlags
 //                          fromDate:(NSDate *)startDate
 //                            toDate:(NSDate *)endDate
@@ -642,4 +670,34 @@ fn test_gregorian_weekday_from_time_interval() {
     do_test("2001-01-07 23:59:59", 86400.0 * 6.0 + 86399.0, 1);
     // Feb 9 2026 — Monday (9170 days after epoch)
     do_test("2026-02-09", 86400.0 * 9170.0, 2);
+}
+
+#[cfg(test)]
+#[test]
+fn ordinality_counts_from_one_within_the_bigger_unit() {
+    // 1 March 2004, 13:05:09
+    let date = CFGregorianDate {
+        year: 2004,
+        month: 3,
+        day: 1,
+        hours: 13,
+        minutes: 5,
+        seconds: 9.0,
+    };
+    let days: i64 = 3 * 365 + 31 + 29;
+    let time = days as f64 * 86400.0 + 13.0 * 3600.0 + 5.0 * 60.0 + 9.0;
+    let ordinal = |smaller, bigger| units_before(&date, time, smaller, bigger).map(|n| n + 1);
+
+    // 1 January 2001 is the start of Apple's reference time, which is
+    // 63114076800 seconds, or 730487 days, after the start of the era.
+    assert_eq!(ordinal(NSDayCalendarUnit, NSEraCalendarUnit), Some(730487 + days + 1));
+    assert_eq!(ordinal(NSDayCalendarUnit, NSYearCalendarUnit), Some(61));
+    assert_eq!(ordinal(NSDayCalendarUnit, NSMonthCalendarUnit), Some(1));
+    assert_eq!(ordinal(NSMonthCalendarUnit, NSYearCalendarUnit), Some(3));
+    assert_eq!(ordinal(NSYearCalendarUnit, NSEraCalendarUnit), Some(2004));
+    assert_eq!(ordinal(NSHourCalendarUnit, NSDayCalendarUnit), Some(14));
+    assert_eq!(ordinal(NSHourCalendarUnit, NSYearCalendarUnit), Some(60 * 24 + 14));
+    assert_eq!(ordinal(NSMinuteCalendarUnit, NSDayCalendarUnit), Some(13 * 60 + 6));
+    // A bigger unit does not lie within a smaller one.
+    assert_eq!(ordinal(NSYearCalendarUnit, NSDayCalendarUnit), None);
 }

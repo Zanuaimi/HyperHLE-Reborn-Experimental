@@ -93,7 +93,12 @@ pub const nil: id = Ptr::null();
 
 pub(super) struct HostObjectEntry {
     host_object: Box<dyn AnyHostObject>,
+    /// [None] for immortal objects and for objects being deallocated.
     refcount: Option<NonZeroU32>,
+    /// The last reference is gone, `dealloc` is running.
+    deallocating: bool,
+    /// The C++ destructors of the instance variables have run.
+    destructed: bool,
 }
 
 pub trait HostObject: Any + 'static {
@@ -174,9 +179,56 @@ impl super::ObjC {
             HostObjectEntry {
                 host_object,
                 refcount,
+                deallocating: false,
+                destructed: false,
             },
         );
+        if self.has_cxx_constructor(isa) {
+            self.unconstructed.push(ptr);
+        }
         ptr
+    }
+
+    /// Whether instances have C++ instance variables with a constructor.
+    fn has_cxx_constructor(&mut self, isa: Class) -> bool {
+        if let Some(&known) = self.cxx_constructors.get(&isa) {
+            return known;
+        }
+        let Some(selector) = self.lookup_selector(".cxx_construct") else {
+            return false;
+        };
+        let mut class = isa;
+        let mut found = false;
+        while !found && class != nil {
+            let Some(host) = self
+                .get_host_object(class)
+                .and_then(|host| host.as_any().downcast_ref::<super::ClassHostObject>())
+            else {
+                break;
+            };
+            found = host.methods.contains_key(&selector);
+            class = host.superclass;
+        }
+        self.cxx_constructors.insert(isa, found);
+        found
+    }
+
+    /// Marks an object as constructed, if its constructors have yet to run.
+    pub(crate) fn start_construction(&mut self, object: id) -> bool {
+        match self.unconstructed.iter().position(|&other| other == object) {
+            Some(index) => {
+                self.unconstructed.swap_remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Marks an object as destructed, if its destructors have yet to run.
+    pub(crate) fn start_destruction(&mut self, object: id) -> bool {
+        self.objects
+            .get_mut(&object)
+            .is_some_and(|entry| !std::mem::replace(&mut entry.destructed, true))
     }
 
     pub fn alloc_object(
@@ -243,6 +295,8 @@ impl super::ObjC {
             HostObjectEntry {
                 host_object,
                 refcount: None,
+                deallocating: false,
+                destructed: false,
             },
         );
     }
@@ -387,6 +441,14 @@ impl super::ObjC {
         }
     }
 
+    /// Whether `object`'s last reference is gone, so that it can no longer be
+    /// retained and must not be handed out through weak references.
+    pub(super) fn is_deallocating(&self, object: id) -> bool {
+        self.objects
+            .get(&object)
+            .is_some_and(|entry| entry.deallocating)
+    }
+
     #[must_use]
     pub fn decrement_refcount(&mut self, object: id) -> bool {
         if object == nil {
@@ -396,6 +458,7 @@ impl super::ObjC {
             if let Some(refcount) = entry.refcount.as_mut() {
                 if refcount.get() == 1 {
                     entry.refcount = None;
+                    entry.deallocating = true;
                     return true;
                 } else {
                     *refcount = NonZeroU32::new(refcount.get() - 1).unwrap();
@@ -403,6 +466,19 @@ impl super::ObjC {
             }
         }
         false
+    }
+
+    /// Call when `-dealloc` has returned. Classes that recycle their objects
+    /// don't call `[super dealloc]`. The object then has one reference again:
+    /// the runtime stores the number of additional ones, which is still zero.
+    /// https://github.com/apple-oss-distributions/objc4/blob/objc4-437.1/runtime/NSObject.mm
+    pub fn revive(&mut self, object: id) {
+        if let Some(entry) = self.objects.get_mut(&object) {
+            if entry.deallocating {
+                entry.deallocating = false;
+                entry.refcount = NonZeroU32::new(1);
+            }
+        }
     }
 
     /// Look up the instance size (in bytes, including the `isa` pointer) for
@@ -455,6 +531,8 @@ impl super::ObjC {
             HostObjectEntry {
                 host_object: Box::new(TrivialHostObject),
                 refcount: Some(NonZeroU32::new(1).unwrap()),
+                deallocating: false,
+                destructed: false,
             },
         );
         new_object
@@ -471,6 +549,7 @@ impl super::ObjC {
         // `nil`. This must happen before we drop the host object,
         // because the writeback uses guest memory only.
         self.zero_weak_references_for(object, mem);
+        self.start_construction(object);
 
         if let Some(entry) = self.objects.remove(&object) {
             std::mem::drop(entry.host_object);
@@ -556,6 +635,7 @@ mod allocation_tests {
             properties: Default::default(),
             protocols: Default::default(),
             is_from_bin: true,
+            is_inert: false,
             is_constructing: false,
             is_dynamic: false,
             dynamic_allocations: Default::default(),

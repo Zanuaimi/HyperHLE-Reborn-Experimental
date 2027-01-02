@@ -27,6 +27,7 @@
 #[macro_use]
 mod log;
 mod abi;
+mod achievements;
 mod android_jni;
 mod android_media;
 mod android_web_view;
@@ -236,8 +237,8 @@ fn take_host_exit_request() -> bool {
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "C" fn SDL_main(
-    _argc: std::ffi::c_int,
-    _argv: *const *const std::ffi::c_char,
+    argc: std::ffi::c_int,
+    argv: *const *const std::ffi::c_char,
 ) -> std::ffi::c_int {
     // Rust's default panic handler prints to stderr, but on Android that just
     // gets discarded, so we set a custom hook to make debugging easier.
@@ -255,8 +256,16 @@ pub extern "C" fn SDL_main(
             echo_no_panic!("Panic: {}", payload);
         }
     }));
-    // Empty args: brings up app picker.
-    match main([String::new()].into_iter()) {
+    // There are arguments if this was started with a shortcut to an app. See
+    // `getArguments()` in MainActivity.java. Otherwise, this brings up the app
+    // picker.
+    // SAFETY: SDL passes valid strings.
+    let arguments = (1..argc as usize).map(|i| unsafe {
+        let argument = std::ffi::CStr::from_ptr(*argv.add(i));
+        argument.to_string_lossy().into_owned()
+    });
+    let arguments: Vec<String> = [String::new()].into_iter().chain(arguments).collect();
+    match main(arguments.into_iter()) {
         Ok(termination) => {
             let code = termination.map_or(0, |result| result.exit_code());
             echo!("HyperHLE finished with status {code}");
@@ -283,6 +292,11 @@ Special options:
 
     --info
         Print basic information about the app bundle without running the app.
+
+    --app-picker-settings
+        Run the app at PATH like the app picker would, with the settings that
+        were made there. Shortcuts use this. If the app no longer exists, the
+        app picker is displayed.
 ";
 /// Run a guest session, keeping its termination separate from emulator errors.
 /// `None` denotes a host-only operation or a return without guest termination.
@@ -377,7 +391,7 @@ fn run_session<T: Iterator<Item = String>>(
         if branding().is_empty() { "" } else { " " },
         VERSION,
     );
-    if GITHUB_RUN_ID.is_some() && !branding().is_empty() {
+    if GITHUB_RUN_ID.is_some() {
         echo!(
             "Built from branch {:?} of {:?} by GitHub Actions workflow run {}/{}/actions/runs/{}.",
             GITHUB_REF_NAME.unwrap(),
@@ -400,6 +414,7 @@ fn run_session<T: Iterator<Item = String>>(
 
     let mut bundle_path: Option<PathBuf> = None;
     let mut just_info = false;
+    let mut use_picker_settings = false;
     let mut option_args = Vec::new();
     // Global picker settings are defaults, not explicit command-line arguments.
     let mut picker_option_args = Vec::new();
@@ -416,6 +431,8 @@ fn run_session<T: Iterator<Item = String>>(
             return Ok(None);
         } else if arg == "--info" {
             just_info = true;
+        } else if arg == "--app-picker-settings" {
+            use_picker_settings = true;
         // Parse an option and store a backup in option_args so that we can
         // reapply them after file options are loaded. This ensures that
         // command line options take precedence over file options.
@@ -428,6 +445,16 @@ fn run_session<T: Iterator<Item = String>>(
             echo!("{}", options::OPTIONS_HELP);
             return Err(format!("Unexpected argument: {arg:?}"));
         }
+    }
+
+    if use_picker_settings {
+        bundle_path = bundle_path.filter(|path| {
+            let exists = path.exists();
+            if !exists {
+                echo!("{} no longer exists.", path.display());
+            }
+            exists
+        });
     }
 
     // Reset debug logging on every invocation, including a return to the picker.
@@ -443,6 +470,10 @@ fn run_session<T: Iterator<Item = String>>(
     }
 
     let bundle_path = if let Some(bundle_path) = bundle_path {
+        if use_picker_settings {
+            picker_option_args =
+                environment::app_picker::options_for_shortcut(&options, &bundle_path);
+        }
         bundle_path
     } else {
         let mut options = options::Options::default();
@@ -542,18 +573,6 @@ fn run_session<T: Iterator<Item = String>>(
         }
     }
     // ULTRAHLE_POTATO_LANDSCAPE_END
-
-    // Mutant Fridge: its options profile reports landscape UIScreen bounds; this
-    // also forces the 480x320 Cocos viewport used by the game on a real device.
-    if app_id == "com.turner.mfm" {
-        log!("Applying Mutant Fridge landscape screen and Cocos compatibility profile.");
-        options.landscape_uiscreen_bounds = Some(true);
-        unsafe {
-            std::env::set_var("TOUCHHLE_FORCE_LANDSCAPE_VIEWPORT", "1");
-            std::env::set_var("TOUCHHLE_COCOS_TOUCH_REMAP", "1");
-            std::env::set_var("TOUCHHLE_COCOS_TOUCH_MODE", "identity");
-        }
-    }
 
     let minimum_os_version = bundle.minimum_os_version();
     let required_device_capabilities = bundle.required_device_capabilities();
@@ -722,10 +741,11 @@ fn run_session<T: Iterator<Item = String>>(
         crate::log::start_log_filter(options.log_filter);
     }
     log!(
-        "Effective compatibility options for {}: dladdr={}, rotation_fix={}, fix_movie_player={}, skip_movie_player={}, fix_text={}, force_composition={}, no_gles3={}, legacy_gles_buffers={}",
+        "Effective compatibility options for {}: dladdr={}, rotation_fix={}, fix_movie_player={}, skip_movie_player={}, fix_text={}, force_composition={}, no_gles3={}, legacy_gles_buffers={}, landscape_uiscreen_bounds={}, present_rotate={:?}",
         app_id, options.dladdr, options.rotation_fix, options.fix_movie_player,
         options.skip_movie_player, options.fix_text, options.force_composition,
-        options.no_gles3, options.legacy_gles_buffers
+        options.no_gles3, options.legacy_gles_buffers,
+        options.landscape_uiscreen_bounds_enabled(), options.present_rotate
     );
     // Some options update `TOUCHHLE_*` environment flags, and the app picker
     // may have cached them before these options were applied. Refresh caches so

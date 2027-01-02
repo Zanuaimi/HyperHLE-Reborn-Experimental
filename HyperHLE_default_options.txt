@@ -92,6 +92,9 @@ com.gameloft.Earthworm: --landscape-left --dpad-to-touch=30,194,80,84 --button-t
 
 # TV Show King
 com.gameloft.TVSK: --landscape-right
+# UNO compares the version of iOS as text, so to it 10.0 is older than 3.0 and
+# it asks to update the firmware.
+com.gameloft.uno: --ios-version=3.1.3
 
 # CSI: Miami
 com.gameloft.csimiami: --landscape-left
@@ -101,6 +104,9 @@ com.mlb.mlb2009: --landscape-left
 
 # Wave Blazer
 com.polarbit.waveblazer: --landscape-left
+
+# Raging Thunder 2 draws its landscape picture sideways without telling iPhone OS
+com.polarbit.Raging: --landscape-left
 
 # Command & Conquer: Red Alert
 com.ea.candcra.row: --landscape-left
@@ -316,129 +322,3 @@ com.turner.mfm: --landscape-right --landscape-uiscreen-bounds
 # occupying only a small part of the display.
 com.gameloft.gangstar3: --landscape-uiscreen-bounds
 
-# Minion Jump / Kingdom Prince
-com.apprisetec9.minionjump: --device-family=ipad --landscape-right --force-composition
-com.risinghighapps.kingdomprincepro: --device-family=ipad --landscape-right --force-composition
-at.source.veggie1: --device-family=iphone --landscape-right --force-composition
-at.source.tomzom: --device-family=iphone --force-composition
-at.source.potpan: --device-family=iphone --landscape-right --force-composition
-at.source.potato3D: --device-family=iphone --landscape-right --force-composition
-com.tayasui.mrpoofree: --device-family=iphone --landscape-right --fullscreen --force-composition
-
-# Scarface
-# The game runs in landscape-right and writes to its own bundle (osres.sok,
-# tricky.sok, console_startup.txt).  Copy-on-Write in fs.rs handles the
-# writes; --landscape-right fixes the orientation; --force-composition
-# prevents render artefacts on Adreno drivers.
-com.go.starwave.scarface: --landscape-right --force-composition
-
-# Hack, Slash, Loot (iPad)
-# Landscape iPad title; its first menu is rendered by the fixed-function GLES 1.1 path.
-com.DavidWilliamson.HackSlashLootiPad: --landscape-left --device-family=ipad --gles1=gles1_on_gl2
-
-# Overkill 2
-# This IPA only ships ipad_* atlases (ipad_persistentTex1.xml); in iPhone mode ImageAtlas::loadSparrowFormat
-# cannot find persistentTex1.xml and writes through a NULL Image*.
-com.craneballs.overkill2: --device-family=ipad
-
-# Super Battle Racers / Battle Racers
-# Unity 4.5 uses the GLES 1.1 compatibility path on this build.
-com.gamehivecorp.superbattleracers: --landscape-right --gles1=gles1_on_gl2
-
-# Animal Farm
-# iPad title; keep the legacy orientation and composition path used by its NIB UI.
-com.blackstoneaudio.enhancedaudioplayer.bsa-Animal-Farm: --device-family=ipad --landscape-right --force-composition
-
-# Minecraft: Story Mode
-com.telltalegames.MC100: --device-family=ipad --landscape-left --prefer-gles2-context --landscape-uiscreen-bounds --present-rotate=0 --audio-unit-render-thread
-
-# Deus Ex: The Fall (Unity 4.2 + Mono + Wwise). The spurious-wake breaker (now
-# main-thread-only) times the main thread out of the Wwise/FMOD audio calls that
-# otherwise deadlock whenever the game plays a sound (its .wem audio can't be
-# decoded here); the idle audio workers keep blocking normally so they don't
-# spin or leak. Lets it reach the main menu and first-person gameplay.
-com.squareenix.dxm: --mach-semaphore-spurious-wake=100
-
-# Drive Ahead! / Crash On Wheels requests an ES1 EAGL context but uses the Cocos2d GLES2 shader pipeline.
-com.dodreams.crashonwheels: --landscape-left --prefer-gles2-context --force-composition
-
-# Green Lantern: native 480x320 landscape OpenGL ES 2 profile.
-com.wb.GreenLantern: --landscape-left --prefer-gles2-context
-
-# Where's My Water?: iPhone portrait OpenGL ES 1 profile.
-com.disney.SwampyGame: --device-family=iphone-3gs
-
-# LEGO Ninjago: The Final Battle
-# Uses OpenAL streaming audio; keep its fixed-function landscape profile and
-# force the compatibility texture filter on strict mobile GLES drivers.
-com.lego.ninjago.thefinalbattle: --landscape-left --fix-texture-min-filter
-
-# Grand Theft Auto III (both known bundle identifiers)
-# Use the movie-player and transform-aware iPad rotation fixes.
-com.rockstargames.gta3: --fix-movie-player --rotation-fix
-com.rockstargames.gta3ios: --fix-movie-player --rotation-fix
-
-# The Sims Medieval: draws through an OpenGL ES 2.0 context on a CAEAGLayer
-# that is not the fullscreen layer. Without the iOS direct presenter the frame
-# is composited but never reaches the screen, so the game plays audio over a
-# black screen. The direct presenter costs a readback every frame, so it stays
-# opt-in and is enabled per app here.
-com.ea.simsmedieval.bv: --ios-es2-direct-present
-
-# Wiki for Minecraft (Unity 4.6 uGUI): the UI is laid out in fixed pixels for a
-# Retina screen. On the 320x480 iPhone 3GS every label and icon is twice too
-# big for its row, so the title and text overflow. Emulate a Retina iPhone.
-com.anarchyent.mcwikipaid: --device-family=iphone-4
-
-# Noblemen: 1896: indexes a per-program array of GL_ACTIVE_ATTRIBUTES entries
-# by attribute location, and its deferred light pass sends a texture-coordinate
-# array to location 0 for a program without one. With `position` at 0 the 3D
-# scene stays black. Use locations 0 to N-1 with `position` last.
-com.foursakenmedia.civilwar: --reverse-attrib-locations
-
-# Illusia: draws in landscape but never declares or requests an orientation.
-com.gamevil.illusia: --landscape-left
-
-# Asphalt Xtreme (Gameloft, landscape-only, iOS 6+): the engine builds its
-# full-screen EAGL view from UIScreen.bounds while the view is still detached
-# from the window, and never rebuilds the surface afterwards. With the
-# iOS-accurate portrait UIScreen.bounds that produces a portrait renderbuffer
-# (e.g. 640x960) while the game lays its landscape UI (480x320) out inside it:
-# the right-hand side of every screen is clipped and the presenter then
-# stretches the portrait buffer into the landscape viewport. Reporting
-# landscape UIScreen.bounds makes the app allocate the renderbuffer the size it
-# actually draws for, which is what the rotated window gives it on real iOS.
-# --present-rotate=0 keeps the presenter from rotating the frame again (the app
-# draws in interface orientation), and that combination also tells the window
-# not to autorotate the views, so the app's hit-testing stays in the same
-# 480x320 space it lays its controls out in.
-com.gameloft.asphaltmotorsports: --landscape-uiscreen-bounds --present-rotate=0
-
-# Exploration/Kiloblocks rotates its GL projection and framebuffer touch
-# coordinates itself. Keep its EAGL view in portrait space to avoid applying
-# the root-view rotation a second time.
-com.explorationbase.Exploration: --manual-ui-rotation --rotation-fix
-
-# Earn to Die's Marmalade loader hashes its code to decode its constructor
-# table. Keep linker stubs intact so HLE linking does not change that hash.
-# Readback presents its GL renderbuffer without the blank shared-texture path.
-com.notdoppler.EarntoDie: --preserve-dyld-stubs --present-mode=readback --dladdr
-
-# Shadow Fight: enable dladdr symbol lookup compatibility.
-com.nekki.shadowfight: --dladdr
-
-# Zombie Catchers 1.05 (fi.twomenandadog.zombiecatchers)
-# The bundled PlayHaven/Upsight ad SDK stops the main run loop when its
-# (long-dead) marketing backend can't be reached; on iOS that ends
-# UIApplicationMain and the app quits during launch. Ignore that stop so the
-# request times out and the game continues, and let the launcher-era Vungle
-# SDK recreate its SQLite journal files.
-fi.twomenandadog.zombiecatchers: --ignore-main-runloop-stop --device-family=iphone-4
-
-# GoreBox's iOS port forwards syscall() from its embedded Android libraries.
-local.gorebox.ios6: --linux-arm-syscalls
-
-# Big Time Gangsta: its AdColony/Flurry backends are dead and the SDK calls
-# CFRunLoopStop on the main run loop right after the first frame, which ends
-# UIApplicationMain and looks like a crash on launch.
-com.glu.brawler: --ignore-main-runloop-stop

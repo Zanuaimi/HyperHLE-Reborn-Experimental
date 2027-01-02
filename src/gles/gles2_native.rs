@@ -14,6 +14,7 @@ use super::gles11_raw::types::*;
 use super::gles2_glsl::patch_shadow_samplers_extension;
 use super::gles2_raw as gles2;
 use super::gles30_raw as gles30;
+use super::proc_addresses::ProcAddresses;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -69,6 +70,7 @@ use std::marker::PhantomData;
 pub struct GLES2NativeContext {
     gl_ctx: GLContext,
     is_loaded: bool,
+    proc_addresses: ProcAddresses,
     /// Whether the underlying OpenGL ES 2.0 driver advertises
     /// `GL_IMG_texture_compression_pvrtc`. Apps shipped for iPhone OS use
     /// PVRTC textures pervasively (Apple's recommended compression format),
@@ -104,6 +106,7 @@ impl GLESContext for GLES2NativeContext {
         Ok(Self {
         gl_ctx: window.create_gles2_gl_context()?,
             is_loaded: false,
+            proc_addresses: ProcAddresses::default(),
             pvrtc_native: false,
             pvrtc_native_checked: false,
             texture_lod_ext_supported: false,
@@ -139,15 +142,22 @@ impl GLESContext for GLES2NativeContext {
         unsafe {
             window.make_gl_context_current(&self.gl_ctx);
         }
-        gles2::load_with(|s| window.gl_get_proc_address(s));
-        gles30::RenderbufferStorageMultisample::load_with(|s| window.gl_get_proc_address(s));
-        gles30::BlitFramebuffer::load_with(|s| window.gl_get_proc_address(s));
-        gles30::InvalidateFramebuffer::load_with(|s| window.gl_get_proc_address(s));
-        gles30::InvalidateSubFramebuffer::load_with(|s| window.gl_get_proc_address(s));
+        let mut load = self
+            .proc_addresses
+            .loader(|s| window.gl_get_proc_address(s));
+        gles2::load_with(&mut load);
+        gles30::RenderbufferStorageMultisample::load_with(&mut load);
+        gles30::BlitFramebuffer::load_with(&mut load);
+        gles30::InvalidateFramebuffer::load_with(&mut load);
+        gles30::InvalidateSubFramebuffer::load_with(&mut load);
+        gles30::MapBufferRange::load_with(&mut load);
+        gles30::FlushMappedBufferRange::load_with(&mut load);
+        gles30::UnmapBuffer::load_with(&mut load);
         // Some symbols (e.g. glGetString) are technically also part of ES 1.1
         // and are referenced via gles11:: in the surrounding code; load those
         // too so the existing helpers continue to work.
-        gles11::load_with(|s| window.gl_get_proc_address(s));
+        gles11::load_with(&mut load);
+        drop(load);
         self.is_loaded = true;
         if !self.pvrtc_native_checked {
  let extensions = unsafe { detect_extensions() };
@@ -198,12 +208,17 @@ impl GLESContext for GLES2NativeContext {
             });
         }
         make_current_fn(&self.gl_ctx);
-        gles2::load_with(&mut *loader_fn);
-        gles30::RenderbufferStorageMultisample::load_with(&mut *loader_fn);
-        gles30::BlitFramebuffer::load_with(&mut *loader_fn);
-        gles30::InvalidateFramebuffer::load_with(&mut *loader_fn);
-        gles30::InvalidateSubFramebuffer::load_with(&mut *loader_fn);
-        gles11::load_with(&mut *loader_fn);
+        let mut load = self.proc_addresses.loader(&mut *loader_fn);
+        gles2::load_with(&mut load);
+        gles30::RenderbufferStorageMultisample::load_with(&mut load);
+        gles30::BlitFramebuffer::load_with(&mut load);
+        gles30::InvalidateFramebuffer::load_with(&mut load);
+        gles30::InvalidateSubFramebuffer::load_with(&mut load);
+        gles30::MapBufferRange::load_with(&mut load);
+        gles30::FlushMappedBufferRange::load_with(&mut load);
+        gles30::UnmapBuffer::load_with(&mut load);
+        gles11::load_with(&mut load);
+        drop(load);
         self.is_loaded = true;
         if !self.pvrtc_native_checked {
             let extensions = detect_extensions();
@@ -341,7 +356,9 @@ fn patch_shader_for_native_es2(
         if trimmed.starts_with("#version") && version_line.is_none() {
             version_line = Some(line.to_string());
         } else if trimmed.starts_with("#extension") {
-            if !texture_lod_ext_supported && trimmed.contains("GL_EXT_shader_texture_lod") {
+            if (!texture_lod_ext_supported || is_vertex_shader)
+                && trimmed.contains("GL_EXT_shader_texture_lod")
+            {
                 continue;
             }
             extension_lines.push(line.to_string());
@@ -371,6 +388,16 @@ fn patch_shader_for_native_es2(
         extension_lines.push("#extension GL_OES_texture_3D : enable".to_owned());
     }
 
+    if texture_lod_ext_supported
+        && !is_vertex_shader
+        && uses_texture_lod_calls(&source)
+        && !extension_lines
+            .iter()
+            .any(|line| line.contains("GL_EXT_shader_texture_lod"))
+    {
+        extension_lines.push("#extension GL_EXT_shader_texture_lod : enable".to_owned());
+    }
+
     let mut out = String::with_capacity(source.len() + 64);
     if let Some(v) = &version_line {
         out.push_str(v);
@@ -388,10 +415,47 @@ fn patch_shader_for_native_es2(
         out.push('\n');
     }
 
-    if !texture_lod_ext_supported {
-        out = replace_texture_lod_ext_calls(&out);
+    if is_vertex_shader {
+        // Vertex shaders have the functions without an extension.
+        rename_texture_lod_calls(&out, false)
+    } else if texture_lod_ext_supported {
+        rename_texture_lod_calls(&out, true)
+    } else {
+        replace_texture_lod_ext_calls(&out)
     }
+}
 
+const TEXTURE_LOD_NAMES: &[&str] = &[
+    "texture2DLod",
+    "texture2DProjLod",
+    "textureCubeLod",
+    "texture2DGrad",
+    "textureCubeGrad",
+    "texture2DProjGrad",
+];
+
+/// Adds the suffix `EXT` to the names of texture-LOD functions, or removes it.
+/// In fragment shaders the extension defines them only with that suffix, and
+/// drivers other than PowerVR's insist on it.
+/// <https://registry.khronos.org/OpenGL/extensions/EXT/EXT_shader_texture_lod.txt>
+fn rename_texture_lod_calls(source: &str, add_suffix: bool) -> String {
+    let mut out = String::with_capacity(source.len() + 32);
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut rest = source;
+    while !rest.is_empty() {
+        let end = rest.find(|c| !is_name(c)).unwrap_or(rest.len());
+        let (name, after) = rest.split_at(end);
+        let bare = name.strip_suffix("EXT").unwrap_or(name);
+        if TEXTURE_LOD_NAMES.contains(&bare) {
+            out.push_str(bare);
+            out.push_str(if add_suffix { "EXT" } else { "" });
+        } else {
+            out.push_str(name);
+        }
+        let next = after.find(is_name).unwrap_or(after.len());
+        out.push_str(&after[..next]);
+        rest = &after[next..];
+    }
     out
 }
 
@@ -402,17 +466,10 @@ fn patch_shader_for_native_es2(
 /// `GL_EXT_shader_texture_lod`, but the PowerVR SGX driver of the iPhone OS 3
 /// era accepted the bare names without any `#extension` line, so old games
 /// (Guitar Hero's material shaders, for instance) call them anyway. Any driver
-/// that does not advertise the extension will fail to compile those shaders.
+/// that does not advertise the extension will fail to compile those shaders,
+/// and others need the names with `EXT` and an `#extension` line.
 fn uses_texture_lod_calls(source: &str) -> bool {
-    const NAMES: &[&str] = &[
-        "texture2DLod",
-        "texture2DProjLod",
-        "textureCubeLod",
-        "texture2DGrad",
-        "textureCubeGrad",
-        "texture2DProjGrad",
-    ];
-    NAMES.iter().any(|name| {
+    TEXTURE_LOD_NAMES.iter().any(|name| {
         let mut from = 0;
         while let Some(offset) = source[from..].find(name) {
             let start = from + offset;
@@ -533,8 +590,7 @@ fn replace_texture_lod_ext_calls(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        patch_shader_for_native_es2, shader_has_default_float_precision,
-        uses_texture_lod_calls,
+        patch_shader_for_native_es2, shader_has_default_float_precision, uses_texture_lod_calls,
     };
 
     #[test]
@@ -613,14 +669,22 @@ mod tests {
     }
 
     #[test]
-    fn keeps_lod_calls_when_the_driver_supports_the_extension() {
+    fn enables_the_extension_for_lod_calls_when_the_driver_supports_it() {
+        // Raging Thunder 2's shader on ANGLE
         let src = concat!(
             "#version 100\nprecision highp float;\nuniform sampler2D t;\n",
             "varying vec2 uv;\n",
             "void main() { gl_FragColor = texture2DLod(t, uv, 0.0); }\n",
         );
         let out = patch_shader_for_native_es2(src, true, false, false, true, false);
-        assert!(out.contains("texture2DLod(t, uv, 0.0)"));
+        assert!(out.contains("texture2DLodEXT(t, uv, 0.0)"));
+        assert!(out.starts_with("#version 100\n#extension GL_EXT_shader_texture_lod : enable\n"));
+        // Vertex shaders have the function itself, and not the extension.
+        for source in [src.to_owned(), out] {
+            let vertex = patch_shader_for_native_es2(&source, true, false, false, false, true);
+            assert!(vertex.contains("texture2DLod(t, uv, 0.0)"));
+            assert!(!vertex.contains("#extension"));
+        }
     }
 
     #[test]
@@ -648,14 +712,16 @@ mod tests {
 /// A loader can return a dispatch stub even for an unsupported API. Require
 /// the current context's version/extension as well as the entry points.
 unsafe fn detect_map_buffer_range_support() -> bool {
+    if detect_native_es3() {
+        return gles30::MapBufferRange::is_loaded()
+            && gles30::FlushMappedBufferRange::is_loaded()
+            && gles30::UnmapBuffer::is_loaded();
+    }
     if !gles2::MapBufferRangeEXT::is_loaded()
         || !gles2::FlushMappedBufferRangeEXT::is_loaded()
-        || !gles2::UnmapBufferOES::is_loaded()
+        || !has_oes_mapbuffer()
     {
         return false;
-    }
-    if detect_native_es3() {
-        return true;
     }
     let extensions = gles2::GetString(gles2::EXTENSIONS);
     !extensions.is_null()
@@ -671,6 +737,22 @@ unsafe fn detect_native_es3() -> bool {
         && CStr::from_ptr(version.cast())
             .to_bytes()
             .starts_with(b"OpenGL ES 3.")
+}
+
+/// Whether the driver has `GL_OES_mapbuffer`. Without it, EGL may still give
+/// a function, which doesn't return anything: the address is then garbage.
+/// <https://registry.khronos.org/EGL/sdk/docs/man/html/eglGetProcAddress.xhtml>
+unsafe fn has_oes_mapbuffer() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let extensions = gles2::GetString(gles2::EXTENSIONS);
+        let supported = !extensions.is_null()
+            && CStr::from_ptr(extensions.cast())
+                .to_bytes()
+                .split(|b| b.is_ascii_whitespace())
+                .any(|extension| extension == b"GL_OES_mapbuffer");
+        supported && gles2::MapBufferOES::is_loaded() && gles2::UnmapBufferOES::is_loaded()
+    })
 }
 
 pub struct GLES2Native<'gl_ctx> {
@@ -1407,6 +1489,9 @@ impl GLES for GLES2Native<'_> {
         length: GLsizeiptr,
         access: GLbitfield,
     ) -> *mut GLvoid {
+        if self.native_es3 {
+            return gles30::MapBufferRange(target, offset, length, access);
+        }
         gles2::MapBufferRangeEXT(target, offset, length, access)
     }
     unsafe fn FlushMappedBufferRange(
@@ -1415,13 +1500,19 @@ impl GLES for GLES2Native<'_> {
         offset: GLintptr,
         length: GLsizeiptr,
     ) {
+        if self.native_es3 {
+            return gles30::FlushMappedBufferRange(target, offset, length);
+        }
         gles2::FlushMappedBufferRangeEXT(target, offset, length)
     }
     unsafe fn UnmapBuffer(&mut self, target: GLenum) -> GLboolean {
+        if self.native_es3 {
+            return gles30::UnmapBuffer(target);
+        }
         gles2::UnmapBufferOES(target)
     }
     unsafe fn MapBufferOES(&mut self, target: GLenum, access: GLenum) -> *mut GLvoid {
-        if gles2::MapBufferOES::is_loaded() {
+        if has_oes_mapbuffer() {
             let mapped = gles2::MapBufferOES(target, access);
             if !mapped.is_null() {
                 return mapped;
@@ -1468,7 +1559,7 @@ impl GLES for GLES2Native<'_> {
             );
             return gles2::TRUE;
         }
-        if gles2::UnmapBufferOES::is_loaded() {
+        if has_oes_mapbuffer() {
             gles2::UnmapBufferOES(target)
         } else {
             // Caller will fall back to its own write-through copy.
@@ -1619,8 +1710,7 @@ impl GLES for GLES2Native<'_> {
         // `uses_texture_lod_calls` covers both the EXT-suffixed names and the
         // bare GLSL ES spellings that old PowerVR SGX drivers accepted without
         // an `#extension` line.
-        let needs_lod_patch =
-            !self.texture_lod_ext_supported && uses_texture_lod_calls(&joined);
+        let needs_lod_patch = uses_texture_lod_calls(&joined);
         let needs_texture_3d_patch = self.texture_3d_ext_supported
             && (joined.contains("sampler3D") || joined.contains("texture3D"));
 

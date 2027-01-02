@@ -4,143 +4,41 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 //! `UIActionSheet`.
+//!
+//! Resources:
+//! - Apple's [UIActionSheet](https://developer.apple.com/documentation/uikit/uiactionsheet)
+//!   and [UIActionSheetDelegate](https://developer.apple.com/documentation/uikit/uiactionsheetdelegate)
 
-use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
-use crate::frameworks::foundation::NSUInteger;
+use super::ui_view::ui_alert_panel::{self, Button, ButtonStyle, Contents, Kind};
+use crate::frameworks::core_graphics::CGRect;
+use crate::frameworks::foundation::{NSInteger, NSUInteger};
 use crate::objc::{
     id, impl_HostObject_with_superclass, msg, msg_class, msg_super, nil, objc_classes, release,
     retain, ClassExports, NSZonePtr,
 };
 use crate::Environment;
 
+type UIActionSheetStyle = NSInteger;
+const UIActionSheetStyleAutomatic: UIActionSheetStyle = -1;
+
 #[derive(Default)]
 struct UIActionSheetHostObject {
     superclass: super::ui_view::UIViewHostObject,
+    /// Weak reference
     delegate: id,
+    /// `NSString*`, copied
     title: id,
-    /// NSMutableArray* of NSString* button titles
+    /// `NSMutableArray<NSString*>*`
     button_titles: id,
-    cancel_button_index: i32,
-    destructive_button_index: i32,
-    /// Tag for app use
-    tag: i32,
+    cancel_button_index: NSInteger,
+    destructive_button_index: NSInteger,
     visible: bool,
-    action_sheet_style: i32,
+    style: UIActionSheetStyle,
+    /// Labels, buttons and so on. They are subviews, so these are weak
+    /// references, and the app may have removed some.
+    views: Vec<id>,
 }
 impl_HostObject_with_superclass!(UIActionSheetHostObject);
-
-fn notify(env: &mut Environment, sheet: id, name: &str, index: Option<i32>) {
-    let delegate = env.objc.borrow::<UIActionSheetHostObject>(sheet).delegate;
-    let selector = env.objc.register_host_selector(name.into(), &mut env.mem);
-    if delegate != nil && msg![env; delegate respondsToSelector:selector] {
-        if let Some(index) = index {
-            let _: () = crate::objc::msg_send(env, (delegate, selector, sheet, index));
-        } else {
-            let _: () = crate::objc::msg_send(env, (delegate, selector, sheet));
-        }
-    }
-}
-
-fn present(env: &mut Environment, sheet: id, view: id) {
-    if env.objc.borrow::<UIActionSheetHostObject>(sheet).visible {
-        return;
-    }
-    let app: id = msg_class![env; UIApplication sharedApplication];
-    let window: id = msg![env; app keyWindow];
-    let parent = if window != nil { window } else { view };
-    if parent == nil {
-        return;
-    }
-    let bounds: CGRect = msg![env; parent bounds];
-    let _: () = msg![env; sheet setFrame:bounds];
-    let dim: id = msg_class![env; UIColor colorWithWhite:0.0f32 alpha:0.55f32];
-    let _: () = msg![env; sheet setBackgroundColor:dim];
-    let (titles, title, cancel, destructive) = {
-        let h = env.objc.borrow::<UIActionSheetHostObject>(sheet);
-        (
-            h.button_titles,
-            h.title,
-            h.cancel_button_index,
-            h.destructive_button_index,
-        )
-    };
-    let count: NSUInteger = msg![env; titles count];
-    if count == 0 {
-        // Nothing to tap: the sheet would cover the whole app with a dimmed
-        // overlay and there would be no way back out of it.
-        return;
-    }
-    let row_height = 48.0;
-    let title_height = if title == nil { 0.0 } else { 40.0 };
-    let top = (bounds.size.height - count as f32 * row_height - title_height - 12.0).max(0.0);
-    if title != nil {
-        let label: id = msg_class![env; UILabel alloc];
-        let frame = CGRect {
-            origin: CGPoint { x: 8.0, y: top },
-            size: CGSize {
-                width: bounds.size.width - 16.0,
-                height: title_height,
-            },
-        };
-        let label: id = msg![env; label initWithFrame:frame];
-        let white: id = msg_class![env; UIColor whiteColor];
-        let _: () = msg![env; label setText:title];
-        let _: () = msg![env; label setTextColor:white];
-        let clear: id = msg_class![env; UIColor clearColor];
-        let _: () = msg![env; label setBackgroundColor:clear];
-        let _: () = msg![env; label setTextAlignment:1i32];
-        let _: () = msg![env; label setNumberOfLines:2i32];
-        let _: () = msg![env; sheet addSubview:label];
-        release(env, label);
-    }
-    let action = env
-        .objc
-        .register_host_selector("_touchHLE_buttonTapped:".into(), &mut env.mem);
-    for i in 0..count {
-        let button: id = msg_class![env; UIButton buttonWithType:1i32];
-        let frame = CGRect {
-            origin: CGPoint {
-                x: 8.0,
-                y: top + title_height + i as f32 * row_height,
-            },
-            size: CGSize {
-                width: bounds.size.width - 16.0,
-                height: row_height - 4.0,
-            },
-        };
-        let text: id = msg![env; titles objectAtIndex:i];
-        let _: () = msg![env; button setFrame:frame];
-        let _: () = msg![env; button setTitle:text forState:0u32];
-        let _: () = msg![env; button setTag:(i as i32)];
-        if i as i32 == destructive {
-            let red: id = msg_class![env; UIColor redColor];
-            let _: () = msg![env; button setTitleColor:red forState:0u32];
-        } else if i as i32 == cancel {
-            let black: id = msg_class![env; UIColor blackColor];
-            let _: () = msg![env; button setTitleColor:black forState:0u32];
-        }
-        let _: () = msg![env; button addTarget:sheet action:action forControlEvents:64u32];
-        let _: () = msg![env; sheet addSubview:button];
-    }
-    // Install the sheet before announcing it. `willPresentActionSheet:` is
-    // where a delegate is allowed to dismiss, and a dismissal has to find the
-    // sheet already on screen: marking it visible or adding it afterwards
-    // would resurrect a sheet the delegate just closed.
-    retain(env, sheet);
-    let _: () = msg![env; parent addSubview:sheet];
-    env.objc
-        .borrow_mut::<UIActionSheetHostObject>(sheet)
-        .visible = true;
-    notify(env, sheet, "willPresentActionSheet:", None);
-    if env
-        .objc
-        .borrow::<UIActionSheetHostObject>(sheet)
-        .visible
-    {
-        notify(env, sheet, "didPresentActionSheet:", None);
-    }
-    release(env, sheet);
-}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -150,15 +48,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 + (id)allocWithZone:(NSZonePtr)_zone {
     let host_object = Box::new(UIActionSheetHostObject {
-        superclass: Default::default(),
-        delegate: nil,
-        title: nil,
-        button_titles: nil,
         cancel_button_index: -1,
         destructive_button_index: -1,
-        tag: 0,
-        visible: false,
-        action_sheet_style: -1,
+        style: UIActionSheetStyleAutomatic,
+        ..Default::default()
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -174,7 +67,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (id)initWithTitle:(id)title               // NSString*
            delegate:(id)delegate
-  cancelButtonTitle:(id)cancel_title        // NSString*
+  cancelButtonTitle:(id)cancel_title // NSString*
 destructiveButtonTitle:(id)destructive_title // NSString*
   otherButtonTitles:(id)other_titles, ...args {
     let this: id = msg![env; this init];
@@ -189,10 +82,8 @@ destructiveButtonTitle:(id)destructive_title // NSString*
 
     // Add destructive button first (index 0 when present), matching UIKit.
     if destructive_title != nil {
-        let idx: NSUInteger = msg![env; buttons count];
-        let _: () = msg![env; buttons addObject:destructive_title];
-        env.objc.borrow_mut::<UIActionSheetHostObject>(this).destructive_button_index =
-            idx as i32;
+        let index: NSInteger = msg![env; this addButtonWithTitle:destructive_title];
+        () = msg![env; this setDestructiveButtonIndex:index];
     }
 
     if other_titles != nil {
@@ -204,42 +95,26 @@ destructiveButtonTitle:(id)destructive_title // NSString*
             let _: () = msg![env; buttons addObject:title];
         }
     }
-
-    // Add cancel button last, matching UIKit behaviour.
     if cancel_title != nil {
-        let idx: NSUInteger = msg![env; buttons count];
-        let _: () = msg![env; buttons addObject:cancel_title];
-        env.objc.borrow_mut::<UIActionSheetHostObject>(this).cancel_button_index =
-            idx as i32;
+        let index: NSInteger = msg![env; this addButtonWithTitle:cancel_title];
+        () = msg![env; this setCancelButtonIndex:index];
     }
-
     this
 }
 
 - (())dealloc {
     let host = env.objc.borrow::<UIActionSheetHostObject>(this);
-    let (title, button_titles) = (host.title, host.button_titles);
+    let (title, titles) = (host.title, host.button_titles);
     release(env, title);
-    release(env, button_titles);
+    release(env, titles);
     msg_super![env; this dealloc]
 }
 
-// MARK: - Delegate
-
-- (id)delegate {
-    env.objc.borrow::<UIActionSheetHostObject>(this).delegate
-}
-
+- (id)delegate { env.objc.borrow::<UIActionSheetHostObject>(this).delegate }
 - (())setDelegate:(id)delegate {
     env.objc.borrow_mut::<UIActionSheetHostObject>(this).delegate = delegate;
 }
-
-// MARK: - Title
-
-- (id)title {
-    env.objc.borrow::<UIActionSheetHostObject>(this).title
-}
-
+- (id)title { env.objc.borrow::<UIActionSheetHostObject>(this).title }
 - (())setTitle:(id)title {
     let old = env.objc.borrow::<UIActionSheetHostObject>(this).title;
     // Retain before releasing: a caller may set the title it already has.
@@ -247,115 +122,165 @@ destructiveButtonTitle:(id)destructive_title // NSString*
     release(env, old);
     env.objc.borrow_mut::<UIActionSheetHostObject>(this).title = title;
 }
-
-// MARK: - Tag
-
-- (i32)tag {
-    env.objc.borrow::<UIActionSheetHostObject>(this).tag
+- (UIActionSheetStyle)actionSheetStyle {
+    env.objc.borrow::<UIActionSheetHostObject>(this).style
 }
-
-- (())setTag:(i32)tag {
-    env.objc.borrow_mut::<UIActionSheetHostObject>(this).tag = tag;
+- (())setActionSheetStyle:(UIActionSheetStyle)style {
+    env.objc.borrow_mut::<UIActionSheetHostObject>(this).style = style;
 }
+- (bool)isVisible { env.objc.borrow::<UIActionSheetHostObject>(this).visible }
 
 // MARK: - Buttons
 
-- (NSUInteger)addButtonWithTitle:(id)title { // NSString* -> NSInteger (button index)
-    let buttons = env.objc.borrow::<UIActionSheetHostObject>(this).button_titles;
-    let idx: NSUInteger = msg![env; buttons count];
-    let _: () = msg![env; buttons addObject:title];
-    idx
+- (NSInteger)addButtonWithTitle:(id)title { // NSString*
+    if env.objc.borrow::<UIActionSheetHostObject>(this).button_titles == nil {
+        let titles: id = msg_class![env; NSMutableArray new];
+        env.objc.borrow_mut::<UIActionSheetHostObject>(this).button_titles = titles;
+    }
+    let titles = env.objc.borrow::<UIActionSheetHostObject>(this).button_titles;
+    let index: NSUInteger = msg![env; titles count];
+    let title = if title == nil {
+        crate::frameworks::foundation::ns_string::get_static_str(env, "")
+    } else {
+        title
+    };
+    () = msg![env; titles addObject:title];
+    index as NSInteger
 }
-
-- (NSUInteger)numberOfButtons {
-    let buttons = env.objc.borrow::<UIActionSheetHostObject>(this).button_titles;
-    msg![env; buttons count]
+- (NSInteger)numberOfButtons {
+    let titles = env.objc.borrow::<UIActionSheetHostObject>(this).button_titles;
+    let count: NSUInteger = msg![env; titles count];
+    count as NSInteger
 }
-
-- (i32)actionSheetStyle {
-    env.objc.borrow::<UIActionSheetHostObject>(this).action_sheet_style
-}
-
-- (())setActionSheetStyle:(i32)style {
-    env.objc.borrow_mut::<UIActionSheetHostObject>(this).action_sheet_style = style;
-}
-
-- (id)buttonTitleAtIndex:(NSUInteger)index { // NSString*
-    let buttons = env.objc.borrow::<UIActionSheetHostObject>(this).button_titles;
-    let count: NSUInteger = msg![env; buttons count];
-    if index >= count {
+- (id)buttonTitleAtIndex:(NSInteger)index { // NSString*
+    let count: NSInteger = msg![env; this numberOfButtons];
+    if !(0..count).contains(&index) {
         return nil;
     }
-    msg![env; buttons objectAtIndex:index]
+    let titles = env.objc.borrow::<UIActionSheetHostObject>(this).button_titles;
+    msg![env; titles objectAtIndex:(index as NSUInteger)]
 }
-
-// MARK: - Special button indices
-
-- (i32)cancelButtonIndex {
+- (NSInteger)cancelButtonIndex {
     env.objc.borrow::<UIActionSheetHostObject>(this).cancel_button_index
 }
-
-- (())setCancelButtonIndex:(i32)index {
+- (())setCancelButtonIndex:(NSInteger)index {
     env.objc.borrow_mut::<UIActionSheetHostObject>(this).cancel_button_index = index;
 }
-
-- (i32)destructiveButtonIndex {
+- (NSInteger)destructiveButtonIndex {
     env.objc.borrow::<UIActionSheetHostObject>(this).destructive_button_index
 }
-
-- (())setDestructiveButtonIndex:(i32)index {
+- (())setDestructiveButtonIndex:(NSInteger)index {
     env.objc.borrow_mut::<UIActionSheetHostObject>(this).destructive_button_index = index;
 }
-
-- (i32)firstOtherButtonIndex {
-    // First button that is neither cancel nor destructive.
+- (NSInteger)firstOtherButtonIndex {
+    let count: NSInteger = msg![env; this numberOfButtons];
     let host = env.objc.borrow::<UIActionSheetHostObject>(this);
-    let buttons = host.button_titles;
-    let cancel = host.cancel_button_index;
-    let destructive = host.destructive_button_index;
-    let count: NSUInteger = msg![env; buttons count];
-    for i in 0..count {
-        let i_signed = i as i32;
-        if i_signed != cancel && i_signed != destructive {
-            return i_signed;
+    let special = [host.cancel_button_index, host.destructive_button_index];
+    (0..count).find(|index| !special.contains(index)).unwrap_or(-1)
+}
+
+// MARK: - Presentation
+
+- (())showInView:(id)_view { // UIView*
+    () = msg![env; this _touchHLE_show];
+}
+- (())showFromToolbar:(id)_toolbar { // UIToolbar*
+    () = msg![env; this _touchHLE_show];
+}
+- (())showFromTabBar:(id)_tab_bar { // UITabBar*
+    () = msg![env; this _touchHLE_show];
+}
+- (())showFromBarButtonItem:(id)_item animated:(bool)_animated { // UIBarButtonItem*
+    () = msg![env; this _touchHLE_show];
+}
+- (())showFromRect:(CGRect)_rect inView:(id)_view animated:(bool)_animated {
+    () = msg![env; this _touchHLE_show];
+}
+
+- (())_touchHLE_show {
+    let host = env.objc.borrow_mut::<UIActionSheetHostObject>(this);
+    if std::mem::replace(&mut host.visible, true) {
+        return;
+    }
+    let old = std::mem::take(&mut host.views);
+    let (title, titles, delegate) = (host.title, host.button_titles, host.delegate);
+    let (cancel, destructive) = (host.cancel_button_index, host.destructive_button_index);
+    let subviews = env
+        .objc
+        .borrow::<super::ui_view::UIViewHostObject>(this)
+        .subviews
+        .clone();
+    for view in old {
+        if subviews.contains(&view) {
+            () = msg![env; view removeFromSuperview];
         }
     }
-    -1
+    let contents = Contents {
+        kind: Kind::Sheet,
+        title: ui_alert_panel::text(env, title),
+        message: String::new(),
+        fields: Vec::new(),
+        buttons: ui_alert_panel::titles(env, titles)
+            .into_iter()
+            .enumerate()
+            .map(|(index, title)| Button {
+                title,
+                style: match index as NSInteger {
+                    index if index == cancel => ButtonStyle::Cancel,
+                    index if index == destructive => ButtonStyle::Destructive,
+                    _ => ButtonStyle::Normal,
+                },
+                enabled: true,
+            })
+            .collect(),
+        target: this,
+        action: "_touchHLE_sheetButtonTapped:",
+    };
+    log!("UIActionSheet show: {:?}", contents.title);
+    let views = ui_alert_panel::lay_out(env, this, &contents);
+    env.objc.borrow_mut::<UIActionSheetHostObject>(this).views = views;
+    ui_alert_panel::open(env, this, Kind::Sheet);
+    ui_alert_panel::notify_shown(env, delegate, "willPresentActionSheet:", this);
+    let presented = env
+        .objc
+        .register_host_selector("_touchHLE_didPresent".to_string(), &mut env.mem);
+    () = msg![env; this performSelector:presented withObject:nil afterDelay:0.0f64];
 }
-
-// MARK: - Visibility
-
-- (bool)isVisible {
-    env.objc.borrow::<UIActionSheetHostObject>(this).visible
-}
-
-// Presentation is asynchronous. UIKit calls the delegate only on selection.
-// https://developer.apple.com/documentation/uikit/uiactionsheetdelegate
-- (())showInView:(id)view { present(env, this, view); }
-- (())showFromToolbar:(id)view { present(env, this, view); }
-- (())showFromTabBar:(id)view { present(env, this, view); }
-- (())showFromBarButtonItem:(id)_item animated:(bool)_animated { present(env, this, nil); }
-- (())showFromRect:(CGRect)_rect inView:(id)view animated:(bool)_animated { present(env, this, view); }
-
-- (())_touchHLE_buttonTapped:(id)sender {
-    let index: i32 = msg![env; sender tag];
-    let _: () = msg![env; this dismissWithClickedButtonIndex:index animated:true];
-}
-
-- (())dismissWithClickedButtonIndex:(i32)index animated:(bool)_animated {
-    if !env.objc.borrow::<UIActionSheetHostObject>(this).visible { return; }
-    retain(env, this);
-    env.objc.borrow_mut::<UIActionSheetHostObject>(this).visible = false;
-    notify(env, this, "actionSheet:clickedButtonAtIndex:", Some(index));
-    notify(env, this, "actionSheet:willDismissWithButtonIndex:", Some(index));
-    let _: () = msg![env; this removeFromSuperview];
-    let subviews: id = msg![env; this subviews];
-    let count: NSUInteger = msg![env; subviews count];
-    for i in 0..count {
-        let view: id = msg![env; subviews objectAtIndex:i];
-        let _: () = msg![env; view removeFromSuperview];
+- (())_touchHLE_didPresent {
+    let host = env.objc.borrow::<UIActionSheetHostObject>(this);
+    if host.visible {
+        let delegate = host.delegate;
+        ui_alert_panel::notify_shown(env, delegate, "didPresentActionSheet:", this);
     }
-    notify(env, this, "actionSheet:didDismissWithButtonIndex:", Some(index));
+}
+
+- (())_touchHLE_sheetButtonTapped:(id)sender {
+    let index: NSInteger = msg![env; sender tag];
+    retain(env, this);
+    let delegate = env.objc.borrow::<UIActionSheetHostObject>(this).delegate;
+    let selector = "actionSheet:clickedButtonAtIndex:";
+    ui_alert_panel::notify(env, delegate, selector, this, index);
+    // The delegate may have dismissed it itself.
+    () = msg![env; this dismissWithClickedButtonIndex:index animated:true];
+    release(env, this);
+}
+
+- (())dismissWithClickedButtonIndex:(NSInteger)index animated:(bool)_animated {
+    let host = env.objc.borrow::<UIActionSheetHostObject>(this);
+    if !host.visible {
+        return;
+    }
+    let delegate = host.delegate;
+    retain(env, this);
+    let selector = "actionSheet:willDismissWithButtonIndex:";
+    ui_alert_panel::notify(env, delegate, selector, this, index);
+    let host = env.objc.borrow_mut::<UIActionSheetHostObject>(this);
+    if std::mem::replace(&mut host.visible, false) {
+        let delegate = host.delegate;
+        ui_alert_panel::close(env, this);
+        let selector = "actionSheet:didDismissWithButtonIndex:";
+        ui_alert_panel::notify(env, delegate, selector, this, index);
+    }
     release(env, this);
 }
 

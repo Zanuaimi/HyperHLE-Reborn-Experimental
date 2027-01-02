@@ -8,22 +8,22 @@
 //!
 //! Implemented using Audio Queue Services based on [the PlayingAudio example](https://developer.apple.com/library/archive/documentation/MusicAudio/Conceptual/AudioQueueProgrammingGuide/AQPlayback/PlayingAudio.html)
 
-use std::time::Instant;
-
+use crate::audio::mic;
 use crate::dyld::HostFunction;
 use crate::frameworks::audio_toolbox::audio_converter::{
     convert_pcm, pcm_shape_from_asbd, PcmShape,
 };
 use crate::frameworks::audio_toolbox::audio_file::{
     self, kAudioFileCAFType, kAudioFilePropertyDataFormat, kAudioFilePropertyPacketSizeUpperBound,
-    kAudioFileReadPermission, AudioFileClose, AudioFileCreateWithURL, AudioFileGetProperty,
-    AudioFileHostObject, AudioFileID, AudioFileOpenURL, AudioFileReadPackets, AudioFileWriteBytes,
+    kAudioFileReadPermission, kAudioFileWaveType, AudioFileClose, AudioFileCreateWithURL,
+    AudioFileGetProperty, AudioFileHostObject, AudioFileID, open_url_for_host, AudioFileReadPackets,
+    AudioFileTypeID, AudioFileWriteBytes,
 };
 use crate::frameworks::audio_toolbox::audio_queue::{
     decode_buffer, kAudioQueueParam_Pan, kAudioQueueParam_Volume, AudioQueueAllocateBuffer,
     AudioQueueBufferRef, AudioQueueDispose, AudioQueueEnqueueBuffer, AudioQueueGetParameter,
     AudioQueueNewOutput, AudioQueueOutputCallback, AudioQueuePause, AudioQueueRef,
-    AudioQueueSetParameter, AudioQueueStart, AudioQueueStop,
+    AudioQueueSetParameter, AudioQueueStart, AudioQueueStop, queue_played_seconds,
 };
 use crate::frameworks::carbon_core::eofErr;
 use crate::frameworks::core_audio_types::{
@@ -32,6 +32,7 @@ use crate::frameworks::core_audio_types::{
 };
 use crate::frameworks::core_foundation::cf_run_loop::kCFRunLoopCommonModes;
 use crate::frameworks::foundation::ns_error::NSOSStatusErrorDomain;
+use crate::frameworks::foundation::ns_url::to_rust_path;
 use crate::frameworks::foundation::{ns_string, NSInteger, NSTimeInterval, NSUInteger};
 use crate::mem::{guest_size_of, ConstVoidPtr, GuestUSize, MutPtr, MutVoidPtr, Ptr};
 use crate::objc::{
@@ -43,24 +44,56 @@ use crate::Environment;
 
 const kNumberBuffers: usize = 3;
 
-#[derive(Default)]
 struct AVAudioRecorderHostObject {
     url: id,
+    settings: id,
     is_recording: bool,
     metering_enabled: bool,
+    /// Weak reference, like in AVFoundation.
     delegate: id,
-    /// Real microphone capture state (all None/zero when the host has no
-    /// mic — in that case the recorder degrades to its old silent stub).
-    audio_file_id: Option<AudioFileID>,
     requested_format: Option<AudioStreamBasicDescription>,
-    format: Option<AudioStreamBasicDescription>,
+    /// Open from `prepareToRecord`/`record` until `stop`, also while paused.
+    audio_file_id: Option<AudioFileID>,
     write_offset: u64,
-    mic_started: bool,
-    last_pump: Option<Instant>,
+    /// `write_offset` at which `recordForDuration:` ends.
+    limit: Option<u64>,
+    /// Position in the shared host capture stream (see `crate::audio::mic`).
+    mic_cursor: u64,
     average_power: f32,
     peak_power: f32,
 }
+impl Default for AVAudioRecorderHostObject {
+    fn default() -> Self {
+        AVAudioRecorderHostObject {
+            url: nil,
+            settings: nil,
+            is_recording: false,
+            metering_enabled: false,
+            delegate: nil,
+            requested_format: None,
+            audio_file_id: None,
+            write_offset: 0,
+            limit: None,
+            mic_cursor: 0,
+            average_power: -160.0,
+            peak_power: -160.0,
+        }
+    }
+}
 impl HostObject for AVAudioRecorderHostObject {}
+
+/// Weak references; `-[AVAudioRecorder dealloc]` removes them.
+#[derive(Default)]
+pub struct RecorderState {
+    recording: Vec<id>,
+    /// Stopped, but the delegate hasn't been told yet.
+    finished: Vec<id>,
+}
+impl RecorderState {
+    fn get(env: &mut Environment) -> &mut Self {
+        &mut env.framework_state.avfoundation.av_audio_recorder
+    }
+}
 
 #[derive(Default)]
 struct AVAudioPlayerHostObject {
@@ -71,16 +104,21 @@ struct AVAudioPlayerHostObject {
     audio_queue: Option<AudioQueueRef>,
     audio_queue_buffers: Option<MutPtr<AudioQueueBufferRef>>,
     num_packets_to_read: u32,
+    /// The next packet to read. The queue plays about a second behind it.
     current_packet: i64,
-    set_current_time: NSTimeInterval,
+    /// Buffers that the queue has not finished playing.
+    queued_buffers: usize,
+    /// Position in the file where the current queue starts, or where the next
+    /// one will.
+    start_time: NSTimeInterval,
     volume: f32,
     /// Stereo pan; matches `AVAudioPlayer.pan` from `AVAudioPlayer.h`.
     /// Range -1.0 (full left) … 1.0 (full right). Default 0.0.
     pan: f32,
     is_playing: bool,
-    is_paused: bool,
     did_finish: bool,
     num_of_loops: NSInteger,
+    loops_done: NSInteger,
     delegate: id,
     metering_enabled: bool,
     average_power: Vec<f32>,
@@ -231,13 +269,14 @@ pub const CLASSES: ClassExports = objc_classes! {
         audio_queue_buffers: None,
         num_packets_to_read: 0,
         current_packet: 0,
-        set_current_time: 0.0,
+        queued_buffers: 0,
+        start_time: 0.0,
         volume: 1.0,
         pan: 0.0,
         is_playing: false,
-        is_paused: false,
         did_finish: false,
         num_of_loops: 0,
+        loops_done: 0,
         delegate: nil,
         metering_enabled: false,
         average_power: Vec::new(),
@@ -255,7 +294,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     retain(env, url);
     env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).audio_file_url = url;
     let tmp_afi_ptr: MutPtr<AudioFileID> = env.mem.alloc(guest_size_of::<AudioFileID>()).cast();
-    let status = AudioFileOpenURL(env, url, kAudioFileReadPermission, 0, tmp_afi_ptr) as NSInteger;
+    let status = open_url_for_host(env, url, kAudioFileReadPermission, 0, tmp_afi_ptr) as NSInteger;
     let audio_file_id = if status == 0 {
         Some(env.mem.read(tmp_afi_ptr))
     } else {
@@ -378,6 +417,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 // Apple declares prepareToPlay as BOOL, not void. A caller may use the
 // result to decide whether it should play or fall back to another decoder.
 - (bool)prepareToPlay {
+    if env.objc.borrow::<AVAudioPlayerHostObject>(this).did_finish {
+        tear_down_queue(env, this, 0.0);
+    }
     let (audio_queue, audio_file_id) = {
         let host = env.objc.borrow::<AVAudioPlayerHostObject>(this);
         (host.audio_queue, host.audio_file_id)
@@ -441,8 +483,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     () = msg![env; this setVolume:volume];
     let pan = env.objc.borrow::<AVAudioPlayerHostObject>(this).pan;
     () = msg![env; this setPan:pan];
-    let set_current_time = env.objc.borrow::<AVAudioPlayerHostObject>(this).set_current_time;
-    () = msg![env; this setCurrentTime:set_current_time];
+    {
+        let host = env.objc.borrow_mut::<AVAudioPlayerHostObject>(this);
+        let packets_per_second = audio_desc.sample_rate / f64::from(audio_desc.frames_per_packet);
+        host.current_packet = (host.start_time * packets_per_second) as i64;
+    }
 
     let (buffer_byte_size, num_packets_to_read) = derive_buffer_size(audio_desc, prop_size, 0.5);
     env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).num_packets_to_read = num_packets_to_read;
@@ -457,11 +502,12 @@ pub const CLASSES: ClassExports = objc_classes! {
         }
     }
 
-    env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).is_playing = true;
     for i in 0..kNumberBuffers {
-        _touchHLE_AVAudioPlayerOutputBufferHelper(env, this.cast(), aq_ref, env.mem.read(buffers + i as u32));
+        let buffer = env.mem.read(buffers + i as u32);
+        if !fill_buffer(env, this, buffer) {
+            break;
+        }
     }
-    env.objc.borrow_mut::<AVAudioPlayerHostObject>(this).is_playing = false;
     log_dbg!("Audio: AVAudioPlayer {:?} prepared format {:?}, queue {:?}", this, audio_desc, aq_ref);
     true
 }
@@ -472,13 +518,6 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (bool)play {
     log!("[(AVAudioPlayer*){:?} play]", this);
-    let needs_reprepare = {
-        let host = env.objc.borrow::<AVAudioPlayerHostObject>(this);
-        host.did_finish && host.audio_queue.is_some()
-    };
-    if needs_reprepare {
-        () = msg![env; this stop];
-    }
     let prepared: bool = msg![env; this prepareToPlay];
     if !prepared {
         return false;
@@ -499,9 +538,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     };
     {
         let host = env.objc.borrow_mut::<AVAudioPlayerHostObject>(this);
+        if host.queued_buffers == 0 {
+            log!("Warning: [(AVAudioPlayer*){:?} play]: nothing to play, returning NO.", this);
+            return false;
+        }
         host.is_playing = true;
-        host.is_paused = false;
-        host.did_finish = false;
     }
     let status = AudioQueueStart(env, aq_ref, Ptr::null());
     if status != 0 {
@@ -518,58 +559,18 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())pause {
     let host = env.objc.borrow_mut::<AVAudioPlayerHostObject>(this);
     host.is_playing = false;
-    host.is_paused = true;
     if let Some(aq_ref) = host.audio_queue {
         AudioQueuePause(env, aq_ref);
     }
 }
 
+// "The stop method does not reset the value of the currentTime property to 0.
+// In other words, if you call stop during playback and then call play, playback
+// resumes at the point where it left off."
+// <https://developer.apple.com/documentation/avfaudio/avaudioplayer/stop()>
 - (())stop {
-    let &mut AVAudioPlayerHostObject {
-        audio_queue,
-        audio_queue_buffers,
-        ..
-    } = env.objc.borrow_mut::<AVAudioPlayerHostObject>(this);
-    if audio_queue.is_none() {
-        return;
-    }
-    AudioQueueDispose(env, audio_queue.unwrap(), true);
-    if let Some(buffers) = audio_queue_buffers {
-        env.mem.free(buffers.cast());
-    }
-    let &AVAudioPlayerHostObject {
-        audio_file_url,
-        output_callback,
-        num_of_loops,
-        audio_file_id,
-        audio_desc,
-        volume,
-        pan,
-        delegate,
-        metering_enabled,
-        ..
-    } = env.objc.borrow(this);
-    *env.objc.borrow_mut::<AVAudioPlayerHostObject>(this) = AVAudioPlayerHostObject {
-        audio_file_url,
-        output_callback,
-        num_of_loops,
-        audio_file_id,
-        audio_desc,
-        audio_queue: None,
-        audio_queue_buffers: None,
-        num_packets_to_read: 0,
-        current_packet: 0,
-        set_current_time: 0.0,
-        volume,
-        pan,
-        is_playing: false,
-        is_paused: false,
-        did_finish: false,
-        delegate,
-        metering_enabled,
-        average_power: Vec::new(),
-        peak_power: Vec::new(),
-    };
+    let position = player_position(env, this);
+    tear_down_queue(env, this, position);
 }
 
 - (())setNumberOfLoops:(NSInteger)numberOfLoops {
@@ -588,15 +589,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (NSTimeInterval)currentTime {
-    let host_object = env.objc.borrow::<AVAudioPlayerHostObject>(this);
-    let current_time = if let Some(audio_desc) = host_object.audio_desc {
-        let current_frame = (host_object.current_packet as f64) * (audio_desc.frames_per_packet as f64);
-        current_frame / audio_desc.sample_rate
-    } else {
-        0.0
-    };
-    log_dbg!("[(AVAudioPlayer *) {:?} currentTime] -> {:?}", this, current_time);
-    current_time
+    player_position(env, this)
 }
 
 - (NSTimeInterval)deviceCurrentTime {
@@ -607,61 +600,25 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())setCurrentTime:(NSTimeInterval)currentTime {
-    let host_object = env.objc.borrow_mut::<AVAudioPlayerHostObject>(this);
-    host_object.set_current_time = currentTime;
-    if let (Some(audio_desc), Some(audio_file_id)) = (host_object.audio_desc, host_object.audio_file_id) {
-
-        let target_host_obj = audio_file::State::get(&mut env.framework_state)
-            .audio_files
-            .get(&audio_file_id)
-            .unwrap();
-
-        let total_packets = match target_host_obj {
-            AudioFileHostObject::Real(af) => af.packet_count(),
-            AudioFileHostObject::Dummy { packet_count, .. } => *packet_count,
-            AudioFileHostObject::Writable { format, ref data, .. } => {
-                let bpp = format.bytes_per_packet;
-                if bpp > 0 { data.len() as u64 / bpp as u64 } else { 0 }
-            }
-        };
-
-        let total_frames = total_packets * audio_desc.frames_per_packet as u64;
-        let new_current_frame = audio_desc.sample_rate * currentTime;
-        if new_current_frame < 0.0 || new_current_frame > total_frames as f64 {
-            host_object.current_packet = 0;
-        } else {
-            host_object.current_packet = (new_current_frame / (audio_desc.frames_per_packet as f64)) as i64;
-        }
-    }
     log_dbg!("[(AVAudioPlayer *) {:?} setCurrentTime: {}]", this, currentTime);
+    let time = if (0.0..=player_duration(env, this)).contains(&currentTime) {
+        currentTime
+    } else {
+        0.0
+    };
+    if player_position(env, this) == time {
+        return;
+    }
+    // What the queue holds is from the old position.
+    let was_playing = env.objc.borrow::<AVAudioPlayerHostObject>(this).is_playing;
+    tear_down_queue(env, this, time);
+    if was_playing {
+        let _: bool = msg![env; this play];
+    }
 }
 
 - (NSTimeInterval)duration {
-    let host_object = env.objc.borrow::<AVAudioPlayerHostObject>(this);
-    let (audio_desc, audio_file_id) = (
-        host_object.audio_desc,
-        host_object.audio_file_id,
-    );
-    if let (Some(audio_desc), Some(audio_file_id)) = (audio_desc, audio_file_id) {
-        let target_host_obj = audio_file::State::get(&mut env.framework_state)
-            .audio_files
-            .get(&audio_file_id)
-            .unwrap();
-        let total_packets = match target_host_obj {
-            AudioFileHostObject::Real(af) => af.packet_count(),
-            AudioFileHostObject::Dummy { packet_count, .. } => *packet_count,
-            AudioFileHostObject::Writable { format, ref data, .. } => {
-                let bpp = format.bytes_per_packet;
-                if bpp > 0 { data.len() as u64 / bpp as u64 } else { 0 }
-            }
-        };
-        if audio_desc.sample_rate > 0.0 && audio_desc.frames_per_packet > 0 {
-            let total_frames =
-                total_packets * audio_desc.frames_per_packet as u64;
-            return total_frames as f64 / audio_desc.sample_rate;
-        }
-    }
-    0.0
+    player_duration(env, this)
 }
 
 - (NSInteger)numberOfLoops {
@@ -721,97 +678,98 @@ pub const CLASSES: ClassExports = objc_classes! {
 @implementation AVAudioRecorder: NSObject
 
 + (id)allocWithZone:(NSZonePtr)_zone {
-    let host_object = Box::new(AVAudioRecorderHostObject {
-        url: nil,
-        is_recording: false,
-        metering_enabled: false,
-        delegate: nil,
-        audio_file_id: None,
-        requested_format: None,
-        format: None,
-        write_offset: 0,
-        mic_started: false,
-        last_pump: None,
-        average_power: -160.0,
-        peak_power: -160.0,
-    });
+    let host_object = Box::<AVAudioRecorderHostObject>::default();
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
 
 - (id)initWithURL:(id)url
          settings:(id)settings
             error:(MutPtr<id>)out_error {
-    if url == nil {
-        if !out_error.is_null() {
-            env.mem.write(out_error, nil);
-        }
-        return nil;
-    }
-    let Some(format) = recorder_format_from_settings(env, settings) else {
+    let format = if url == nil {
+        None
+    } else {
+        recorder_format_from_settings(env, settings)
+    };
+    let Some(format) = format else {
         if !out_error.is_null() {
             let domain = ns_string::get_static_str(env, NSOSStatusErrorDomain);
-            let error = msg_class![env; NSError alloc];
             let code = fourcc(b"fmt?") as NSInteger;
-            let error = msg![env; error initWithDomain:domain code:code userInfo:nil];
+            let error: id = msg_class![env; NSError errorWithDomain:domain code:code userInfo:nil];
             env.mem.write(out_error, error);
         }
+        release(env, this);
         return nil;
     };
+    if !out_error.is_null() {
+        env.mem.write(out_error, nil);
+    }
     retain(env, url);
+    retain(env, settings);
     let host = env.objc.borrow_mut::<AVAudioRecorderHostObject>(this);
     host.url = url;
+    host.settings = settings;
     host.requested_format = Some(format);
     this
 }
 
-- (bool)recordForDuration:(NSTimeInterval)_duration {
-    msg![env; this record]
+- (bool)prepareToRecord {
+    recorder_prepare(env, this)
 }
 
-- (bool)prepareToRecord {
-    // The real capture session (destination CAF file + host mic) is created
-    // lazily by `record`; games that call prepareToRecord first then record
-    // get the same behaviour either way.
-    log_dbg!("[(AVAudioRecorder *){:?} prepareToRecord]", this);
-    true
+- (bool)record {
+    recorder_start(env, this, None)
+}
+
+- (bool)recordForDuration:(NSTimeInterval)duration {
+    recorder_start(env, this, Some(duration))
 }
 
 - (())pause {
-    recorder_stop_capture(env, this);
+    recorder_pause(env, this);
 }
 
 - (())stop {
-    recorder_stop_capture(env, this);
+    recorder_stop(env, this);
 }
 
 - (bool)isRecording {
-    pump_recorder(env, this);
     env.objc
         .borrow::<AVAudioRecorderHostObject>(this)
         .is_recording
 }
 
 - (bool)deleteRecording {
-    recorder_stop_capture(env, this);
-    true
+    // Apple: the recorder must be stopped before calling this method.
+    let (url, is_open) = {
+        let host = env.objc.borrow::<AVAudioRecorderHostObject>(this);
+        (host.url, host.audio_file_id.is_some())
+    };
+    if is_open {
+        recorder_stop(env, this);
+    }
+    let path = to_rust_path(env, url).into_owned();
+    env.fs.remove(&path).is_ok()
 }
 
 - (id)url {
     env.objc.borrow::<AVAudioRecorderHostObject>(this).url
 }
 
+- (id)settings {
+    env.objc.borrow::<AVAudioRecorderHostObject>(this).settings
+}
+
 - (NSTimeInterval)currentTime {
-    pump_recorder(env, this);
+    pump_recorder(env, this, false);
     let host = env.objc.borrow::<AVAudioRecorderHostObject>(this);
-    let bytes_per_frame = host
-        .format
-        .map(|f| (f.bytes_per_frame.max(1)) as u64)
-        .unwrap_or(2);
-    let sample_rate = host
-        .format
-        .map(|f| if f.sample_rate > 0.0 { f.sample_rate } else { 44100.0 })
-        .unwrap_or(44100.0);
-    (host.write_offset / bytes_per_frame) as f64 / sample_rate
+    host.requested_format.map_or(0.0, |format| {
+        let AudioStreamBasicDescription {
+            sample_rate,
+            bytes_per_frame,
+            ..
+        } = format;
+        (host.write_offset / u64::from(bytes_per_frame)) as f64 / sample_rate
+    })
 }
 
 - (())setMeteringEnabled:(bool)enabled {
@@ -827,20 +785,19 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())updateMeters {
-    pump_recorder(env, this);
+    let host = env.objc.borrow_mut::<AVAudioRecorderHostObject>(this);
+    if host.is_recording {
+        (host.average_power, host.peak_power) = mic::levels_db();
+    }
 }
 
-- (f32)averagePowerForChannel:(NSInteger)_channel {
-    pump_recorder(env, this);
-    let _ = _channel;
+- (f32)averagePowerForChannel:(NSUInteger)_channel {
     env.objc
         .borrow::<AVAudioRecorderHostObject>(this)
         .average_power
 }
 
-- (f32)peakPowerForChannel:(NSInteger)_channel {
-    pump_recorder(env, this);
-    let _ = _channel;
+- (f32)peakPowerForChannel:(NSUInteger)_channel {
     env.objc
         .borrow::<AVAudioRecorderHostObject>(this)
         .peak_power
@@ -857,90 +814,19 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())dealloc {
-    let url = env
-        .objc
-        .borrow::<AVAudioRecorderHostObject>(this)
-        .url;
-    if url != nil {
-        release(env, url);
-    }
+    recorder_stop(env, this);
+    let state = RecorderState::get(env);
+    state.recording.retain(|&recorder| recorder != this);
+    state.finished.retain(|&recorder| recorder != this);
+    let (url, settings) = {
+        let host = env.objc.borrow::<AVAudioRecorderHostObject>(this);
+        (host.url, host.settings)
+    };
+    release(env, url);
+    release(env, settings);
     env.objc.dealloc_object(this, &mut env.mem)
 }
 
-- (bool)record {
-    // Real microphone capture when the host provides one (Android: JNI ->
-    // AudioRecord; elsewhere: graceful degradation to the old silent stub).
-    let (url, already, requested_format) = {
-        let host = env.objc.borrow::<AVAudioRecorderHostObject>(this);
-        (host.url, host.is_recording, host.requested_format)
-    };
-    if already {
-        return true;
-    }
-    if url == nil {
-        return false;
-    }
-
-    if !crate::android_media::has_microphone() {
-        log!(
-            "[(AVAudioRecorder *){:?} record] no host microphone available; \
-             recording silence",
-            this
-        );
-
-    }
-
-    let Some(asbd) = requested_format else {
-        return false;
-    };
-    let tmp_afi_ptr: MutPtr<AudioFileID> = env.mem.alloc(guest_size_of::<AudioFileID>()).cast();
-    let asbd_ptr = env.mem.alloc_and_write(asbd);
-    let status = AudioFileCreateWithURL(
-        env,
-        url.cast(),
-        kAudioFileCAFType,
-        asbd_ptr.cast_const(),
-        0,
-        tmp_afi_ptr,
-    );
-    env.mem.free(asbd_ptr.cast());
-    let audio_file_id = env.mem.read(tmp_afi_ptr);
-    env.mem.free(tmp_afi_ptr.cast());
-    if status != 0 {
-        log!(
-            "[(AVAudioRecorder *){:?} record] AudioFileCreateWithURL failed: {}",
-            this,
-            status
-        );
-        return false;
-    }
-
-    let mic_started = crate::android_media::start_mic();
-    if !mic_started {
-        log!(
-            "[(AVAudioRecorder *){:?} record] mic unavailable, recording silence",
-            this
-        );
-    }
-
-    {
-        let host = env.objc.borrow_mut::<AVAudioRecorderHostObject>(this);
-        host.audio_file_id = Some(audio_file_id);
-        host.format = Some(asbd);
-        host.write_offset = 0;
-        host.mic_started = mic_started;
-        host.last_pump = Some(Instant::now());
-        host.is_recording = true;
-        host.average_power = -160.0;
-        host.peak_power = -160.0;
-    }
-    log!(
-        "[(AVAudioRecorder *){:?} record] real capture {}",
-        this,
-        if mic_started { "started" } else { "(silence)" }
-    );
-    true
-}
 @end
 
 };
@@ -1017,84 +903,214 @@ fn populate_audio_desc(env: &mut Environment, this: id) {
     env.mem.free(tmp_data_ptr.cast());
 }
 
-/// Stop capture: halt the host mic stream and close the audio file.
-fn recorder_stop_capture(env: &mut Environment, this: id) {
-    let (was_recording, mic_started, file_id) = {
-        let host = env.objc.borrow::<AVAudioRecorderHostObject>(this);
-        (host.is_recording, host.mic_started, host.audio_file_id)
-    };
-    if !was_recording {
-        return;
+/// The container for a recording. Like AVFoundation, go by the extension.
+fn recorder_file_type(path: &str) -> AudioFileTypeID {
+    let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    if extension.eq_ignore_ascii_case("wav") || extension.eq_ignore_ascii_case("wave") {
+        kAudioFileWaveType
+    } else {
+        kAudioFileCAFType
     }
-    if mic_started {
-        crate::android_media::stop_mic();
-    }
-    if let Some(file_id) = file_id {
-        AudioFileClose(env, file_id);
-    }
-    let host = env.objc.borrow_mut::<AVAudioRecorderHostObject>(this);
-    host.is_recording = false;
-    host.mic_started = false;
-    host.audio_file_id = None;
 }
 
-/// Pump pending mic samples into the recorder's audio file. Called lazily
-/// from currentTime/updateMeters/isRecording so no background thread is
-/// needed. On platforms without a host mic this is a no-op.
-fn pump_recorder(env: &mut Environment, this: id) {
-    let (recording, file_id, format, mic_started, last_pump) = {
+/// Create the destination file, unless a recording is already in progress.
+fn recorder_prepare(env: &mut Environment, this: id) -> bool {
+    let (url, format, is_open) = {
         let host = env.objc.borrow::<AVAudioRecorderHostObject>(this);
         (
-            host.is_recording,
-            host.audio_file_id,
-            host.format,
-            host.mic_started,
-            host.last_pump,
+            host.url,
+            host.requested_format,
+            host.audio_file_id.is_some(),
         )
     };
-    if !recording {
+    if is_open {
+        return true;
+    }
+    let Some(format) = format else {
+        return false;
+    };
+    let path = to_rust_path(env, url).into_owned();
+    let file_type = recorder_file_type(path.as_str());
+    let out_file: MutPtr<AudioFileID> = env.mem.alloc(guest_size_of::<AudioFileID>()).cast();
+    let format_ptr = env.mem.alloc_and_write(format);
+    let mut status = AudioFileCreateWithURL(
+        env,
+        url.cast(),
+        file_type,
+        format_ptr.cast_const(),
+        0,
+        out_file,
+    );
+    if status != 0 && file_type != kAudioFileCAFType {
+        // WAVE can't hold every PCM layout. CAF can, and readers go by the
+        // file's contents.
+        status = AudioFileCreateWithURL(
+            env,
+            url.cast(),
+            kAudioFileCAFType,
+            format_ptr.cast_const(),
+            0,
+            out_file,
+        );
+    }
+    env.mem.free(format_ptr.cast());
+    let audio_file_id = (status == 0).then(|| env.mem.read(out_file));
+    env.mem.free(out_file.cast());
+    if audio_file_id.is_none() {
+        log!(
+            "[(AVAudioRecorder *){:?}] could not create {:?}: {}",
+            this,
+            path,
+            status
+        );
+        return false;
+    }
+    let host = env.objc.borrow_mut::<AVAudioRecorderHostObject>(this);
+    host.audio_file_id = audio_file_id;
+    host.write_offset = 0;
+    host.limit = None;
+    true
+}
+
+/// Start or resume recording, optionally for a limited time.
+fn recorder_start(env: &mut Environment, this: id, duration: Option<NSTimeInterval>) -> bool {
+    if !recorder_prepare(env, this) {
+        return false;
+    }
+    if !env
+        .objc
+        .borrow::<AVAudioRecorderHostObject>(this)
+        .is_recording
+    {
+        // This holds the capture stream open even without a microphone, in
+        // which case it delivers silence.
+        let has_mic = mic::start();
+        log!(
+            "[(AVAudioRecorder *){:?} record] capturing {}",
+            this,
+            if has_mic { "microphone" } else { "silence" }
+        );
+        let host = env.objc.borrow_mut::<AVAudioRecorderHostObject>(this);
+        host.mic_cursor = mic::total_samples();
+        host.is_recording = true;
+        RecorderState::get(env).recording.push(this);
+    }
+    let host = env.objc.borrow_mut::<AVAudioRecorderHostObject>(this);
+    host.limit = duration
+        .zip(host.requested_format)
+        .map(|(duration, format)| host.write_offset + recorder_byte_count(duration, &format));
+    true
+}
+
+/// Size of `duration` seconds of PCM in whole frames.
+fn recorder_byte_count(duration: NSTimeInterval, format: &AudioStreamBasicDescription) -> u64 {
+    let (sample_rate, bytes_per_frame) = (format.sample_rate, format.bytes_per_frame);
+    (duration.max(0.0) * sample_rate).round() as u64 * u64::from(bytes_per_frame)
+}
+
+/// Stop capturing but keep the file open, so that `record` can resume.
+fn recorder_pause(env: &mut Environment, this: id) {
+    pump_recorder(env, this, true);
+    let host = env.objc.borrow_mut::<AVAudioRecorderHostObject>(this);
+    if !host.is_recording {
         return;
     }
-    let Some(file_id) = file_id else { return };
-    let Some(format) = format else { return };
+    host.is_recording = false;
+    RecorderState::get(env)
+        .recording
+        .retain(|&recorder| recorder != this);
+    mic::stop();
+}
 
-    let now = Instant::now();
-    let elapsed = last_pump
-        .map(|last| now.duration_since(last).as_secs_f64())
-        .unwrap_or_default();
+/// Stop capturing, write the file and arrange for the delegate to be told.
+fn recorder_stop(env: &mut Environment, this: id) {
+    recorder_pause(env, this);
+    let host = env.objc.borrow_mut::<AVAudioRecorderHostObject>(this);
+    host.limit = None;
+    let Some(file) = host.audio_file_id.take() else {
+        return;
+    };
+    AudioFileClose(env, file);
+    RecorderState::get(env).finished.push(this);
+}
+
+/// Drain the host capture stream into active recordings and send delegate
+/// messages. Called from the main run loop. The capture stream only has a
+/// short history, so recorders can't depend on the app polling them.
+pub(super) fn handle_recorders(env: &mut Environment) {
+    for recorder in RecorderState::get(env).recording.clone() {
+        pump_recorder(env, recorder, false);
+        let host = env.objc.borrow::<AVAudioRecorderHostObject>(recorder);
+        if host.limit.is_some_and(|limit| host.write_offset >= limit) {
+            recorder_stop(env, recorder);
+        }
+    }
+    // A delegate may release this or other recorders, so take one at a time.
+    // https://developer.apple.com/documentation/avfaudio/avaudiorecorderdelegate/audiorecorderdidfinishrecording(_:successfully:)
+    for _ in 0..RecorderState::get(env).finished.len() {
+        let finished = &mut RecorderState::get(env).finished;
+        if finished.is_empty() {
+            break;
+        }
+        let recorder = finished.remove(0);
+        let delegate = env
+            .objc
+            .borrow::<AVAudioRecorderHostObject>(recorder)
+            .delegate;
+        if delegate == nil {
+            continue;
+        }
+        let sel = env.objc.lookup_selector_or_register(
+            "audioRecorderDidFinishRecording:successfully:",
+            &mut env.mem,
+        );
+        let responds: bool = msg![env; delegate respondsToSelector:sel];
+        if responds {
+            retain(env, recorder);
+            () = msg![env; delegate audioRecorderDidFinishRecording:recorder successfully:true];
+            release(env, recorder);
+        }
+    }
+}
+
+/// Host samples per conversion step (40 ms). It corresponds to a whole number
+/// of frames at all common sample rates, so rounding can't accumulate.
+const RECORDER_STEP_SAMPLES: u64 = 1764;
+
+/// How many of `available` host samples to convert now.
+fn recorder_samples_to_take(available: u64, flush: bool) -> u64 {
+    if flush {
+        available
+    } else {
+        available - available % RECORDER_STEP_SAMPLES
+    }
+}
+
+/// Write captured samples to the recorder's file. `flush` also writes an
+/// incomplete conversion step, for when capture ends.
+fn pump_recorder(env: &mut Environment, this: id, flush: bool) {
+    let (file, format, cursor, write_offset, limit) = {
+        let host = env.objc.borrow::<AVAudioRecorderHostObject>(this);
+        if !host.is_recording {
+            return;
+        }
+        let (Some(file), Some(format)) = (host.audio_file_id, host.requested_format) else {
+            return;
+        };
+        (file, format, host.mic_cursor, host.write_offset, host.limit)
+    };
+    let available = mic::total_samples().saturating_sub(cursor);
+    let count = recorder_samples_to_take(available, flush);
+    if count == 0 {
+        return;
+    }
+    let samples = mic::take_samples(cursor, count as usize);
     env.objc
         .borrow_mut::<AVAudioRecorderHostObject>(this)
-        .last_pump = Some(now);
-
-    let samples: Vec<i16> = if mic_started {
-        crate::android_media::read_mic_chunk()
-    } else {
-        let count = (elapsed * crate::android_media::MIC_SAMPLE_RATE as f64).round() as usize;
-        vec![0; count]
-    };
-    if samples.is_empty() {
-        return;
-    }
-
-    let peak = samples
-        .iter()
-        .map(|&sample| (sample as i32).abs() as f64)
-        .fold(0.0, f64::max);
-    let average = samples
-        .iter()
-        .map(|&sample| (sample as i32).abs() as f64)
-        .sum::<f64>()
-        / samples.len() as f64;
-    let to_db = |magnitude: f64| {
-        if magnitude <= 0.0 {
-            -160.0
-        } else {
-            (20.0 * (magnitude / 32768.0).log10()).clamp(-160.0, 0.0) as f32
-        }
-    };
+        .mic_cursor = cursor + count;
 
     let source_shape = PcmShape {
-        sample_rate: crate::android_media::MIC_SAMPLE_RATE as f64,
+        sample_rate: mic::MIC_SAMPLE_RATE as f64,
         channels: 1,
         bits: 16,
         is_float: false,
@@ -1108,36 +1124,35 @@ fn pump_recorder(env: &mut Environment, this: id) {
         .iter()
         .flat_map(|sample| sample.to_le_bytes())
         .collect::<Vec<_>>();
-    let bytes = convert_pcm(&source_bytes, &source_shape, &destination_shape);
+    let mut bytes = convert_pcm(&source_bytes, &source_shape, &destination_shape);
+    if let Some(limit) = limit {
+        bytes.truncate(limit.saturating_sub(write_offset) as usize);
+    }
     if bytes.is_empty() {
         return;
     }
 
-    let bytes_ptr = env.mem.alloc(bytes.len() as u32);
+    let size = bytes.len() as GuestUSize;
+    let bytes_ptr = env.mem.alloc(size);
     env.mem
-        .bytes_at_mut(bytes_ptr.cast(), bytes.len() as u32)
+        .bytes_at_mut(bytes_ptr.cast(), size)
         .copy_from_slice(&bytes);
-    let io_ptr = env.mem.alloc_and_write(bytes.len() as u32);
-    let write_offset = env
-        .objc
-        .borrow::<AVAudioRecorderHostObject>(this)
-        .write_offset as i64;
+    let io_ptr = env.mem.alloc_and_write(size);
     let status = AudioFileWriteBytes(
         env,
-        file_id,
+        file,
         false,
-        write_offset,
+        write_offset as i64,
         io_ptr,
         bytes_ptr.cast_const(),
     );
-    let bytes_written = env.mem.read(io_ptr);
+    let written = env.mem.read(io_ptr);
     env.mem.free(io_ptr.cast());
-    env.mem.free(bytes_ptr.cast_void());
+    env.mem.free(bytes_ptr);
     if status == 0 {
-        let host = env.objc.borrow_mut::<AVAudioRecorderHostObject>(this);
-        host.write_offset += bytes_written as u64;
-        host.average_power = to_db(average);
-        host.peak_power = to_db(peak);
+        env.objc
+            .borrow_mut::<AVAudioRecorderHostObject>(this)
+            .write_offset += u64::from(written);
     }
 }
 
@@ -1184,6 +1199,203 @@ fn derive_buffer_size(
     // Деление теперь абсолютно безопасно
     let out_num_packets_to_read = out_buffer_size / actual_max_packet_size;
     (out_buffer_size, out_num_packets_to_read)
+}
+
+fn player_duration(env: &mut Environment, this: id) -> NSTimeInterval {
+    let host_object = env.objc.borrow::<AVAudioPlayerHostObject>(this);
+    let (audio_desc, audio_file_id) = (
+        host_object.audio_desc,
+        host_object.audio_file_id,
+    );
+    if let (Some(audio_desc), Some(audio_file_id)) = (audio_desc, audio_file_id) {
+        let target_host_obj = audio_file::State::get(&mut env.framework_state)
+            .audio_files
+            .get(&audio_file_id)
+            .unwrap();
+        let total_packets = match target_host_obj {
+            AudioFileHostObject::Real(af) => af.packet_count(),
+            AudioFileHostObject::Dummy { packet_count, .. } => *packet_count,
+            AudioFileHostObject::Writable { format, ref data, .. } => {
+                let bpp = format.bytes_per_packet;
+                if bpp > 0 { data.len() as u64 / bpp as u64 } else { 0 }
+            }
+        };
+        if audio_desc.sample_rate > 0.0 && audio_desc.frames_per_packet > 0 {
+            let total_frames =
+                total_packets * audio_desc.frames_per_packet as u64;
+            return total_frames as f64 / audio_desc.sample_rate;
+        }
+    }
+    0.0
+}
+
+/// What is audible now, in seconds from the beginning of the file.
+fn player_position(env: &mut Environment, this: id) -> NSTimeInterval {
+    let &AVAudioPlayerHostObject {
+        audio_queue,
+        start_time,
+        did_finish,
+        num_of_loops,
+        ..
+    } = env.objc.borrow(this);
+    if did_finish {
+        return 0.0;
+    }
+    let Some(audio_queue) = audio_queue else {
+        return start_time;
+    };
+    let played = start_time + queue_played_seconds(env, audio_queue);
+    position_in_file(played, player_duration(env, this), num_of_loops)
+}
+
+fn position_in_file(played: f64, duration: f64, loops: NSInteger) -> f64 {
+    if duration <= 0.0 || played < duration {
+        played
+    } else if loops < 0 || played < duration * (f64::from(loops) + 1.0) {
+        played % duration
+    } else {
+        duration
+    }
+}
+
+/// Undo `prepareToPlay`. The next queue will start at `start_time`.
+fn tear_down_queue(env: &mut Environment, this: id, start_time: NSTimeInterval) {
+    let host = env.objc.borrow_mut::<AVAudioPlayerHostObject>(this);
+    if host.did_finish {
+        host.loops_done = 0;
+    }
+    host.start_time = start_time;
+    host.queued_buffers = 0;
+    host.is_playing = false;
+    host.did_finish = false;
+    host.average_power.clear();
+    host.peak_power.clear();
+    let audio_queue = host.audio_queue.take();
+    let buffers = host.audio_queue_buffers.take();
+    if let Some(audio_queue) = audio_queue {
+        AudioQueueDispose(env, audio_queue, true);
+    }
+    if let Some(buffers) = buffers {
+        env.mem.free(buffers.cast());
+    }
+}
+
+/// Read the next part of the file, going back to its beginning for a loop, and
+/// enqueue it. Returns [false] if there is nothing left to play.
+fn fill_buffer(env: &mut Environment, this: id, in_buf: AudioQueueBufferRef) -> bool {
+    if read_into_buffer(env, this, in_buf) {
+        return true;
+    }
+    let host = env.objc.borrow_mut::<AVAudioPlayerHostObject>(this);
+    // `numberOfLoops` itself does not change when the sound repeats.
+    if host.current_packet == 0
+        || (host.num_of_loops >= 0 && host.loops_done >= host.num_of_loops)
+    {
+        return false;
+    }
+    host.loops_done = host.loops_done.saturating_add(1);
+    host.current_packet = 0;
+    read_into_buffer(env, this, in_buf)
+}
+
+/// Returns [false] at the end of the file.
+fn read_into_buffer(env: &mut Environment, this: id, in_buf: AudioQueueBufferRef) -> bool {
+    let &AVAudioPlayerHostObject {
+        audio_file_id: Some(audio_file_id),
+        audio_desc,
+        audio_queue: Some(audio_queue),
+        metering_enabled,
+        num_packets_to_read,
+        current_packet,
+        ..
+    } = env.objc.borrow(this)
+    else {
+        return false;
+    };
+
+    let num_bytes_ptr: MutPtr<u32> = env.mem.alloc(guest_size_of::<u32>()).cast();
+    let num_packets_ptr: MutPtr<u32> = env.mem.alloc(guest_size_of::<u32>()).cast();
+    env.mem.write(num_packets_ptr, num_packets_to_read);
+    let mut audio_queue_buffer = env.mem.read(in_buf);
+
+    let status = AudioFileReadPackets(
+        env,
+        audio_file_id,
+        false,
+        num_bytes_ptr,
+        Ptr::null(),
+        current_packet,
+        num_packets_ptr,
+        audio_queue_buffer.audio_data,
+    );
+    let num_packets = env.mem.read(num_packets_ptr);
+    let num_bytes = env.mem.read(num_bytes_ptr);
+    env.mem.free(num_packets_ptr.cast());
+    env.mem.free(num_bytes_ptr.cast());
+    if num_packets > 0 {
+        if status != 0 && status != eofErr {
+            log!(
+                "Warning: AVAudioPlayer read error (status {}), ignoring to prevent crash.",
+                status
+            );
+        }
+        if metering_enabled {
+            if let Some(format) = audio_desc {
+                let (_, _, pcm) = decode_buffer(
+                    &env.mem,
+                    &format,
+                    audio_queue_buffer.audio_data.cast(),
+                    num_bytes as GuestUSize,
+                    &[],
+                );
+                let channels = if format.channels_per_frame > 2 {
+                    1
+                } else {
+                    format.channels_per_frame as usize
+                };
+                let bits_per_sample =
+                    if format.format_id == kAudioFormatLinearPCM && format.bits_per_channel == 8 {
+                        8
+                    } else {
+                        16
+                    };
+                if let Some((average_power, peak_power)) =
+                    pcm_meter_levels(&pcm, channels, bits_per_sample)
+                {
+                    let mut host = env
+                        .objc
+                        .borrow_mut::<AVAudioPlayerHostObject>(this);
+                    host.average_power = average_power;
+                    host.peak_power = peak_power;
+                }
+            }
+        }
+        audio_queue_buffer.audio_data_byte_size = num_bytes;
+        env.mem.write(in_buf, audio_queue_buffer);
+        let enqueue_status = AudioQueueEnqueueBuffer(env, audio_queue, in_buf, 0, Ptr::null());
+
+        if enqueue_status != 0 {
+            log!(
+                "Warning: AudioQueueEnqueueBuffer failed with status {}",
+                enqueue_status
+            );
+        }
+
+        let host = env.objc.borrow_mut::<AVAudioPlayerHostObject>(this);
+        host.current_packet = current_packet + num_packets as i64;
+        host.queued_buffers += 1;
+        true
+    } else {
+        // Some platforms return noErr instead of eofErr at end of stream.
+        if status != 0 && status != eofErr {
+            log!(
+                "Warning: AVAudioPlayer unexpected read status {}, \
+                 treating as EOF.",
+                status
+            );
+        }
+        false
+    }
 }
 
 fn _touchHLE_AVAudioPlayerOutputBufferHelper(
@@ -1244,196 +1456,71 @@ fn _touchHLE_AVAudioPlayerOutputBufferHelper(
         "_touchHLE_AVAudioPlayerOutputBufferHelper on object of class: {}",
         env.objc.get_class_name(class)
     );
-    let &AVAudioPlayerHostObject {
-        audio_file_id,
-        audio_desc,
-        audio_queue,
-        metering_enabled,
-        num_packets_to_read,
-        current_packet,
-        is_playing,
-        ..
-    } = env.objc.borrow(av_audio_player);
-    // The host object might be a phantom (the real one was deallocated
-    // while a buffer was still in flight) or it might predate a
-    // successful `prepareToPlay`. In either case there's nothing valid we
-    // can read from it, so bail out instead of unwrapping None.
-    let Some(aq) = audio_queue else {
-        log!(
-            "Warning: AVAudioPlayer audio callback fired for {:?} which \
-             has no audio queue; ignoring.",
-            av_audio_player
-        );
+    // The queue may have been disposed of while this callback was on its way.
+    let host = env
+        .objc
+        .borrow_mut::<AVAudioPlayerHostObject>(av_audio_player);
+    if host.audio_queue != Some(in_aq) {
         return;
-    };
-    let Some(audio_file_id) = audio_file_id else {
-        log!(
-            "Warning: AVAudioPlayer audio callback fired for {:?} which \
-             has no audio file ID; ignoring.",
-            av_audio_player
-        );
-        return;
-    };
-    if aq != in_aq {
-        log!(
-            "Warning: AVAudioPlayer audio callback fired with audio queue \
-             {:?} that no longer matches the one stored on the player \
-             ({:?}); ignoring.",
-            in_aq,
-            aq
-        );
+    }
+    host.queued_buffers = host.queued_buffers.saturating_sub(1);
+    if fill_buffer(env, av_audio_player, in_buf) {
         return;
     }
 
-    if !is_playing {
+    // The end of the file. The sound is over once all buffers have been played.
+    let host = env
+        .objc
+        .borrow_mut::<AVAudioPlayerHostObject>(av_audio_player);
+    if host.queued_buffers > 0 {
         return;
     }
+    host.is_playing = false;
+    host.did_finish = true;
+    let stop_status = AudioQueueStop(env, in_aq, false);
+    if stop_status != 0 {
+        log!("Warning: AudioQueueStop failed with status {}", stop_status);
+    }
+    let delegate = env
+        .objc
+        .borrow::<AVAudioPlayerHostObject>(av_audio_player)
+        .delegate;
+    // `audioPlayerDidFinishPlaying:successfully:` is an optional
+    // `AVAudioPlayerDelegate` method: like Apple, only send it
+    // when the delegate actually implements it. Many games set a
+    // delegate without implementing this method (and then their
+    // binary never references the selector at all).
+    // https://developer.apple.com/documentation/avfoundation/avaudioplayerdelegate/audioplayerdidfinishplaying(_:successfully:)
+    if delegate != nil {
+        let sel = env.objc.lookup_selector_or_register(
+            "audioPlayerDidFinishPlaying:successfully:",
+            &mut env.mem,
+        );
+        let responds: bool = msg![env; delegate respondsToSelector:sel];
+        if responds {
+            let successfully: bool = true;
+            () = msg![
+                env;
+                delegate
+                audioPlayerDidFinishPlaying:av_audio_player
+                successfully:successfully
+            ];
+        }
+    }
+}
 
-    let num_bytes_ptr: MutPtr<u32> = env.mem.alloc(guest_size_of::<u32>()).cast();
-    let num_packets_ptr: MutPtr<u32> = env.mem.alloc(guest_size_of::<u32>()).cast();
-    env.mem.write(num_packets_ptr, num_packets_to_read);
-    let mut audio_queue_buffer = env.mem.read(in_buf);
+#[cfg(test)]
+mod position_tests {
+    use super::position_in_file;
 
-    let status = AudioFileReadPackets(
-        env,
-        audio_file_id,
-        false,
-        num_bytes_ptr,
-        Ptr::null(),
-        current_packet,
-        num_packets_ptr,
-        audio_queue_buffer.audio_data,
-    );
-    let num_packets = env.mem.read(num_packets_ptr);
-    let num_bytes = env.mem.read(num_bytes_ptr);
-    env.mem.free(num_packets_ptr.cast());
-    env.mem.free(num_bytes_ptr.cast());
-    if num_packets > 0 {
-        if status != 0 && status != eofErr {
-            log!(
-                "Warning: AVAudioPlayer read error (status {}), ignoring to prevent crash.",
-                status
-            );
-        }
-        if metering_enabled {
-            if let Some(format) = audio_desc {
-                let (_, _, pcm) = decode_buffer(
-                    &env.mem,
-                    &format,
-                    audio_queue_buffer.audio_data.cast(),
-                    num_bytes as GuestUSize,
-                    &[],
-                );
-                let channels = if format.channels_per_frame > 2 {
-                    1
-                } else {
-                    format.channels_per_frame as usize
-                };
-                let bits_per_sample =
-                    if format.format_id == kAudioFormatLinearPCM && format.bits_per_channel == 8 {
-                        8
-                    } else {
-                        16
-                    };
-                if let Some((average_power, peak_power)) =
-                    pcm_meter_levels(&pcm, channels, bits_per_sample)
-                {
-                    let mut host = env
-                        .objc
-                        .borrow_mut::<AVAudioPlayerHostObject>(av_audio_player);
-                    host.average_power = average_power;
-                    host.peak_power = peak_power;
-                }
-            }
-        }
-        audio_queue_buffer.audio_data_byte_size = num_bytes;
-        env.mem.write(in_buf, audio_queue_buffer);
-        let enqueue_status = AudioQueueEnqueueBuffer(env, aq, in_buf, 0, Ptr::null());
-
-        if enqueue_status != 0 {
-            log!(
-                "Warning: AudioQueueEnqueueBuffer failed with status {}",
-                enqueue_status
-            );
-        }
-
-        env.objc
-            .borrow_mut::<AVAudioPlayerHostObject>(av_audio_player)
-            .current_packet = current_packet + num_packets as i64;
-    } else {
-        // num_packets == 0: end of audio data.
-        // Both eofErr and noErr (0) are valid EOF indicators —
-        // some platforms return noErr instead of eofErr at end of
-        // stream, so we treat them identically.
-        if status != 0 && status != eofErr {
-            log!(
-                "Warning: AVAudioPlayer unexpected read status {}, \
-                 treating as EOF.",
-                status
-            );
-        }
-        let number_of_loops = env
-            .objc
-            .borrow::<AVAudioPlayerHostObject>(av_audio_player)
-            .num_of_loops;
-        if number_of_loops == 0 {
-            let stop_status = AudioQueueStop(env, aq, false);
-            if stop_status != 0 {
-                log!("Warning: AudioQueueStop failed with status {}", stop_status);
-            }
-            {
-                let host = env
-                    .objc
-                    .borrow_mut::<AVAudioPlayerHostObject>(av_audio_player);
-                host.is_playing = false;
-                host.is_paused = false;
-                host.did_finish = true;
-            }
-            let delegate = env
-                .objc
-                .borrow::<AVAudioPlayerHostObject>(av_audio_player)
-                .delegate;
-            // `audioPlayerDidFinishPlaying:successfully:` is an optional
-            // `AVAudioPlayerDelegate` method: like Apple, only send it
-            // when the delegate actually implements it. Many games set a
-            // delegate without implementing this method (and then their
-            // binary never references the selector at all).
-            // https://developer.apple.com/documentation/avfoundation/avaudioplayerdelegate/audioplayerdidfinishplaying(_:successfully:)
-            if delegate != nil {
-                let sel = env.objc.lookup_selector_or_register(
-                    "audioPlayerDidFinishPlaying:successfully:",
-                    &mut env.mem,
-                );
-                let responds: bool = msg![env; delegate respondsToSelector:sel];
-                if responds {
-                    let successfully: bool = true;
-                    () = msg![
-                        env;
-                        delegate
-                        audioPlayerDidFinishPlaying:av_audio_player
-                        successfully:successfully
-                    ];
-                }
-            }
-        } else {
-            if number_of_loops > 0 {
-                env.objc
-                    .borrow_mut::<AVAudioPlayerHostObject>(av_audio_player)
-                    .num_of_loops -= 1;
-            }
-            env.objc
-                .borrow_mut::<AVAudioPlayerHostObject>(av_audio_player)
-                .current_packet = 0;
-            // Only recurse if we can actually read data from the
-            // start; avoids infinite recursion on broken files.
-            let num_packets_to_read = env
-                .objc
-                .borrow::<AVAudioPlayerHostObject>(av_audio_player)
-                .num_packets_to_read;
-            if num_packets_to_read > 0 {
-                _touchHLE_AVAudioPlayerOutputBufferHelper(env, in_user_data, in_aq, in_buf);
-            }
-        }
+    #[test]
+    fn position_wraps_only_while_the_sound_repeats() {
+        assert_eq!(position_in_file(1.5, 2.0, 0), 1.5);
+        assert_eq!(position_in_file(2.5, 2.0, 0), 2.0);
+        assert_eq!(position_in_file(2.5, 2.0, 1), 0.5);
+        assert_eq!(position_in_file(4.5, 2.0, 1), 2.0);
+        assert_eq!(position_in_file(5.0, 2.0, -1), 1.0);
+        assert_eq!(position_in_file(1.0, 0.0, 0), 1.0);
     }
 }
 
@@ -1454,5 +1541,29 @@ mod meter_tests {
         assert!(average[0] > -0.2 && average[0] <= 0.0);
         assert_eq!(average[1], -160.0);
         assert_eq!(peak[1], -160.0);
+    }
+}
+
+#[cfg(test)]
+mod recorder_tests {
+    use super::*;
+
+    #[test]
+    fn container_follows_the_file_extension() {
+        assert_eq!(recorder_file_type("/tmp/voice.WAV"), kAudioFileWaveType);
+        assert_eq!(recorder_file_type("/tmp/voice.caf"), kAudioFileCAFType);
+        assert_eq!(recorder_file_type("/tmp.wav/voice"), kAudioFileCAFType);
+    }
+
+    #[test]
+    fn conversion_steps_are_whole_frames_at_common_rates() {
+        for rate in [8000, 11_025, 16_000, 22_050, 32_000, 44_100, 48_000] {
+            assert_eq!(
+                RECORDER_STEP_SAMPLES * rate % u64::from(mic::MIC_SAMPLE_RATE),
+                0
+            );
+        }
+        assert_eq!(recorder_samples_to_take(4000, false), 3528);
+        assert_eq!(recorder_samples_to_take(4000, true), 4000);
     }
 }

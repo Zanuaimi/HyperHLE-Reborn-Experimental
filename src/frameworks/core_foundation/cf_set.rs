@@ -205,7 +205,6 @@ fn CFSetApplyFunction(
         let _: () = applier.call_from_host(env, (value, context));
     }
 }
-
 // MARK: - Mutation
 
 fn CFSetAddValue(env: &mut Environment, set: CFMutableSetRef, value: ConstVoidPtr) {

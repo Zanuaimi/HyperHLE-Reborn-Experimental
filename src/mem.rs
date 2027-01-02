@@ -1673,7 +1673,8 @@ impl Mem {
     /// Allocate `size` bytes initialized to 0.
     pub fn calloc(&mut self, size: GuestUSize) -> MutVoidPtr {
         let ptr = self.alloc(size);
-        if !ptr.is_null() {
+        // Otherwise alloc() has just cleared it.
+        if self.zero_memory_on_free && !ptr.is_null() {
             self.bytes_at_mut(ptr.cast(), size).fill(0);
         }
         ptr
@@ -1768,6 +1769,11 @@ impl Mem {
         self.memmove(new_ptr, old_ptr.cast_const(), old_size);
         self.free(old_ptr);
         new_ptr
+    }
+
+    /// Shorten an allocation smaller than a page without moving it.
+    pub fn shrink_in_place(&mut self, ptr: MutVoidPtr, size: GuestUSize) {
+        self.allocator.shrink_in_place(ptr.to_bits(), size);
     }
 
     /// Free an allocation made with one of the `alloc` methods on this type.

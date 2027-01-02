@@ -10,6 +10,8 @@
 //! Useful resources:
 //! - Apple's [View Programming Guide for iOS](https://developer.apple.com/library/archive/documentation/WindowsViews/Conceptual/ViewPG_iPhoneOS/Introduction/Introduction.html)
 
+mod transition;
+pub mod ui_alert_panel;
 pub mod ui_alert_view;
 pub mod ui_collection_view;
 pub mod ui_control;
@@ -104,6 +106,7 @@ pub(super) struct AnimationBlockState {
     pub(super) repeat_autoreverses: bool,
     transition: Option<crate::frameworks::core_animation::view_transition::Pending>,
     curve: i32,
+    transitions: Vec<transition::Transition>,
 }
 impl Default for AnimationBlockState {
     fn default() -> AnimationBlockState {
@@ -119,6 +122,7 @@ impl Default for AnimationBlockState {
             repeat_autoreverses: false,
             transition: None,
             curve: 0,
+            transitions: Vec::new(),
         }
     }
 }
@@ -158,6 +162,16 @@ impl Default for State {
     }
 }
 
+/// What the controller of a view has been told about its place in a window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ControllerAppearance {
+    #[default]
+    Disappeared,
+    Appearing,
+    Appeared,
+    Disappearing,
+}
+
 pub(crate) struct UIViewHostObject {
     appearance_applied: bool,
     pub(crate) layer: id,
@@ -165,6 +179,7 @@ pub(crate) struct UIViewHostObject {
     pub(crate) superview: id,
     view_controller: id,
     clips_to_bounds: bool,
+    controller_appearance: ControllerAppearance,
     needs_layout: bool,
     laying_out: bool,
     interface_rotation: Option<crate::window::DeviceOrientation>,
@@ -179,7 +194,6 @@ pub(crate) struct UIViewHostObject {
     user_interaction_enabled: bool,
     multiple_touch_enabled: bool,
     exclusive_touch: bool,
-    content_scale_factor: CGFloat,
     delegate: id,
     animation_interval: f64,
     is_animating: bool,
@@ -222,6 +236,7 @@ impl Default for UIViewHostObject {
             superview: nil,
             view_controller: nil,
             clips_to_bounds: false,
+            controller_appearance: ControllerAppearance::Disappeared,
             needs_layout: true,
             laying_out: false,
             interface_rotation: None,
@@ -234,7 +249,6 @@ impl Default for UIViewHostObject {
             user_interaction_enabled: true,
             multiple_touch_enabled: false,
             exclusive_touch: false,
-            content_scale_factor: 1.0,
             delegate: nil,
             animation_interval: 1.0 / 60.0,
             is_animating: false,
@@ -422,6 +436,212 @@ pub(super) fn gesture_recognizers(env: &Environment, view: id) -> Vec<id> {
         .clone()
 }
 
+enum SubviewPosition {
+    Front,
+    Index(usize),
+    Below(id),
+    Above(id),
+}
+
+fn is_in_controller_view(env: &Environment, view: id) -> bool {
+    let mut current = view;
+    while current != nil {
+        let host = env.objc.borrow::<UIViewHostObject>(current);
+        if host.view_controller != nil {
+            return true;
+        }
+        current = host.superview;
+    }
+    false
+}
+
+/// UIKit tells a controller that its view appears or disappears when the view
+/// enters or leaves a window, no matter how deep it is in the hierarchy. Apps
+/// depend on this for views that they put in a container view of their own.
+/// A controller whose view is inside that of another one is not included:
+/// iPhone OS leaves that to the outer controller, like a navigation controller.
+///
+/// https://developer.apple.com/documentation/uikit/uiviewcontroller/viewdidappear(_:)
+/// https://github.com/BigZaphod/Chameleon/blob/master/UIKit/Classes/UIView.m
+fn send_controller_appearance(env: &mut Environment, view: id, new_window: Option<id>) {
+    use ControllerAppearance::*;
+    let host = env.objc.borrow::<UIViewHostObject>(view);
+    let (controller, state) = (host.view_controller, host.controller_appearance);
+    if controller == nil {
+        return;
+    }
+    let new_state = match (new_window, state) {
+        (Some(window), Disappeared) if window != nil => {
+            let hidden: bool = msg![env; view isHidden];
+            // A presentation sends these messages itself.
+            if hidden || super::ui_view_controller::is_presenting(env, controller) {
+                return;
+            }
+            Appearing
+        }
+        (Some(window), Appeared) if window == nil => {
+            let presented: id = msg![env; controller presentedViewController];
+            // It has disappeared behind the controller that it presents.
+            if presented != nil {
+                Disappeared
+            } else {
+                Disappearing
+            }
+        }
+        (None, Appearing) => Appeared,
+        (None, Disappearing) => Disappeared,
+        _ => return,
+    };
+    set_controller_appearance(env, view, new_state);
+    retain(env, controller);
+    match (state, new_state) {
+        (_, Appearing) => () = msg![env; controller viewWillAppear:false],
+        (_, Appeared) => () = msg![env; controller viewDidAppear:false],
+        (_, Disappearing) => () = msg![env; controller viewWillDisappear:false],
+        (Disappearing, Disappeared) => () = msg![env; controller viewDidDisappear:false],
+        _ => (),
+    }
+    release(env, controller);
+}
+
+pub(super) fn controller_appearance(env: &Environment, view: id) -> ControllerAppearance {
+    env.objc.borrow::<UIViewHostObject>(view).controller_appearance
+}
+
+pub(super) fn set_controller_appearance(
+    env: &mut Environment,
+    view: id,
+    state: ControllerAppearance,
+) {
+    env.objc.borrow_mut::<UIViewHostObject>(view).controller_appearance = state;
+}
+
+/// Sends `willMoveToWindow:` with a new window, or `didMoveToWindow`, to a view
+/// and everything in it, and tells the controllers of these views.
+/// `in_controller` is for a view that is inside the view of a controller.
+fn send_window_change(
+    env: &mut Environment,
+    view: id,
+    new_window: Option<id>,
+    in_controller: bool,
+) {
+    if let Some(window) = new_window {
+        () = msg![env; view willMoveToWindow:window];
+    } else {
+        () = msg![env; view didMoveToWindow];
+    }
+    // The app can change the hierarchy in response.
+    let host = env.objc.borrow::<UIViewHostObject>(view);
+    let subviews = host.subviews.clone();
+    let has_controller = in_controller || host.view_controller != nil;
+    for &subview in &subviews {
+        retain(env, subview);
+    }
+    for subview in subviews {
+        send_window_change(env, subview, new_window, has_controller);
+        release(env, subview);
+    }
+    if !in_controller {
+        send_controller_appearance(env, view, new_window);
+    }
+}
+
+fn detach_from_superview(env: &mut Environment, view: id) {
+    let host = env.objc.borrow_mut::<UIViewHostObject>(view);
+    let superview = std::mem::take(&mut host.superview);
+    let layer = host.layer;
+    if superview == nil {
+        return;
+    }
+    () = msg![env; layer removeFromSuperlayer];
+    ui_web_view::sync_overlays(env);
+    let siblings = &mut env.objc.borrow_mut::<UIViewHostObject>(superview).subviews;
+    if let Some(index) = siblings.iter().position(|&sibling| sibling == view) {
+        siblings.remove(index);
+        set_needs_layout(env, superview);
+        release(env, view);
+    }
+}
+
+/// All ways to add a subview. Views often set themselves up when they are told
+/// about it, also while a nib is loaded. The order of the messages is that of
+/// Chameleon:
+/// https://github.com/BigZaphod/Chameleon/blob/master/UIKit/Classes/UIView.m
+/// https://developer.apple.com/documentation/uikit/uiview/didmovetosuperview()
+fn insert_subview(env: &mut Environment, this: id, view: id, position: SubviewPosition) {
+    // UIKit ignores nil, which games pass as a placeholder.
+    if view == nil || view == this {
+        return;
+    }
+    let old_superview = env.objc.borrow::<UIViewHostObject>(view).superview;
+    let moves = old_superview != this;
+    let old_window: id = msg![env; view window];
+    let new_window: id = msg![env; this window];
+    let in_controller = is_in_controller_view(env, this);
+    // This reference is for the list of subviews.
+    retain(env, view);
+    if moves {
+        if old_window != new_window {
+            send_window_change(env, view, Some(new_window), in_controller);
+        }
+        () = msg![env; view willMoveToSuperview:this];
+        if old_superview != nil {
+            () = msg![env; old_superview willRemoveSubview:view];
+        }
+    }
+    detach_from_superview(env, view);
+    preserve_window_canvas(env, this, view);
+
+    let host = env.objc.borrow_mut::<UIViewHostObject>(view);
+    host.superview = this;
+    let layer = host.layer;
+    let UIViewHostObject {
+        subviews,
+        layer: this_layer,
+        ..
+    } = env.objc.borrow_mut(this);
+    let this_layer = *this_layer;
+    let find = |sibling: id| subviews.iter().position(|&subview| subview == sibling);
+    let (index, sibling) = match position {
+        SubviewPosition::Front => (subviews.len(), nil),
+        SubviewPosition::Index(index) => (index.min(subviews.len()), nil),
+        SubviewPosition::Below(sibling) => match find(sibling) {
+            Some(index) => (index, sibling),
+            None => (subviews.len(), nil),
+        },
+        SubviewPosition::Above(sibling) => match find(sibling) {
+            Some(index) => (index + 1, sibling),
+            None => (subviews.len(), nil),
+        },
+    };
+    subviews.insert(index, view);
+    if sibling != nil {
+        let sibling_layer = env.objc.borrow::<UIViewHostObject>(sibling).layer;
+        if matches!(position, SubviewPosition::Below(_)) {
+            () = msg![env; this_layer insertSublayer:layer below:sibling_layer];
+        } else {
+            () = msg![env; this_layer insertSublayer:layer above:sibling_layer];
+        }
+    } else if matches!(position, SubviewPosition::Index(_)) {
+        () = msg![env; this_layer insertSublayer:layer atIndex:(index as u32)];
+    } else {
+        () = msg![env; this_layer addSublayer:layer];
+    }
+    set_needs_layout(env, this);
+    set_needs_layout(env, view);
+
+    if moves {
+        // The app may release the view in response.
+        retain(env, view);
+        if old_window != new_window {
+            send_window_change(env, view, None, in_controller);
+        }
+        () = msg![env; view didMoveToSuperview];
+        () = msg![env; this didAddSubview:view];
+        release(env, view);
+    }
+}
+
 // A legacy controller can move a full-window GL canvas under an otherwise
 // empty root after UIKit has rotated that root. In this case the renderer
 // already rotates its projection. Keep the container in window coordinates:
@@ -494,9 +714,6 @@ fn init_common(env: &mut Environment, this: id) -> id {
         let screen: id = msg_class![env; UIScreen mainScreen];
         msg![env; screen scale]
     };
-    env.objc
-        .borrow_mut::<UIViewHostObject>(this)
-        .content_scale_factor = scale;
     env.objc
         .borrow_mut::<crate::frameworks::core_animation::ca_layer::CALayerHostObject>(layer)
         .contents_scale = scale;
@@ -764,6 +981,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         crate::frameworks::core_animation::view_transition::start(
             env, transition, block.duration, block.delay, block.curve,
         );
+    }
+    for transition in std::mem::take(&mut block.transitions) {
+        transition::commit(env, transition, block.duration, block.delay);
     }
 
     // Per UIKit docs, if a delegate is set without calling
@@ -1176,7 +1396,10 @@ completion:(MutPtr<()>)completion {
     // UIViewAnimationOptionShowHideTransitionViews option is set, in
     // which case both views remain in their hierarchy and only their
     // hidden state is toggled).
-    const SHOW_HIDE_OPTION: u32 = 1 << 8;
+    const SHOW_HIDE_OPTION: u32 = 1 << 19;
+    let container: id = msg![env; from_view superview];
+    let kind = transition::Kind::from_options(options);
+    let transition = transition::begin(env, container, kind);
     if options & SHOW_HIDE_OPTION != 0 {
         if from_view != nil { let _: () = msg![env; from_view setHidden:true]; }
         if to_view != nil { let _: () = msg![env; to_view setHidden:false]; }
@@ -1195,6 +1418,9 @@ completion:(MutPtr<()>)completion {
                  animations:zero_animations
                  completion:completion
     ];
+    if let Some(transition) = transition {
+        transition::commit(env, transition, duration, 0.0);
+    }
 }
 
 - (())setIsUncontrolled:(bool)uncontrolled {
@@ -1410,6 +1636,9 @@ completion:(MutPtr<()>)completion {
     let gravity = get_static_str(env, gravity);
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
     () = msg![env; layer setContentsGravity:gravity];
+    if content_mode == 3 { // Redraw
+        () = msg![env; layer setNeedsDisplayOnBoundsChange:true];
+    }
 }
 
 - (NSUInteger)autoresizingMask { env.objc.borrow::<UIViewHostObject>(this).autoresizing_mask }
@@ -1579,11 +1808,7 @@ completion:(MutPtr<()>)completion {
 - (())removeConstraints:(id)_constraints { }
 - (id)constraints { msg_class![env; NSArray array] }
 
-// Broad UIKit/Cocos compatibility. A lot of Cocos2D-era games call
-// these optional UIView hooks directly on their GL view subclasses. The default
-// UIView behavior is effectively no-op, but having the selectors prevents the
-// dynamic dispatcher from treating harmless lifecycle notifications as missing
-// methods.
+// For subclasses to override, see insert_subview().
 - (())willMoveToSuperview:(id)_newSuperview { }
 - (())didMoveToSuperview { }
 - (())willMoveToWindow:(id)_newWindow { }
@@ -1772,98 +1997,20 @@ completion:(MutPtr<()>)completion {
     if env.objc.borrow::<UIViewHostObject>(view).superview == this {
         () = msg![env; this bringSubviewToFront:view];
     } else {
-        retain(env, view);
-        () = msg![env; view removeFromSuperview];
-        preserve_window_canvas(env, this, view);
-        let subview_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
-        subview_obj.superview = this;
-        let subview_layer = subview_obj.layer;
-        let this_obj = env.objc.borrow_mut::<UIViewHostObject>(this);
-        this_obj.subviews.push(view);
-        let this_layer = this_obj.layer;
-        () = msg![env; this_layer addSublayer:subview_layer];
-        set_needs_layout(env, this);
-        set_needs_layout(env, view);
+        insert_subview(env, this, view, SubviewPosition::Front);
     }
 }
 
 - (())insertSubview:(id)view atIndex:(NSInteger)index {
-    // Apple's UIView silently ignores -insertSubview:atIndex: when `view` is
-    // nil, so do the same instead of asserting. Ancient War (and likely
-    // other games) call this with a nil placeholder during interface
-    // construction.
-    if view == nil { return; }
-    retain(env, view);
-    () = msg![env; view removeFromSuperview];
-
-    let subview_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
-    subview_obj.superview = this;
-    let subview_layer = subview_obj.layer;
-
-    let &mut UIViewHostObject { ref mut subviews, layer: this_layer, .. } = env.objc.borrow_mut(this);
-    let clamped_index = if index < 0 {
-        0
-    } else {
-        (index as usize).min(subviews.len())
-    };
-    subviews.insert(clamped_index, view);
-
-    () = msg![env; this_layer insertSublayer:subview_layer atIndex:(clamped_index as u32)];
+    insert_subview(env, this, view, SubviewPosition::Index(index.max(0) as usize));
 }
 
 - (())insertSubview:(id)view belowSubview:(id)sibling {
-    if view == nil { return; }
-    retain(env, view);
-    () = msg![env; view removeFromSuperview];
-
-    let subview_obj = env.objc.borrow_mut::<UIViewHostObject>(view);
-    subview_obj.superview = this;
-    let subview_layer = subview_obj.layer;
-
-    let sibling_layer = if sibling != nil {
-        env.objc.borrow_mut::<UIViewHostObject>(sibling).layer
-    } else {
-        crate::objc::nil
-    };
-
-    let &mut UIViewHostObject { ref mut subviews, layer: this_layer, .. } = env.objc.borrow_mut(this);
-    let idx = subviews
-        .iter()
-        .position(|&subview2| subview2 == sibling)
-        .unwrap_or(subviews.len());
-    subviews.insert(idx, view);
-
-    if sibling_layer != crate::objc::nil {
-        () = msg![env; this_layer insertSublayer:subview_layer below:sibling_layer];
-    } else {
-        () = msg![env; this_layer addSublayer:subview_layer];
-    }
+    insert_subview(env, this, view, SubviewPosition::Below(sibling));
 }
 
 - (())insertSubview:(id)view aboveSubview:(id)sibling {
-    if view == nil { return; }
-    retain(env, view);
-    let _: () = msg![env; view removeFromSuperview];
-
-    let subview_layer = env.objc.borrow::<UIViewHostObject>(view).layer;
-    let sibling_idx = env.objc.borrow::<UIViewHostObject>(this).subviews.iter().position(|&s| s == sibling);
-
-    let insert_idx = match sibling_idx {
-        Some(idx) => idx + 1,
-        None => env.objc.borrow::<UIViewHostObject>(this).subviews.len()
-    };
-
-    env.objc.borrow_mut::<UIViewHostObject>(view).superview = this;
-    env.objc.borrow_mut::<UIViewHostObject>(this).subviews.insert(insert_idx, view);
-
-    let this_layer = env.objc.borrow::<UIViewHostObject>(this).layer;
-    let sibling_layer = if sibling != nil { env.objc.borrow::<UIViewHostObject>(sibling).layer } else { crate::objc::nil };
-
-    if sibling_layer != crate::objc::nil {
-        let _: () = msg![env; this_layer insertSublayer:subview_layer above:sibling_layer];
-    } else {
-        let _: () = msg![env; this_layer addSublayer:subview_layer];
-    }
+    insert_subview(env, this, view, SubviewPosition::Above(sibling));
 }
 
 - (())bringSubviewToFront:(id)subview {
@@ -1915,21 +2062,22 @@ completion:(MutPtr<()>)completion {
 }
 
 - (())removeFromSuperview {
-    let &mut UIViewHostObject { ref mut superview, layer: this_layer, .. } = env.objc.borrow_mut(this);
-    let superview = std::mem::take(superview);
+    let superview = env.objc.borrow::<UIViewHostObject>(this).superview;
     if superview == nil { return; }
-    let _: () = msg![env; this_layer removeFromSuperlayer];
-    ui_web_view::sync_overlays(env);
-
-    let superview_obj = env.objc.borrow_mut::<UIViewHostObject>(superview);
-    let subviews = &mut superview_obj.subviews;
-
-    if let Some(idx) = subviews.iter().position(|&subview| subview == this) {
-        let subview = subviews.remove(idx);
-        assert!(subview == this);
-        set_needs_layout(env, superview);
-        release(env, this);
+    retain(env, this);
+    let window: id = msg![env; this window];
+    let in_controller = is_in_controller_view(env, superview);
+    () = msg![env; superview willRemoveSubview:this];
+    if window != nil {
+        send_window_change(env, this, Some(nil), in_controller);
     }
+    () = msg![env; this willMoveToSuperview:nil];
+    detach_from_superview(env, this);
+    if window != nil {
+        send_window_change(env, this, None, in_controller);
+    }
+    () = msg![env; this didMoveToSuperview];
+    release(env, this);
 }
 
 - (())dealloc {
@@ -2027,14 +2175,16 @@ completion:(MutPtr<()>)completion {
     msg![env; layer setOpacity:alpha]
 }
 
-- (CGFloat)contentScaleFactor { env.objc.borrow::<UIViewHostObject>(this).content_scale_factor }
-- (())setContentScaleFactor:(CGFloat)scale {
-    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    env.objc.borrow_mut::<UIViewHostObject>(this).content_scale_factor = safe_scale;
+// This is the layer's property, also when an app sets it there: MonoGame does,
+// and asks the view for the size to draw in.
+// https://developer.apple.com/documentation/uikit/uiview/contentscalefactor
+- (CGFloat)contentScaleFactor {
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
-    if let Some(sel) = env.objc.lookup_selector("setContentsScale:") {
-        let _: () = msg_send_no_type_checking(env, (layer, sel, safe_scale));
-    }
+    msg![env; layer contentsScale]
+}
+- (())setContentScaleFactor:(CGFloat)scale {
+    let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
+    msg![env; layer setContentsScale:scale]
 }
 
 - (id)backgroundColor {
@@ -2198,6 +2348,14 @@ completion:(MutPtr<()>)completion {
 }
 - (())setTransform:(CGAffineTransform)transform {
     rotation_diag_eagl_view(env, this, "setTransform: (before)");
+    if let Some((center, bounds)) = super::ui_orientation::replaced_geometry(env, this) {
+        // The app rotates the view itself.
+        if transform.b != 0.0 {
+            env.objc.borrow_mut::<UIViewHostObject>(this).interface_rotation = None;
+            () = msg![env; this setBounds:bounds];
+            () = msg![env; this setCenter:center];
+        }
+    }
     let layer = env.objc.borrow::<UIViewHostObject>(this).layer;
     () = msg![env; layer setAffineTransform:transform];
     rotation_diag_eagl_view(env, this, "setTransform: (after)");
@@ -2263,7 +2421,7 @@ completion:(MutPtr<()>)completion {
         if subview_hit != nil { return subview_hit; }
     }
 
-    if is_inside { this } else { nil }
+    if is_inside && !env.objc.is_inert_object(this, &env.mem) { this } else { nil }
 }
 
 - (bool)endEditing:(bool)force {

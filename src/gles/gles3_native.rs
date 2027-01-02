@@ -16,6 +16,7 @@
 //! [super::gles3_on_gl3] instead, which translates ES 3.0 to desktop
 //! OpenGL 3.3 Core.
 
+use super::proc_addresses::ProcAddresses;
 use super::gles11_raw as gles11;
 use super::gles11_raw::types::*;
 use super::gles30_raw as gles30;
@@ -102,6 +103,7 @@ fn free_mirror(ptr: *mut u8, size: usize) {
 pub struct GLES3NativeContext {
     gl_ctx: GLContext,
     is_loaded: bool,
+    proc_addresses: ProcAddresses,
     /// Whether the underlying OpenGL ES 2.0 driver advertises
     /// `GL_IMG_texture_compression_pvrtc`. Apps shipped for iPhone OS use
     /// PVRTC textures pervasively (Apple's recommended compression format),
@@ -125,6 +127,7 @@ impl GLESContext for GLES3NativeContext {
         Ok(Self {
             gl_ctx: window.create_gl_context(GLVersion::GLES30)?,
             is_loaded: false,
+            proc_addresses: ProcAddresses::default(),
             pvrtc_native: false,
             pvrtc_native_checked: false,
         })
@@ -150,9 +153,11 @@ impl GLESContext for GLES3NativeContext {
         // three is harmless and keeps the legacy ES 1.1 / ES 2.0 helpers
         // working when this backend is selected for
         // `kEAGLRenderingAPIOpenGLES3`.
-        gles30::load_with(|s| window.gl_get_proc_address(s));
-        super::gles2_raw::load_with(|s| window.gl_get_proc_address(s));
-        gles11::load_with(|s| window.gl_get_proc_address(s));
+        let mut load = self.proc_addresses.loader(|s| window.gl_get_proc_address(s));
+        gles30::load_with(&mut load);
+        super::gles2_raw::load_with(&mut load);
+        gles11::load_with(&mut load);
+        drop(load);
         self.is_loaded = true;
         if !self.pvrtc_native_checked {
             self.pvrtc_native = unsafe { detect_pvrtc_support() };
@@ -176,9 +181,11 @@ impl GLESContext for GLES3NativeContext {
             });
         }
         make_current_fn(&self.gl_ctx);
-        gles30::load_with(&mut *loader_fn);
-        super::gles2_raw::load_with(&mut *loader_fn);
-        gles11::load_with(&mut *loader_fn);
+        let mut load = self.proc_addresses.loader(&mut *loader_fn);
+        gles30::load_with(&mut load);
+        super::gles2_raw::load_with(&mut load);
+        gles11::load_with(&mut load);
+        drop(load);
         self.is_loaded = true;
         if !self.pvrtc_native_checked {
             self.pvrtc_native = detect_pvrtc_support();
@@ -234,6 +241,22 @@ unsafe fn detect_pvrtc_support() -> bool {
         }
     }
     false
+}
+
+/// Whether the driver has `GL_OES_mapbuffer`. Without it, EGL may still give
+/// a function, which doesn't return anything: the address is then garbage.
+/// <https://registry.khronos.org/EGL/sdk/docs/man/html/eglGetProcAddress.xhtml>
+unsafe fn has_oes_mapbuffer() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let extensions = gles30::GetString(gles30::EXTENSIONS);
+        let supported = !extensions.is_null()
+            && CStr::from_ptr(extensions.cast())
+                .to_bytes()
+                .split(|b| b.is_ascii_whitespace())
+                .any(|extension| extension == b"GL_OES_mapbuffer");
+        supported && gles30::MapBufferOES::is_loaded() && gles30::UnmapBufferOES::is_loaded()
+    })
 }
 
 pub struct GLES3Native<'gl_ctx> {
@@ -783,7 +806,7 @@ impl GLES for GLES3Native<'_> {
     // they asked EAGL for an ES 1.1 context — combined with
     // `--prefer-gles2-context`, they end up here.
     unsafe fn MapBufferOES(&mut self, target: GLenum, access: GLenum) -> *mut GLvoid {
-        if gles30::MapBufferOES::is_loaded() {
+        if has_oes_mapbuffer() {
             let mapped = gles30::MapBufferOES(target, access);
             if !mapped.is_null() {
                 return mapped;
@@ -840,7 +863,7 @@ impl GLES for GLES3Native<'_> {
                 }
             }
         }
-        if gles30::UnmapBufferOES::is_loaded() {
+        if has_oes_mapbuffer() {
             gles30::UnmapBufferOES(target)
         } else {
             // Caller will fall back to its own write-through copy.

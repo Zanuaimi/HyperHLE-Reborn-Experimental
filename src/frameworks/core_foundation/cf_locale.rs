@@ -13,7 +13,7 @@ use super::cf_string::CFStringRef;
 use super::{CFIndex, CFRelease, CFRetain, CFTypeRef};
 use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
 use crate::frameworks::foundation::ns_string;
-use crate::objc::{id, msg, msg_class, nil};
+use crate::objc::{autorelease, id, msg, msg_class, nil, retain};
 use crate::Environment;
 
 type CFLocaleIdentifier = CFStringRef;

@@ -141,6 +141,37 @@ pub struct State {
     /// Drags already reported by [log_swipe_summary]. Per app launch, so
     /// scrolling the app picker does not use up the budget.
     swipe_diagnostics: usize,
+    /// The last finished tap, while it can still become a double tap.
+    last_tap: Option<LastTap>,
+}
+
+/// A finished tap that a new touch can continue. See [LastTap::next_count].
+struct LastTap {
+    location: CGPoint,
+    ended_at: NSTimeInterval,
+    count: u32,
+}
+
+impl LastTap {
+    const MAX_INTERVAL: NSTimeInterval = 0.35;
+    const MAX_DISTANCE: CGFloat = 45.0;
+    const MAX_SLIP: CGFloat = 10.0;
+
+    fn next_count(last: Option<LastTap>, location: CGPoint, now: NSTimeInterval) -> u32 {
+        match last {
+            Some(last)
+                if now - last.ended_at <= Self::MAX_INTERVAL
+                    && distance(last.location, location) <= Self::MAX_DISTANCE =>
+            {
+                last.count + 1
+            }
+            _ => 1,
+        }
+    }
+}
+
+fn distance(a: CGPoint, b: CGPoint) -> CGFloat {
+    (a.x - b.x).hypot(a.y - b.y)
 }
 
 /// Cancel view delivery once a recognizer begins, while continuing to feed
@@ -1037,6 +1068,42 @@ fn touchhle_send_cocos_touch_aliases_to_hierarchy(
 }
 
 
+/// Whether the app handles raw touches for `view` in its view controller.
+///
+/// A plain, transparent view is still a touch target on iOS: the view passes
+/// the touch on to its next responder, which is its view controller. Games
+/// use this to put a full-screen input layer over their OpenGL view.
+/// https://developer.apple.com/documentation/uikit/uiresponder/next
+fn touchhle_controller_handles_touches(env: &mut Environment, view: id) -> bool {
+    let controller = super::ui_view::view_controller(env, view);
+    if controller == nil {
+        return false;
+    }
+    let selectors = [
+        "touchesBegan:withEvent:",
+        "touchesMoved:withEvent:",
+        "touchesEnded:withEvent:",
+    ]
+    .map(|name| env.objc.lookup_selector(name));
+    let mut class: crate::objc::Class = msg![env; controller class];
+    while class != nil {
+        // The implementations from here on only forward the touch.
+        if matches!(
+            env.objc.get_class_name(class),
+            "UIViewController" | "UIResponder" | "NSObject"
+        ) {
+            return false;
+        }
+        for selector in selectors.into_iter().flatten() {
+            if env.objc.class_has_uninherited_method(class, selector) {
+                return true;
+            }
+        }
+        class = env.objc.get_superclass(class);
+    }
+    false
+}
+
 /// Whether a window contains any real content. Empty helper windows left
 /// behind by completed modal flows (age gate, ATT prompt, ...) have only a
 /// bare, childless plain `UIView` root and must not intercept touches meant
@@ -1061,6 +1128,9 @@ fn touchhle_window_has_content(env: &mut Environment, window: id) -> bool {
         if env.objc.get_class_name(root_class) != "UIView" {
             return true;
         }
+        if touchhle_controller_handles_touches(env, root) {
+            return true;
+        }
         let layer: id = msg![env; root layer];
         if layer != nil {
             let layer_class: crate::objc::Class = msg![env; layer class];
@@ -1078,7 +1148,8 @@ fn touchhle_window_has_content(env: &mut Environment, window: id) -> bool {
 
 /// Returns true for a view that cannot itself be a meaningful touch target:
 /// a leaf `UIView` or the emulator's navigation container, with no
-/// gesture recognizers, no layer contents, and a clear background.
+/// gesture recognizers, no layer contents, a clear background, and no view
+/// controller that handles touches.
 fn touchhle_is_empty_overlay(env: &mut Environment, view: id) -> bool {
     let class: crate::objc::Class = msg![env; view class];
     match env.objc.get_class_name(class) {
@@ -1093,6 +1164,9 @@ fn touchhle_is_empty_overlay(env: &mut Environment, view: id) -> bool {
         // first. The transparent wrapper itself has no visible control.
         "TouchHLENavigationControllerView" => {}
         _ => return false,
+    }
+    if touchhle_controller_handles_touches(env, view) {
+        return false;
     }
     let recognizers: id = msg![env; view gestureRecognizers];
     if recognizers != nil {
@@ -1216,6 +1290,10 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
             x: coords.0,
             y: coords.1,
         };
+        // Taking the previous tap means that only an uninterrupted series of
+        // taps counts up: a drag, a cancelled touch or another finger ends it.
+        let last_tap = env.framework_state.uikit.ui_touch.last_tap.take();
+        let tap_count = LastTap::next_count(last_tap, location, timestamp);
         let new_touch: id = msg_class![env; UITouch alloc];
         touch_ivars(env, new_touch, |v| {
             v.window = nil;
@@ -1224,7 +1302,7 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
             v.previous_location = location;
             v.timestamp = timestamp;
             v.phase = UITouchPhaseBegan;
-            v.tap_count = 1;
+            v.tap_count = tap_count;
         });
         env.objc.borrow_mut::<UITouchHostObject>(new_touch).start_location = location;
         autorelease(env, new_touch);
@@ -1651,6 +1729,14 @@ fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>) {
             v.timestamp = timestamp;
             v.phase = UITouchPhaseEnded;
         });
+        let count = touch_ivars(env, touch, |v| v.tap_count);
+        let started_at = env.objc.borrow::<UITouchHostObject>(touch).start_location;
+        env.framework_state.uikit.ui_touch.last_tap =
+            (distance(started_at, location) <= LastTap::MAX_SLIP).then_some(LastTap {
+                location,
+                ended_at: timestamp,
+                count,
+            });
 
         log_swipe_summary(env, touch, view);
 
@@ -1731,6 +1817,8 @@ mod event_dispatch_tests {
             () = msg_super![env; this sendEvent:event];
         }
     }
+
+    fn controller_touch(_: &mut Environment, _: id, _: SEL, _: id, _: id) {}
 
     fn view_touch(env: &mut Environment, this: id, selector: SEL, touches: id, event: id) {
         let touch: id = msg![env; touches anyObject];
@@ -1849,6 +1937,96 @@ mod event_dispatch_tests {
         () = msg![&mut env; view setMultipleTouchEnabled:multi_touch];
         () = msg![&mut env; window makeKeyAndVisible];
         (env, pool, application, window, view, frame)
+    }
+
+    #[test]
+    fn tap_count_needs_a_quick_tap_close_to_the_last_one() {
+        let at = |x, y| CGPoint { x, y };
+        let tap = |count| {
+            Some(LastTap {
+                location: at(100.0, 100.0),
+                ended_at: 5.0,
+                count,
+            })
+        };
+        assert_eq!(LastTap::next_count(None, at(100.0, 100.0), 5.1), 1);
+        assert_eq!(LastTap::next_count(tap(1), at(110.0, 95.0), 5.2), 2);
+        assert_eq!(LastTap::next_count(tap(2), at(110.0, 95.0), 5.2), 3);
+        // too late, too far away
+        assert_eq!(LastTap::next_count(tap(1), at(100.0, 100.0), 5.5), 1);
+        assert_eq!(LastTap::next_count(tap(1), at(200.0, 100.0), 5.1), 1);
+    }
+
+    // The plain view of a view controller is transparent and has no subviews,
+    // but the controller is its next responder and can handle the touch.
+    // https://developer.apple.com/documentation/uikit/uiresponder/next
+    #[test]
+    fn clear_view_is_a_target_if_its_controller_handles_touches() {
+        let _lock = crate::environment::ENVIRONMENT_TEST_LOCK.lock().unwrap();
+        let (mut env, pool, _application, window, view, frame) = setup(true);
+        let env = &mut env;
+        let controller_class = subclass(env, "UIViewController", "TouchDispatchController");
+        let overlay: id = msg_class![env; UIView alloc];
+        let overlay: id = msg![env; overlay initWithFrame:frame];
+        let controller: id = msg![env; controller_class alloc];
+        let controller: id = msg![env; controller init];
+        () = msg![env; controller setView:overlay];
+        () = msg![env; window addSubview:overlay];
+
+        let finger = FingerId::Mouse;
+        let mut target = |env: &mut Environment| -> id {
+            let map = HashMap::from([(finger, (20.0, 30.0))]);
+            handle_event(env, Event::TouchesDown(map.clone()));
+            let touch = env.framework_state.uikit.ui_touch.current_touches[&finger];
+            let target = touch_ivars(env, touch, |v| v.view);
+            handle_event(env, Event::TouchesUp(map));
+            target
+        };
+        assert_eq!(target(env), view);
+
+        let types = env.mem.alloc_and_write_cstr(b"v@:@@");
+        let imp = env.dyld.create_guest_function(
+            &mut env.mem,
+            "[test controller touch]",
+            &(controller_touch as fn(&mut Environment, id, SEL, id, id)),
+        );
+        let selector = env
+            .objc
+            .lookup_selector_or_register("touchesBegan:withEvent:", &mut env.mem);
+        assert!(class_addMethod(
+            env,
+            controller_class,
+            selector,
+            imp.to_ptr(),
+            types.cast_const()
+        ));
+        assert_eq!(target(env), overlay);
+        release(env, pool);
+    }
+
+    // https://developer.apple.com/documentation/uikit/uitouch/tapcount
+    #[test]
+    fn double_taps_are_counted_and_drags_are_not() {
+        let _lock = crate::environment::ENVIRONMENT_TEST_LOCK.lock().unwrap();
+        let (mut env, pool, _application, _window, _view, _frame) = setup(true);
+        let finger = FingerId::Mouse;
+        let mut gesture = |from: Coords, to: Coords| -> u32 {
+            let env = &mut env;
+            handle_event(env, Event::TouchesDown(HashMap::from([(finger, from)])));
+            let touch = env.framework_state.uikit.ui_touch.current_touches[&finger];
+            let count: NSUInteger = msg![env; touch tapCount];
+            if from != to {
+                handle_event(env, Event::TouchesMove(HashMap::from([(finger, to)])));
+            }
+            handle_event(env, Event::TouchesUp(HashMap::from([(finger, to)])));
+            count
+        };
+        assert_eq!(gesture((20.0, 30.0), (20.0, 30.0)), 1);
+        assert_eq!(gesture((22.0, 31.0), (22.0, 31.0)), 2);
+        assert_eq!(gesture((200.0, 300.0), (200.0, 300.0)), 1);
+        assert_eq!(gesture((200.0, 300.0), (200.0, 380.0)), 2);
+        assert_eq!(gesture((200.0, 380.0), (200.0, 380.0)), 1);
+        release(&mut env, pool);
     }
 
     // Check the full application -> window -> view path, including

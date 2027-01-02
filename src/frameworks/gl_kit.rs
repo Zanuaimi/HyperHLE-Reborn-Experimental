@@ -27,7 +27,7 @@ use crate::frameworks::opengles::{glBindFramebuffer, glViewport, with_ctx_and_me
 use crate::frameworks::uikit::ui_view::UIViewHostObject;
 use crate::frameworks::uikit::ui_view_controller::UIViewControllerHostObject;
 use crate::gles::gles11_raw as gl;
-use crate::mem::{ConstPtr, ConstVoidPtr, MutPtr, SafeRead};
+use crate::mem::{ConstPtr, ConstVoidPtr, GuestUSize, MutPtr, SafeRead};
 use crate::objc::{
     id, impl_HostObject_with_superclass, msg, msg_class, msg_super, nil, objc_classes, release,
     retain, Class, ClassExports, HostObject, NSZonePtr, ObjC,

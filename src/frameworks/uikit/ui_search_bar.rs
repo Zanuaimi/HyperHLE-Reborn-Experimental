@@ -8,11 +8,13 @@
 use crate::frameworks::core_graphics::CGRect;
 use crate::frameworks::foundation::{ns_string, NSUInteger};
 use crate::objc::{
-    id, msg, msg_super, nil, objc_classes, release, retain, ClassExports, HostObject, NSZonePtr,
+    id, impl_HostObject_with_superclass, msg, msg_super, nil, objc_classes, release, retain,
+    ClassExports, NSZonePtr,
 };
 
 #[derive(Default)]
 struct UISearchBarHostObject {
+    superclass: super::ui_view::UIViewHostObject,
     delegate: id,
     /// Per-state overrides for `setSearchFieldBackgroundImage:forState:`,
     /// keyed by `UIControlState` (0 = normal). UIKit reference:
@@ -61,7 +63,7 @@ struct UISearchBarHostObject {
     is_first_responder: bool,
 }
 
-impl HostObject for UISearchBarHostObject {}
+impl_HostObject_with_superclass!(UISearchBarHostObject);
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -410,20 +412,19 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 
     let system = std::mem::take(&mut env.framework_state.uikit.ui_responder.system_keyboard);
-    if system {
-        crate::frameworks::uikit::ui_keyboard::post_keyboard_notifications(env, false);
-    }
     env.framework_state.uikit.ui_responder.first_responder = nil;
     env.objc.borrow_mut::<UISearchBarHostObject>(this).is_first_responder = false;
-    if system {
-        crate::frameworks::uikit::ui_keyboard::stop_text_input(env);
-    }
 
     if delegate_alive {
         let selector = env.objc.register_host_selector("searchBarTextDidEndEditing:".to_string(), &mut env.mem);
         if msg![env; delegate respondsToSelector:selector] {
             let _: () = msg![env; delegate searchBarTextDidEndEditing:this];
         }
+    }
+    // The keyboard stays if the delegate moved on to another responder.
+    if system && !env.framework_state.uikit.ui_responder.system_keyboard {
+        crate::frameworks::uikit::ui_keyboard::stop_text_input(env);
+        crate::frameworks::uikit::ui_keyboard::post_keyboard_notifications(env, false);
     }
     true
 }
@@ -563,7 +564,6 @@ pub fn handle_text(env: &mut crate::Environment, search_bar: id, text: String) {
     let _: () = msg![env; search_bar setText:updated];
     let _: () = msg![env; search_bar setNeedsDisplay];
     notify_search_bar_text_changed(env, search_bar, updated);
-    release(env, updated);
     release(env, inserted);
 }
 

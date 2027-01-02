@@ -6,6 +6,7 @@
  */
 //! `AudioUnit.h` (Audio Unit Services)
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use crate::audio::openal::al_types::{ALsizei, ALuint, ALvoid};
@@ -37,7 +38,7 @@ use crate::frameworks::core_foundation::cf_run_loop::CFRunLoopGetMain;
 use crate::frameworks::foundation::ns_dictionary::dict_from_keys_and_objects;
 use crate::frameworks::foundation::ns_run_loop;
 use crate::frameworks::foundation::ns_string;
-use crate::mem::{guest_size_of, ConstVoidPtr, MutPtr, MutVoidPtr, SafeRead};
+use crate::mem::{guest_size_of, ConstVoidPtr, GuestUSize, Mem, MutPtr, MutVoidPtr, SafeRead};
 use crate::objc::{autorelease, id, msg, msg_class};
 
 use super::audio_components::{AURenderCallback, AURenderCallbackStruct, AudioComponentInstance};
@@ -61,6 +62,32 @@ fn interleave_planar_pcm(planes: &[&[u8]], bytes_per_sample: usize) -> Option<Ve
         }
     }
     Some(interleaved)
+}
+
+/// What a render callback left in one buffer of its list. It may point a buffer
+/// to memory of its own instead of filling ours, for example EA's sound engine
+/// in Burnout Crash does that.
+/// <https://developer.apple.com/documentation/audiotoolbox/aurendercallback>
+fn rendered_bytes(
+    mem: &Mem,
+    list: MutVoidPtr,
+    index: GuestUSize,
+    ours: MutVoidPtr,
+    size: GuestUSize,
+) -> Cow<'_, [u8]> {
+    let buffers: MutPtr<AudioBuffer> = (list.cast::<u32>() + 1).cast();
+    let AudioBuffer {
+        data_byte_size,
+        data,
+        ..
+    } = mem.read(buffers + index);
+    if data == ours {
+        return Cow::Borrowed(mem.bytes_at(ours.cast(), size));
+    }
+    if data.is_null() || data_byte_size == 0 {
+        return Cow::Owned(vec![0; size as usize]);
+    }
+    Cow::Borrowed(mem.bytes_at(data.cast(), data_byte_size.min(size)))
 }
 
 fn interleaved_format_for_planar_pcm(
@@ -513,7 +540,11 @@ fn AudioUnitSetProperty(
                 let cb = env
                     .mem
                     .read::<AURenderCallbackStruct, false>(in_data.cast());
-                host_object.render_callback = Some(cb);
+                // This only announces captured audio, so it must not replace
+                // the callback that produces the unit's output.
+                // https://developer.apple.com/library/archive/technotes/tn2091/
+                host_object.input_callback =
+                    (cb.input_proc.addr_with_thumb_bit() != 0).then_some(cb);
                 let proc_copy = cb.input_proc;
                 let ref_con_copy = cb.input_proc_ref_con;
                 log_dbg!(
@@ -559,6 +590,9 @@ fn AudioUnitSetProperty(
                     }
                     kAudioUnitScope_Output => {
                         host_object.output_stream_format = Some(stream_format);
+                        if in_element == 1 {
+                            host_object.mic_stream_format = Some(stream_format);
+                        }
                     }
                     kAudioUnitScope_Input => {
                         host_object.input_stream_format = Some(stream_format);
@@ -612,22 +646,18 @@ fn AudioUnitSetProperty(
                 // AudioUnitRender can fill the guest's buffers with real mic
                 // samples from the host.
                 if in_scope == kAudioUnitScope_Input && in_element == 1 {
-                    if let Some(obj) = env
-                        .framework_state
-                        .audio_toolbox
-                        .audio_components
-                        .audio_component_instances
-                        .get_mut(&in_unit)
-                    {
-                        obj.mic_input_enabled = enabled != 0;
-                    }
-                    // Start/stop the host mic stream so read_mic_chunk()
-                    // actually delivers PCM (games enable input only when the
-                    // user starts recording, so this maps 1:1).
-                    if enabled != 0 {
-                        crate::android_media::start_mic();
-                    } else {
-                        crate::android_media::stop_mic();
+                    let enable = enabled != 0;
+                    // The host stream is refcounted, so only a real change
+                    // may start or stop it.
+                    if host_object.mic_input_enabled != enable {
+                        host_object.mic_input_enabled = enable;
+                        host_object.last_input_time = None;
+                        if enable {
+                            crate::audio::mic::start();
+                            host_object.mic_cursor = crate::audio::mic::total_samples();
+                        } else {
+                            crate::audio::mic::stop();
+                        }
                     }
                 }
             }
@@ -1591,6 +1621,7 @@ fn AudioOutputUnitStop(env: &mut Environment, ci: AudioUnit) -> OSStatus {
         {
             audio_unit_state.started = false;
             audio_unit_state.last_render_time = None;
+            audio_unit_state.last_input_time = None;
             if let Some(al_source) = audio_unit_state.al_source.take() {
                 unsafe {
                     context.SourceStop(al_source);
@@ -1730,8 +1761,8 @@ fn AudioUnitRender(
         }
     };
     if mic_enabled && in_bus_number == 1 {
+        // Pulling captured audio doesn't render the output element.
         fill_mic_input(env, in_unit, in_bus_number, in_number_frames, io_data);
-        render_audio_unit(env, in_unit);
         return 0;
     }
 
@@ -1782,7 +1813,8 @@ fn AudioUnitRender(
 }
 
 /// Fill the caller-provided `AudioBufferList` at `io_data` with microphone
-/// PCM, converted to the unit's input stream format. `mic_input_enabled` is
+/// PCM, converted to the client format of the input element.
+/// `mic_input_enabled` is
 /// tracked per instance from kAudioOutputUnitProperty_EnableIO writes.
 fn fill_mic_input(
     env: &mut Environment,
@@ -1810,7 +1842,7 @@ fn fill_mic_input(
         at.audio_components
             .audio_component_instances
             .get(&audio_unit)
-            .and_then(|obj| obj.input_stream_format)
+            .and_then(|obj| obj.mic_stream_format.or(obj.input_stream_format))
             .unwrap_or_else(|| {
                 at.audio_components
                     .audio_component_instances
@@ -1830,12 +1862,12 @@ fn fill_mic_input(
     };
     let want = ((frames as f64) * host_rate / dst_rate).ceil() as usize;
     // Consume from this unit's own cursor into the shared microphone ring
-    // (see `crate::audio::mic`). The process-wide `read_mic_chunk()` cursor
-    // would make neighbouring render callbacks steal samples from each
-    // other, so every input unit keeps its own position instead. Missing
-    // history (unit enabled long after capture started) jumps to the newest
+    // (see `crate::audio::mic`), so units can't steal samples from each
+    // other. Missing history (unit enabled long after capture started) jumps
+    // to the newest
     // samples; unfilled tails are zeroed, like the AudioQueue input path.
-    let src: Vec<i16> = if crate::android_media::has_microphone() {
+    let src: Vec<i16> = {
+        let ring_total = crate::audio::mic::total_samples();
         let start = {
             let at = &mut env.framework_state.audio_toolbox;
             let obj = at
@@ -1843,70 +1875,208 @@ fn fill_mic_input(
                 .audio_component_instances
                 .get_mut(&audio_unit)
                 .expect("mic-enabled RemoteIO unit must exist");
-            let ring_total = crate::audio::mic::total_samples();
             let cursor = obj.mic_cursor.min(ring_total);
             // The ring keeps roughly two seconds of history.
-            let start =
-                if ring_total - cursor > 2 * (crate::android_media::MIC_SAMPLE_RATE as u64) {
-                    ring_total.saturating_sub(want as u64)
-                } else {
-                    cursor
-                };
-            obj.mic_cursor = ring_total;
+            let start = if ring_total - cursor > 2 * (crate::android_media::MIC_SAMPLE_RATE as u64)
+            {
+                ring_total.saturating_sub(want as u64)
+            } else {
+                cursor
+            };
+            // Only what is handed over is consumed; the rest stays queued.
+            obj.mic_cursor = (start + want as u64).min(ring_total);
             start
         };
         crate::audio::mic::take_samples(start, want)
-    } else {
-        vec![0i16; want]
     };
-
-    // Convert to the requested sample format.
-    let is_float = stream_format.format_flags & crate::frameworks::core_audio_types::kAudioFormatFlagIsFloat
-        != 0;
-    let bytes_per_out = (stream_format.bits_per_channel / 8) as usize;
-    let channels = stream_format.channels_per_frame.max(1) as usize;
-    let mut out: Vec<u8> = Vec::with_capacity(frames as usize * channels * bytes_per_out);
-    for &s in &src {
-        let src_s = s as f32 / 32768.0;
-        for _ in 0..channels {
-            if is_float {
-                match bytes_per_out {
-                    4 => out.extend_from_slice(&src_s.to_le_bytes()),
-                    8 => out.extend_from_slice(&((src_s as f64).to_le_bytes())),
-                    _ => out.extend_from_slice(&s.to_le_bytes()),
-                }
-            } else {
-                match bytes_per_out {
-                    1 => out.push(((s >> 8) as u8).wrapping_add(0x80)),
-                    2 => out.extend_from_slice(&s.to_le_bytes()),
-                    4 => out.extend_from_slice(&((s as i32) << 16).to_le_bytes()),
-                    _ => out.extend_from_slice(&s.to_le_bytes()),
-                }
-            }
-        }
-    }
+    let resampled = resample_mic(&src, host_rate / dst_rate, frames as usize);
 
     // Read the AudioBufferList header and fill every buffer.
-    let list = io_data.cast::<AudioBufferList<1>>();
-    let number_buffers: u32 = env.mem.read(list.cast());
+    let number_buffers: u32 = env.mem.read(io_data.cast());
     // buffers[0] follows the u32 count (sizeof(u32) = 4 bytes).
-    let buf_ptr: MutPtr<AudioBuffer> = (list.cast::<u8>() + 4u32).cast();
-    for i in 0..number_buffers.min(2) as u64 {
-        let b: AudioBuffer = env.mem.read(buf_ptr + (i * 12) as u32);
-        if b.data.is_null() || b.data_byte_size == 0 {
+    let buf_ptr: MutPtr<AudioBuffer> = (io_data.cast::<u8>() + 4u32).cast();
+    let out = encode_mic_pcm(&resampled, &stream_format);
+    for i in 0..number_buffers.min(8) {
+        let mut b: AudioBuffer = env.mem.read(buf_ptr + i);
+        if b.data.is_null() {
+            // The unit provides the memory if the app passes null buffers.
+            // https://developer.apple.com/documentation/audiotoolbox/1438430-audiounitrender
+            b.data = lend_mic_buffer(env, audio_unit, i as usize, out.len() as u32);
+            b.data_byte_size = out.len() as u32;
+            env.mem.write(buf_ptr + i, b);
+            b = env.mem.read(buf_ptr + i);
+        }
+        if b.data_byte_size == 0 {
             continue;
         }
         let n = (b.data_byte_size as usize).min(out.len());
-        let slice = env.mem.bytes_at_mut(b.data.cast(), n as u32);
-        slice.copy_from_slice(&out[..n]);
+        let slice = env.mem.bytes_at_mut(b.data.cast(), b.data_byte_size);
+        slice[..n].copy_from_slice(&out[..n]);
         // Zero the remainder rather than leaving stale guest memory.
-        if n < b.data_byte_size as usize {
-            let rest = env.mem.bytes_at_mut(
-                b.data.cast::<u8>() + n as u32,
-                (b.data_byte_size as usize - n) as u32,
-            );
-            rest.fill(0);
+        slice[n..].fill(0);
+    }
+}
+
+/// Get at least `size` bytes of guest memory owned by the unit for buffer
+/// number `index` of an `AudioUnitRender` call.
+fn lend_mic_buffer(
+    env: &mut Environment,
+    audio_unit: AudioUnit,
+    index: usize,
+    size: u32,
+) -> MutVoidPtr {
+    let buffers = &mut audio_components::State::get(&mut env.framework_state)
+        .audio_component_instances
+        .get_mut(&audio_unit)
+        .expect("mic-enabled RemoteIO unit must exist")
+        .mic_buffers;
+    if buffers.len() <= index {
+        buffers.resize(index + 1, (MutVoidPtr::null(), 0));
+    }
+    if buffers[index].1 < size {
+        if !buffers[index].0.is_null() {
+            env.mem.free(buffers[index].0);
         }
+        buffers[index] = (env.mem.alloc(size), size);
+    }
+    buffers[index].0
+}
+
+/// Linearly interpolate mono host samples to exactly `frames` guest frames.
+/// `step` is the number of host samples per guest frame.
+fn resample_mic(src: &[i16], step: f64, frames: usize) -> Vec<i16> {
+    let Some(last) = src.len().checked_sub(1) else {
+        return vec![0; frames];
+    };
+    (0..frames)
+        .map(|frame| {
+            let position = frame as f64 * step;
+            let index = (position as usize).min(last);
+            let next = (index + 1).min(last);
+            let fraction = position.fract();
+            let (a, b) = (f64::from(src[index]), f64::from(src[next]));
+            (a + (b - a) * fraction).round() as i16
+        })
+        .collect()
+}
+
+/// Encode mono samples as one buffer of the guest's linear PCM format. A
+/// non-interleaved format has one channel per buffer.
+fn encode_mic_pcm(samples: &[i16], format: &AudioStreamBasicDescription) -> Vec<u8> {
+    let flags = format.format_flags;
+    let is_float = flags & kAudioFormatFlagIsFloat != 0;
+    let is_big_endian = flags & kAudioFormatFlagIsBigEndian != 0;
+    let channels = if flags & kAudioFormatFlagIsNonInterleaved != 0 {
+        1
+    } else {
+        format.channels_per_frame.clamp(1, 8) as usize
+    };
+    // kLinearPCMFormatFlagsSampleFractionMask: iOS's canonical Audio Unit
+    // sample type is 8.24 fixed point, where full scale is 1 << 24.
+    // https://developer.apple.com/documentation/coreaudiotypes/klinearpcmformatflagssamplefractionmask
+    let fraction_bits = (flags >> 7) & 0x3f;
+    let bits = format.bits_per_channel;
+    let mut out = Vec::with_capacity(samples.len() * channels * (bits / 8) as usize);
+    for &sample in samples {
+        let mut bytes = match (bits, is_float) {
+            (32, true) => (f32::from(sample) / 32768.0).to_le_bytes().to_vec(),
+            (64, true) => (f64::from(sample) / 32768.0).to_le_bytes().to_vec(),
+            (8, _) => {
+                let signed = (sample >> 8) as u8;
+                vec![if flags & kAudioFormatFlagIsSignedInteger != 0 {
+                    signed
+                } else {
+                    signed.wrapping_add(0x80)
+                }]
+            }
+            (24, _) => (i32::from(sample) << 8).to_le_bytes()[..3].to_vec(),
+            (32, _) => {
+                let shift = if (15..=31).contains(&fraction_bits) {
+                    fraction_bits - 15
+                } else {
+                    16
+                };
+                (i32::from(sample) << shift).to_le_bytes().to_vec()
+            }
+            _ => sample.to_le_bytes().to_vec(),
+        };
+        if is_big_endian {
+            bytes.reverse();
+        }
+        for _ in 0..channels {
+            out.extend_from_slice(&bytes);
+        }
+    }
+    out
+}
+
+/// How many `frames`-sized slices are due after `elapsed`, and how much time
+/// they cover. A long stall is skipped instead of being caught up in a burst.
+fn due_input_slices(elapsed: Duration, frames: u32, sample_rate: f64) -> (u32, Duration) {
+    const MAX_SLICES: u32 = 4;
+    let slice = Duration::from_secs_f64(f64::from(frames) / sample_rate);
+    let due = (elapsed.as_secs_f64() / slice.as_secs_f64()) as u32;
+    if due > MAX_SLICES {
+        (1, elapsed)
+    } else {
+        (due, slice * due)
+    }
+}
+
+/// Call the app's input callback for each slice of captured audio. The app
+/// gets no buffers and pulls the audio with `AudioUnitRender` on bus 1.
+/// <https://developer.apple.com/library/archive/technotes/tn2091/>
+fn pump_input_callback(env: &mut Environment, audio_unit: AudioUnit) {
+    let toolbox = &mut env.framework_state.audio_toolbox;
+    let hardware_rate = toolbox.audio_session.current_hardware_sample_rate;
+    let io_duration = f64::from(toolbox.audio_session.current_hardware_io_buffer_duration);
+    let now = Instant::now();
+    let Some(unit) = toolbox
+        .audio_components
+        .audio_component_instances
+        .get_mut(&audio_unit)
+    else {
+        return;
+    };
+    let Some(callback) = unit.input_callback else {
+        return;
+    };
+    if !unit.mic_input_enabled {
+        return;
+    }
+    let format = unit.mic_stream_format.unwrap_or(unit.global_stream_format);
+    let sample_rate = audio_unit_render_sample_rate(&format, hardware_rate);
+    let frames = frames_per_slice(io_duration, sample_rate, unit.maximum_frames_per_slice);
+    let last = *unit.last_input_time.get_or_insert(now);
+    let (slices, covered) = due_input_slices(now.duration_since(last), frames, sample_rate);
+    if slices == 0 {
+        return;
+    }
+    let mut sample_time = unit.input_sample_time;
+    unit.last_input_time = Some(last + covered);
+    unit.input_sample_time += f64::from(slices * frames);
+
+    let AURenderCallbackStruct {
+        input_proc,
+        input_proc_ref_con,
+    } = callback;
+    for _ in 0..slices {
+        let action_flags = env.mem.alloc_and_write(0u32);
+        let timestamp = alloc_render_timestamp(env, sample_time);
+        let _: OSStatus = input_proc.call_from_host(
+            env,
+            (
+                input_proc_ref_con,
+                action_flags,
+                timestamp.cast_const(),
+                1u32,
+                frames,
+                MutVoidPtr::null(),
+            ),
+        );
+        env.mem.free(action_flags.cast_void());
+        env.mem.free(timestamp);
+        sample_time += f64::from(frames);
     }
 }
 
@@ -2018,13 +2188,12 @@ fn render_audio_unit_buses(
     };
 
     // Готовим план: список
-    // (bus_id, callback, al_source, last_render_time, fmt, sr, has_in_fmt,
+    // (bus_id, callback, al_source, fmt, sr, has_in_fmt,
     //  sample_time).
     let plan: Vec<(
         u32,
         AURenderCallbackStruct,
         ALuint,
-        Instant,
         AudioStreamBasicDescription,
         f64,
         bool,
@@ -2064,7 +2233,7 @@ fn render_audio_unit_buses(
         };
         let mut v = Vec::new();
         for (bus_id, bus) in obj.mixer_buses.iter() {
-            let (Some(cb), Some(src), Some(last)) =
+            let (Some(cb), Some(src), Some(_)) =
                 (bus.render_callback, bus.al_source, bus.last_render_time)
             else {
                 continue;
@@ -2082,10 +2251,14 @@ fn render_audio_unit_buses(
                     }
                 });
             let bus_sr = audio_unit_render_sample_rate(&fmt, hardware_sr);
-            v.push((*bus_id, cb, src, last, fmt, bus_sr, has_in_fmt, bus.sample_time));
+            v.push((*bus_id, cb, src, fmt, bus_sr, has_in_fmt, bus.sample_time));
         }
         v
     };
+    let maximum_frames = audio_components::State::get(&mut env.framework_state)
+        .audio_component_instances
+        .get(&audio_unit)
+        .map_or(0, |unit| unit.maximum_frames_per_slice);
     if plan.is_empty() {
         return;
     }
@@ -2100,7 +2273,6 @@ fn render_audio_unit_buses(
         bus_id,
         callback,
         al_source,
-        last_render_time,
         fmt,
         bus_sr,
         has_in_fmt,
@@ -2128,17 +2300,12 @@ fn render_audio_unit_buses(
                 context.GetSourcei(al_source, AL_BUFFERS_PROCESSED, &mut processed);
             }
         }
-        let elapsed = now.duration_since(last_render_time);
-        let nominal_frames = ((env
+        let io_duration = env
             .framework_state
             .audio_toolbox
             .audio_session
-            .current_hardware_io_buffer_duration as f64)
-            * bus_sr) as u32;
-        let mut frames = ((elapsed.as_secs_f64() * bus_sr) as u32).clamp(64, 4096);
-        if !matches!(schedule, RenderSchedule::RunLoop) {
-            frames = nominal_frames.clamp(64, 4096);
-        }
+            .current_hardware_io_buffer_duration;
+        let frames = frames_per_slice(io_duration.into(), bus_sr, maximum_frames);
         let remaining = (queued - processed).max(0);
         let render_passes = schedule.refill_count(remaining, frames, bus_sr);
         if render_passes == 0 {
@@ -2181,7 +2348,7 @@ fn render_audio_unit_buses(
         } else {
             fmt.channels_per_frame.max(1) * bytes_per_sample
         };
-        let mut buffer_size = frames * bytes_per_frame;
+        let buffer_size = frames * bytes_per_frame;
         if buffer_size == 0 {
             continue;
         }
@@ -2210,10 +2377,15 @@ fn render_audio_unit_buses(
         let input_proc_ref = callback.input_proc_ref_con;
 
         for audio_pass in 0..render_passes {
-            if audio_pass > 0 {
-                frames = nominal_frames.clamp(64, 4096);
-                buffer_size = frames * bytes_per_frame;
-                if buffer_size == 0 {
+            let pause = schedule.pause_before(audio_pass, remaining, frames, bus_sr);
+            if let Some(pause) = pause {
+                env.sleep_guest(pause);
+                // Other threads may have stopped or disposed of the unit.
+                let source = audio_components::State::get(&mut env.framework_state)
+                    .audio_component_instances
+                    .get(&audio_unit)
+                    .and_then(|unit| unit.mixer_buses.get(&bus_id)?.al_source);
+                if source != Some(al_source) {
                     break;
                 }
             }
@@ -2313,16 +2485,15 @@ fn render_audio_unit_buses(
                     &[],
                 )
             } else if let Some(right) = second_buffer_data {
-                let planes = [
-                    env.mem.bytes_at(buffer_data.cast(), buffer_size),
-                    env.mem.bytes_at(right.cast(), buffer_size),
-                ];
-                let interleaved =
-                    interleave_planar_pcm(&planes, bytes_per_sample as usize).unwrap_or_default();
+                let left = rendered_bytes(&env.mem, abl, 0, buffer_data, buffer_size);
+                let right = rendered_bytes(&env.mem, abl, 1, right, buffer_size);
+                let interleaved = interleave_planar_pcm(&[&left, &right], bytes_per_sample as usize)
+                    .unwrap_or_default();
                 let interleaved_format = interleaved_format_for_planar_pcm(fmt);
                 decode_buffer_from_bytes(&interleaved_format, &interleaved, &[])
             } else {
-                decode_buffer(&env.mem, &fmt, buffer_data.cast(), buffer_size, &[])
+                let bytes = rendered_bytes(&env.mem, abl, 0, buffer_data, buffer_size);
+                decode_buffer_from_bytes(&fmt, &bytes, &[])
             };
             if processed.is_empty() {
                 log_once!(
@@ -2421,6 +2592,15 @@ fn render_audio_unit_buses(
     }
 }
 
+/// How many frames a callback is asked for: one I/O buffer, also if it comes
+/// late, and never more than `kAudioUnitProperty_MaximumFramesPerSlice`. Apps
+/// size their own buffers from these. Tetris overwrote its memory when it was
+/// asked for more.
+/// <https://developer.apple.com/library/archive/documentation/MusicAudio/Conceptual/AudioUnitHostingGuide_iOS/ConstructingAudioUnitApps/ConstructingAudioUnitApps.html>
+fn frames_per_slice(io_duration: f64, sample_rate: f64, maximum: u32) -> u32 {
+    ((io_duration * sample_rate).round() as u32).clamp(64, maximum.max(64))
+}
+
 #[derive(Clone, Copy)]
 enum RenderSchedule {
     RunLoop,
@@ -2447,6 +2627,24 @@ impl RenderSchedule {
         };
         (target - remaining).max(0) as usize
     }
+
+    /// iOS calls back once per I/O buffer. An app that mixes in a thread of its
+    /// own, like FMOD, has only a few mixed blocks ready and repeats one if it
+    /// is called too often in a row. Once two buffers guard against a gap, let
+    /// that thread run for a moment before each further callback.
+    fn pause_before(
+        self,
+        pass: usize,
+        remaining: i32,
+        frames: u32,
+        sample_rate: f64,
+    ) -> Option<Duration> {
+        let has_reserve = pass > 0 && pass as i32 + remaining >= 2;
+        (matches!(self, Self::Worker(_)) && has_reserve).then(|| {
+            let buffer = Duration::from_secs_f64(f64::from(frames) / sample_rate);
+            (buffer / 8).min(Duration::from_millis(2))
+        })
+    }
 }
 
 /// `kAudioUnitRenderAction_PreRender` / `PostRender` flags passed to render
@@ -2467,25 +2665,27 @@ fn pump_render_notifies(
     last_render_time: Instant,
     sample_time: f64,
 ) {
-    let has_notifies = audio_components::State::get(&mut env.framework_state)
+    let maximum_frames = match audio_components::State::get(&mut env.framework_state)
         .audio_component_instances
         .get(&audio_unit)
-        .is_some_and(|obj| !obj.render_notifies.is_empty());
-    if !has_notifies {
-        return;
-    }
+    {
+        Some(unit) if !unit.render_notifies.is_empty() => unit.maximum_frames_per_slice,
+        _ => return,
+    };
     let io_buffer_duration = env
         .framework_state
         .audio_toolbox
         .audio_session
         .current_hardware_io_buffer_duration as f64;
-    let nominal_frames = ((io_buffer_duration * sample_rate) as u32).clamp(64, 4096);
+    let frames = frames_per_slice(io_buffer_duration, sample_rate, maximum_frames);
     let now = Instant::now();
-    let elapsed_frames = (now.duration_since(last_render_time).as_secs_f64() * sample_rate) as u32;
-    if elapsed_frames < nominal_frames {
+    let slice = Duration::from_secs_f64(f64::from(frames) / sample_rate);
+    let elapsed = now.duration_since(last_render_time);
+    if elapsed < slice {
         return;
     }
-    let frames = elapsed_frames.min(4096);
+    // Catch up with a short delay, but not with a long pause.
+    let covered = if elapsed < slice * 4 { slice } else { elapsed };
 
     // Hand over silence in the unit's format: one buffer, or one per channel
     // for non-interleaved formats.
@@ -2556,7 +2756,7 @@ fn pump_render_notifies(
         .audio_component_instances
         .get_mut(&audio_unit)
     {
-        obj.last_render_time = Some(now);
+        obj.last_render_time = Some(last_render_time + covered);
         obj.sample_time = sample_time + f64::from(frames);
     }
 }
@@ -2582,6 +2782,7 @@ fn render_output(env: &mut Environment, audio_unit: AudioUnit, schedule: RenderS
         last_queued_buffers,
         callback,
         start_sample_time,
+        maximum_frames,
     ) = {
         let at = &mut env.framework_state.audio_toolbox;
         let Some(obj) = at
@@ -2609,6 +2810,7 @@ fn render_output(env: &mut Environment, audio_unit: AudioUnit, schedule: RenderS
             obj.last_queued_buffers,
             obj.render_callback,
             obj.sample_time,
+            obj.maximum_frames_per_slice,
         )
     };
 
@@ -2623,6 +2825,15 @@ fn render_output(env: &mut Environment, audio_unit: AudioUnit, schedule: RenderS
 
     if is_running {
         log_once!("render_audio_unit: skipped (already running handler)");
+        return;
+    }
+    pump_input_callback(env, audio_unit);
+    if !audio_components::State::get(&mut env.framework_state)
+        .audio_component_instances
+        .get(&audio_unit)
+        .is_some_and(|unit| unit.started)
+    {
+        // The callback stopped or disposed the unit.
         return;
     }
 
@@ -2700,14 +2911,12 @@ fn render_output(env: &mut Environment, audio_unit: AudioUnit, schedule: RenderS
         }
     }
 
-    let target_frames = (sample_rate
-        * env
-            .framework_state
-            .audio_toolbox
-            .audio_session
-            .current_hardware_io_buffer_duration as f64)
-        .round() as u32;
-    let frames = target_frames.clamp(64, 2048);
+    let io_duration = env
+        .framework_state
+        .audio_toolbox
+        .audio_session
+        .current_hardware_io_buffer_duration;
+    let frames = frames_per_slice(io_duration.into(), sample_rate, maximum_frames);
     let remaining_buffers = (queued_buffers - processed_buffers).max(0);
     let render_passes = schedule.refill_count(remaining_buffers, frames, sample_rate);
     if render_passes == 0 {
@@ -2790,7 +2999,19 @@ fn render_output(env: &mut Environment, audio_unit: AudioUnit, schedule: RenderS
     // `AudioTimeStamp` below and advanced by every render pass.
     let mut sample_time = start_sample_time;
 
-    for _ in 0..render_passes {
+    for pass in 0..render_passes {
+        let pause = schedule.pause_before(pass, remaining_buffers, frames, sample_rate);
+        if let Some(pause) = pause {
+            env.sleep_guest(pause);
+            // Other threads may have stopped or disposed of the unit.
+            let source = audio_components::State::get(&mut env.framework_state)
+                .audio_component_instances
+                .get(&audio_unit)
+                .and_then(|unit| unit.al_source);
+            if source != Some(al_source) {
+                break;
+            }
+        }
         // Восстанавливаем логику из оригинала: Resident Evil 4 ожидает 2 буфера
         let (audio_buffer_list, buffer1_data, buffer2_data): (
             MutVoidPtr,
@@ -2906,12 +3127,12 @@ fn render_output(env: &mut Environment, audio_unit: AudioUnit, schedule: RenderS
         } else if planar_stereo_buffers {
             match buffer2_data {
                 Some(buffer2_data) => {
-                    let planes = [
-                        env.mem.bytes_at(buffer1_data.cast(), buffer_size),
-                        env.mem.bytes_at(buffer2_data.cast(), buffer_size),
-                    ];
-                    let interleaved = interleave_planar_pcm(&planes, bytes_per_sample as usize)
-                        .unwrap_or_default();
+                    let list = audio_buffer_list;
+                    let left = rendered_bytes(&env.mem, list, 0, buffer1_data, buffer_size);
+                    let right = rendered_bytes(&env.mem, list, 1, buffer2_data, buffer_size);
+                    let interleaved =
+                        interleave_planar_pcm(&[&left, &right], bytes_per_sample as usize)
+                            .unwrap_or_default();
                     let interleaved_format = interleaved_format_for_planar_pcm(stream_format);
                     decode_buffer_from_bytes(&interleaved_format, &interleaved, &[])
                 }
@@ -2924,13 +3145,9 @@ fn render_output(env: &mut Environment, audio_unit: AudioUnit, schedule: RenderS
                 ),
             }
         } else {
-            decode_buffer(
-                &env.mem,
-                &stream_format,
-                buffer1_data.cast(),
-                buffer_size,
-                &[],
-            )
+            let bytes =
+                rendered_bytes(&env.mem, audio_buffer_list, 0, buffer1_data, buffer_size);
+            decode_buffer_from_bytes(&stream_format, &bytes, &[])
         };
         let output_sample_rate = if decoded_sample_rate > 0 {
             decoded_sample_rate
@@ -3045,7 +3262,7 @@ pub const FUNCTIONS: FunctionExports = &[
 mod tests {
     use super::{
         audio_unit_render_sample_rate, interleave_planar_pcm, interleaved_format_for_planar_pcm,
-        uses_planar_stereo_buffers,
+        rendered_bytes, uses_planar_stereo_buffers, AudioBuffer,
     };
     use crate::audio::openal::AL_FORMAT_STEREO16;
     use crate::frameworks::audio_toolbox::audio_queue::decode_buffer_from_bytes;
@@ -3053,6 +3270,90 @@ mod tests {
         kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked,
         kAudioFormatFlagIsSignedInteger, kAudioFormatLinearPCM, AudioStreamBasicDescription,
     };
+
+    #[test]
+    fn render_callback_can_replace_the_buffer() {
+        let mut mem = crate::mem::Mem::new();
+        // The first allocation can be at address zero here.
+        mem.alloc(16);
+        let ours = mem.alloc(4);
+        mem.bytes_at_mut(ours.cast(), 4).fill(1);
+        let app = mem.alloc(4);
+        mem.bytes_at_mut(app.cast(), 4).fill(2);
+        let list = mem.alloc(16);
+        mem.write(list.cast(), 1u32);
+        let mut left_by_callback = |data, data_byte_size| {
+            let buffer = AudioBuffer {
+                number_channels: 1,
+                data_byte_size,
+                data,
+            };
+            mem.write((list.cast::<u32>() + 1).cast(), buffer);
+            rendered_bytes(&mem, list, 0, ours, 4).into_owned()
+        };
+        assert_eq!(left_by_callback(ours, 4), [1; 4]);
+        assert_eq!(left_by_callback(app, 4), [2; 4]);
+        assert_eq!(left_by_callback(app, 2), [2; 2]);
+        assert_eq!(left_by_callback(crate::mem::Ptr::null(), 4), [0; 4]);
+    }
+
+    fn pcm_format(flags: u32, bits: u32, channels: u32) -> AudioStreamBasicDescription {
+        AudioStreamBasicDescription {
+            sample_rate: 22_050.0,
+            format_id: kAudioFormatLinearPCM,
+            format_flags: flags,
+            bytes_per_packet: channels * bits / 8,
+            frames_per_packet: 1,
+            bytes_per_frame: channels * bits / 8,
+            channels_per_frame: channels,
+            bits_per_channel: bits,
+            _reserved: 0,
+        }
+    }
+
+    #[test]
+    fn mic_input_is_resampled_to_the_requested_frames() {
+        let source: Vec<i16> = (0..8).map(|n| n * 100).collect();
+        assert_eq!(super::resample_mic(&source, 2.0, 4), [0, 200, 400, 600]);
+        assert_eq!(super::resample_mic(&source, 0.5, 4), [0, 50, 100, 150]);
+        assert_eq!(super::resample_mic(&[], 1.0, 2), [0, 0]);
+    }
+
+    #[test]
+    fn mic_input_uses_the_guest_sample_encoding() {
+        let signed = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+        let stereo = super::encode_mic_pcm(&[0x1234], &pcm_format(signed, 16, 2));
+        assert_eq!(stereo, [0x34, 0x12, 0x34, 0x12]);
+        let float = super::encode_mic_pcm(&[-16384], &pcm_format(kAudioFormatFlagIsFloat, 32, 1));
+        assert_eq!(float, (-0.5f32).to_le_bytes());
+        // Canonical non-interleaved 8.24: half scale is 1 << 23.
+        let flags = signed | kAudioFormatFlagIsNonInterleaved | (24 << 7);
+        let fixed = super::encode_mic_pcm(&[16384], &pcm_format(flags, 32, 2));
+        assert_eq!(fixed, (1i32 << 23).to_le_bytes());
+    }
+
+    #[test]
+    fn input_callbacks_follow_the_sample_clock() {
+        use std::time::Duration;
+        let due = |ms| super::due_input_slices(Duration::from_millis(ms), 441, 44_100.0);
+        assert_eq!(due(9).0, 0);
+        assert_eq!(due(25), (2, Duration::from_millis(20)));
+        // A stall doesn't cause a burst of stale callbacks.
+        assert_eq!(due(500), (1, Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn callbacks_get_one_io_buffer_within_the_limit() {
+        // The duration that the audio session reports without a preference.
+        let default = f64::from(0.023_220_f32);
+        assert_eq!(super::frames_per_slice(default, 44_100.0, 1024), 1024);
+        assert_eq!(super::frames_per_slice(default, 22_050.0, 1024), 512);
+        assert_eq!(super::frames_per_slice(default, 48_000.0, 1024), 1024);
+        assert_eq!(super::frames_per_slice(0.093, 44_100.0, 1024), 1024);
+        assert_eq!(super::frames_per_slice(0.093, 44_100.0, 4096), 4096);
+        assert_eq!(super::frames_per_slice(0.005, 44_100.0, 4096), 221);
+        assert_eq!(super::frames_per_slice(0.0, 44_100.0, 0), 64);
+    }
 
     #[test]
     fn worker_depth_accounts_for_the_playing_buffer_and_sample_rate() {
@@ -3073,6 +3374,15 @@ mod tests {
         assert_eq!(steady.refill_count(0, 1024, 48_000.0), 6);
         assert_eq!(steady.refill_count(0, 64, 48_000.0), 6);
         assert_eq!(RunLoop.refill_count(6, 1024, 24_000.0), 1);
+
+        // A burst of callbacks only fills up the reserve against a gap.
+        let pause = |pass, remaining| priming.pause_before(pass, remaining, 1024, 24_000.0);
+        assert_eq!(pause(0, 5), None);
+        assert_eq!(pause(1, 0), None);
+        assert_eq!(pause(1, 1), Some(Duration::from_millis(2)));
+        assert_eq!(pause(2, 0), Some(Duration::from_millis(2)));
+        assert!(priming.pause_before(2, 0, 64, 48_000.0) < Some(Duration::from_micros(200)));
+        assert_eq!(RunLoop.pause_before(3, 3, 1024, 24_000.0), None);
     }
 
     fn planar_f32_stereo_format() -> AudioStreamBasicDescription {

@@ -10,12 +10,11 @@ use crate::frameworks::core_graphics::{CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::get_static_str;
 use crate::frameworks::foundation::{ns_string, NSInteger, NSRange, NSUInteger};
 use crate::frameworks::uikit::ui_font::{UITextAlignment, UITextAlignmentLeft};
-use crate::frameworks::uikit::ui_keyboard::post_visibility_notification;
-use crate::frameworks::uikit::ui_view::ui_alert_view;
-use crate::frameworks::uikit::ui_view::ui_window::{
-    UIKeyboardDidHideNotification, UIKeyboardDidShowNotification, UIKeyboardWillHideNotification,
-    UIKeyboardWillShowNotification,
+use crate::frameworks::uikit::ui_keyboard::{
+    post_text_field_notifications, UIKeyboardWillHideNotification,
 };
+use crate::frameworks::uikit::ui_nib::{set_archived_properties, Archived};
+use crate::frameworks::uikit::ui_view::ui_alert_view;
 use crate::impl_HostObject_with_superclass;
 use crate::objc::{
     autorelease, id, msg, msg_class, msg_super, nil, objc_classes, release, retain, todo_objc_setter,
@@ -191,6 +190,19 @@ fn field_content_rect(env: &mut Environment, field: id, mut bounds: CGRect) -> C
     bounds
 }
 
+
+/// The archived `UITextInputTraits`, for [set_archived_properties].
+pub const TEXT_INPUT_TRAITS: &[(&str, &str, Archived)] = &[
+    ("UIAutocapitalizationType", "setAutocapitalizationType:", Archived::Integer),
+    ("UIAutocorrectionType", "setAutocorrectionType:", Archived::Integer),
+    ("UISpellCheckingType", "setSpellCheckingType:", Archived::Integer),
+    ("UIKeyboardType", "setKeyboardType:", Archived::Integer),
+    ("UIKeyboardAppearance", "setKeyboardAppearance:", Archived::Integer),
+    ("UIReturnKeyType", "setReturnKeyType:", Archived::Integer),
+    ("UIEnablesReturnKeyAutomatically", "setEnablesReturnKeyAutomatically:", Archived::Bool),
+    ("UISecureTextEntry", "setSecureTextEntry:", Archived::Bool),
+];
+
 fn layout_text_label(env: &mut Environment, text_field: id) {
     let label = env
         .objc
@@ -301,28 +313,17 @@ pub const CLASSES: ClassExports = objc_classes! {
         () = msg![env; this setTextAlignment:align];
     }
 
-    for (key, selector) in [("UIBackground", "setBackground:"),
-                            ("UIDisabledBackground", "setDisabledBackground:"),
-                            ("UIPlaceholder", "setPlaceholder:")] {
-        let key = get_static_str(env, key);
-        if msg![env; coder containsValueForKey:key] {
-            let value: id = msg![env; coder decodeObjectForKey:key];
-            let selector = env.objc.register_host_selector(selector.into(), &mut env.mem);
-            () = msg![env; this performSelector:selector withObject:value];
-        }
-    }
-    for key in ["UIBorderStyle", "UIKeyboardType", "UIReturnKeyType", "UIAutocorrectionType"] {
-        let key_string = get_static_str(env, key);
-        if msg![env; coder containsValueForKey:key_string] {
-            let value: NSInteger = msg![env; coder decodeIntegerForKey:key_string];
-            match key {
-                "UIBorderStyle" => { () = msg![env; this setBorderStyle:value]; }
-                "UIKeyboardType" => { () = msg![env; this setKeyboardType:value]; }
-                "UIReturnKeyType" => { () = msg![env; this setReturnKeyType:value]; }
-                _ => { () = msg![env; this setAutocorrectionType:value]; }
-            }
-        }
-    }
+    set_archived_properties(env, this, coder, &[
+        ("UIPlaceholder", "setPlaceholder:", Archived::Object),
+        ("UIBorderStyle", "setBorderStyle:", Archived::Integer),
+        ("UIBackground", "setBackground:", Archived::Object),
+        ("UIDisabledBackground", "setDisabledBackground:", Archived::Object),
+        ("UIClearButtonMode", "setClearButtonMode:", Archived::Integer),
+        ("UIClearsOnBeginEditing", "setClearsOnBeginEditing:", Archived::Bool),
+        ("UIAdjustsFontSizeToFit", "setAdjustsFontSizeToFitWidth:", Archived::Bool),
+        ("UIMinimumFontSize", "setMinimumFontSize:", Archived::Float),
+    ]);
+    set_archived_properties(env, this, coder, TEXT_INPUT_TRAITS);
 
     layout_text_label(env, this);
     this
@@ -697,13 +698,12 @@ pub const CLASSES: ClassExports = objc_classes! {
     let system = crate::frameworks::uikit::ui_responder::uses_system_keyboard(env, this);
     env.framework_state.uikit.ui_responder.system_keyboard = system;
     if system {
-        post_visibility_notification(env, UIKeyboardWillShowNotification, this);
+        post_text_field_notifications(env, true, this);
     }
 
     env.framework_state.uikit.ui_responder.first_responder = this;
     if system {
         crate::frameworks::uikit::ui_keyboard::start_text_input(env);
-        post_visibility_notification(env, UIKeyboardDidShowNotification, this);
     }
 
     env.objc.borrow_mut::<UITextFieldHostObject>(this).editing = true;
@@ -745,16 +745,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     () = msg![env; this layoutIfNeeded];
     env.framework_state.uikit.ui_responder.first_responder = nil;
 
+    // The delegate can drop the last reference to the text field.
+    retain(env, this);
+    autorelease(env, this);
     let center: id = msg_class![env; NSNotificationCenter defaultCenter];
     let system = std::mem::take(&mut env.framework_state.uikit.ui_responder.system_keyboard);
-    if system {
-        post_visibility_notification(env, UIKeyboardWillHideNotification, this);
-    }
-
     env.framework_state.uikit.ui_responder.first_responder = nil;
     if system {
         crate::frameworks::uikit::ui_keyboard::stop_text_input(env);
-        post_visibility_notification(env, UIKeyboardDidHideNotification, this);
+        post_text_field_notifications(env, false, this);
     }
 
         super::send_actions(env, this, nil, super::UIControlEventEditingDidEnd);
@@ -945,7 +944,7 @@ fn insert_text(env: &mut Environment, text_field: id, text: String) {
 
     if should {
         let new_text: id = if selected {
-            retain(env, txt)
+            txt
         } else {
             msg![env; curr_text stringByAppendingString:txt]
         };

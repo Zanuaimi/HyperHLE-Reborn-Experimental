@@ -18,7 +18,7 @@ use super::classes::IvarInfo;
 use super::{id, msg, nil, release, retain, Class, ClassHostObject, ObjC, SEL};
 use crate::mem::{
     guest_size_of, ConstPtr, ConstVoidPtr, GuestISize, GuestUSize, Mem, MutPtr, MutVoidPtr, Ptr,
-    SafeRead,
+    SafeRead, SafeWrite,
 };
 use crate::{Environment, MutexType};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -110,6 +110,118 @@ pub fn property_copyAttributeValue(
     MutPtr::null()
 }
 
+
+/// `objc_property_attribute_t` from `<objc/runtime.h>`: two guest cstring
+/// pointers, `name` (the one-letter attribute code) and `value` (may be
+/// NULL).
+#[repr(C, packed)]
+pub struct objc_property_attribute_t {
+    pub(super) name: ConstPtr<u8>,
+    pub(super) value: ConstPtr<u8>,
+}
+unsafe impl SafeRead for objc_property_attribute_t {}
+
+/// Splits an attribute string such as `T@"NSString",&,N,V_name` into
+/// `(code, value)` pairs. Commas inside a quoted type encoding do not
+/// separate entries.
+fn split_property_attributes(attributes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut entries = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let mut quoted = false;
+    for &byte in attributes {
+        match byte {
+            b'"' => {
+                quoted = !quoted;
+                current.push(byte);
+            }
+            b',' if !quoted => {
+                if !current.is_empty() {
+                    entries.push(current.clone());
+                    current.clear();
+                }
+            }
+            _ => current.push(byte),
+        }
+    }
+    if !current.is_empty() {
+        entries.push(current);
+    }
+    entries
+        .into_iter()
+        .filter_map(|entry| {
+            let (&code, value) = entry.split_first()?;
+            Some((code, value.to_vec()))
+        })
+        .collect()
+}
+
+/// `objc_property_attribute_t *property_copyAttributeList(
+///     objc_property_t property, unsigned int *outCount)`
+///
+/// Parses the comma-separated attribute string stored in the guest's
+/// property metadata into the documented array of name/value pairs. Like in
+/// Apple's runtime, the array ends with an empty pair, and it shares one
+/// allocation with the strings because the app only frees the array.
+/// <https://github.com/apple-oss-distributions/objc4/blob/main/runtime/objc-runtime-new.mm>
+/// <https://developer.apple.com/documentation/objectivec/1418670-property_copyattributelist>
+pub fn property_copyAttributeList(
+    env: &mut Environment,
+    property: ConstVoidPtr,
+    out_count: MutPtr<u32>,
+) -> MutPtr<objc_property_attribute_t> {
+    if !out_count.is_null() {
+        env.mem.write(out_count, 0);
+    }
+    if property.is_null() {
+        return MutPtr::null();
+    }
+    let metadata: property_t = env.mem.read(property.cast());
+    if metadata.attributes.is_null() {
+        return MutPtr::null();
+    }
+    let attributes = env.mem.cstr_at(metadata.attributes).to_vec();
+    // An attribute code is always a single character, the rest is the value
+    // (e.g. `T@"NSString"` and `V_name`). Commas inside a quoted type
+    // encoding do not separate entries.
+    let entries = split_property_attributes(&attributes);
+    let count = entries.len() as u32;
+    if count == 0 {
+        return MutPtr::null();
+    }
+    let array_size = (count + 1) * guest_size_of::<objc_property_attribute_t>();
+    let strings_size: usize = entries
+        .iter()
+        .map(|(_code, value)| 1 + value.len() + 2)
+        .sum();
+    // calloc() provides the terminators.
+    let array: MutPtr<objc_property_attribute_t> =
+        env.mem.calloc(array_size + strings_size as u32).cast();
+    if array.is_null() {
+        return array;
+    }
+    let mut next_string = array.cast::<u8>() + array_size;
+    let mut add_string = |string: &[u8]| {
+        let res = next_string;
+        let size = string.len() as u32;
+        env.mem.bytes_at_mut(res, size).copy_from_slice(string);
+        next_string += size + 1;
+        res.cast_const()
+    };
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(code, value)| objc_property_attribute_t {
+            name: add_string(std::slice::from_ref(code)),
+            value: add_string(value),
+        })
+        .collect();
+    for (index, entry) in entries.into_iter().enumerate() {
+        env.mem.write(array + index as u32, entry);
+    }
+    if !out_count.is_null() {
+        env.mem.write(out_count, count);
+    }
+    array
+}
 
 /// The layout of an Objective-C property list in an app binary.
 /// Matches `objc_property_list` from Apple's objc4 runtime source.
@@ -1063,107 +1175,6 @@ macro_rules! todo_objc_setter {
     };
 }
 pub use crate::todo_objc_setter;
-
-/// The layout of one declared property attribute, as passed to
-/// `class_addProperty` and returned by `property_copyAttributeList`.
-/// https://developer.apple.com/documentation/objectivec/objc_property_attribute_t
-#[repr(C)]
-pub(super) struct objc_property_attribute_t {
-    pub(super) name: ConstPtr<u8>,
-    pub(super) value: ConstPtr<u8>,
-}
-unsafe impl SafeRead for objc_property_attribute_t {}
-
-/// Splits an attribute string such as `T@"NSString",&,N,V_name` into
-/// `(code, value)` pairs. Commas inside a quoted type encoding do not
-/// separate entries.
-fn split_property_attributes(attributes: &[u8]) -> Vec<(u8, Vec<u8>)> {
-    let mut entries = Vec::new();
-    let mut current: Vec<u8> = Vec::new();
-    let mut quoted = false;
-    for &byte in attributes {
-        match byte {
-            b'"' => {
-                quoted = !quoted;
-                current.push(byte);
-            }
-            b',' if !quoted => {
-                if !current.is_empty() {
-                    entries.push(current.clone());
-                    current.clear();
-                }
-            }
-            _ => current.push(byte),
-        }
-    }
-    if !current.is_empty() {
-        entries.push(current);
-    }
-    entries
-        .into_iter()
-        .filter_map(|entry| {
-            let (&code, value) = entry.split_first()?;
-            Some((code, value.to_vec()))
-        })
-        .collect()
-}
-
-/// `objc_property_attribute_t *property_copyAttributeList(objc_property_t
-/// property, unsigned int *outCount)` — the caller owns the array and every
-/// string in it and frees them with `free()`.
-///
-/// Per Apple's Objective-C Runtime Reference
-/// (<https://developer.apple.com/documentation/objectivec/1418605-property_copyattributelist>):
-///
-/// > Returns the attribute descriptors of a property. [...] the caller must
-/// > free the returned array.
-///
-/// Our `property_t` entries store the attribute string from the app binary
-/// (or from `class_addProperty`), so this parses that string back into the
-/// descriptor array.
-pub fn property_copyAttributeList(
-    env: &mut Environment,
-    property: ConstVoidPtr,
-    out_count: MutPtr<u32>,
-) -> MutPtr<objc_property_attribute_t> {
-    if !out_count.is_null() {
-        env.mem.write(out_count, 0);
-    }
-    if property.is_null() {
-        return Ptr::null();
-    }
-    let prop_ptr: ConstPtr<property_t> = property.cast();
-    let property_t { attributes, .. } = env.mem.read(prop_ptr);
-    if attributes.is_null() {
-        return Ptr::null();
-    }
-    let Ok(raw) = env.mem.cstr_at_utf8(attributes) else {
-        return Ptr::null();
-    };
-    let entries = split_property_attributes(raw.as_bytes());
-    if entries.is_empty() {
-        return Ptr::null();
-    }
-    let entry_size = guest_size_of::<objc_property_attribute_t>();
-    let array: MutPtr<objc_property_attribute_t> =
-        env.mem.alloc(entry_size * entries.len() as GuestUSize).cast();
-    for (index, (code, value)) in entries.iter().enumerate() {
-        let name = env.mem.alloc_and_write_cstr(&[*code]).cast_const();
-        let value = if value.is_empty() {
-            Ptr::null()
-        } else {
-            env.mem.alloc_and_write_cstr(value).cast_const()
-        };
-        env.mem.write(
-            array + index as GuestUSize,
-            objc_property_attribute_t { name, value },
-        );
-    }
-    if !out_count.is_null() {
-        env.mem.write(out_count, entries.len() as u32);
-    }
-    array
-}
 
 /// `void class_addProperty(Class cls, const char *name, const
 /// objc_property_attribute_t *attributes, unsigned int attributeCount)`.

@@ -6,6 +6,7 @@
 
 use super::ns_string::{self, to_rust_string};
 use super::NSUInteger;
+use crate::abi::{CallFromHost, GuestFunction};
 use crate::frameworks::foundation::ns_keyed_unarchiver::decode_current_data;
 use crate::frameworks::foundation::NSRange;
 use crate::fs::GuestPath;
@@ -38,6 +39,7 @@ fn write_cocoa_file_read_error(env: &mut Environment, error_ptr: MutVoidPtr, cod
     env.mem.write(error_ptr.cast(), ns_error);
 }
 
+const NSDataBase64DecodingIgnoreUnknownCharacters: NSUInteger = 1 << 0;
 const NSDataBase64Encoding64CharacterLineLength: NSUInteger = 1 << 0;
 const NSDataBase64Encoding76CharacterLineLength: NSUInteger = 1 << 1;
 const NSDataBase64EncodingEndLineWithCarriageReturn: NSUInteger = 1 << 4;
@@ -74,7 +76,7 @@ fn base64_encode_with_options(input: &[u8], options: NSUInteger) -> Vec<u8> {
         .join(&line_ending[..])
 }
 
-fn base64_decode(input: &[u8], ignore_unknown: bool) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(input: &[u8], ignore_unknown: bool) -> Option<Vec<u8>> {
     let mut quartet = [0u8; 4];
     let mut used = 0;
     let mut ended = false;
@@ -259,7 +261,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (id)initWithBase64EncodedString:(id)string options:(NSUInteger)options {
     if string == nil { release(env, this); return nil; }
     let input = to_rust_string(env, string);
-    let Some(decoded) = base64_decode(input.as_bytes(), options & 1 != 0) else {
+    let Some(decoded) = base64_decode(
+        input.as_bytes(),
+        options & NSDataBase64DecodingIgnoreUnknownCharacters != 0,
+    ) else {
         release(env, this); return nil;
     };
     let length = decoded.len() as NSUInteger;
@@ -267,6 +272,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     let bytes = env.mem.alloc(length);
     env.mem.bytes_at_mut(bytes.cast(), length).copy_from_slice(&decoded);
     msg![env; this initWithBytesNoCopy:bytes length:length freeWhenDone:true]
+}
+// Declared in NSData.h (NSDeprecated) for all versions since iOS 4.
+- (id)initWithBase64Encoding:(id)string { // NSString*
+    msg![env; this initWithBase64EncodedString:string
+                                       options:NSDataBase64DecodingIgnoreUnknownCharacters]
 }
 - (id)initWithBase64EncodedData:(id)data options:(NSUInteger)options {
     if data == nil { release(env, this); return nil; }
@@ -482,6 +492,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 // https://developer.apple.com/documentation/foundation/nsdata/1413546-base64encodedstringwithoptions
+- (id)base64Encoding { // NSString*
+    let options: NSUInteger = 0;
+    msg![env; this base64EncodedStringWithOptions:options]
+}
 - (id)base64EncodedStringWithOptions:(NSUInteger)options { // NSString*
     let data: id = msg![env; this base64EncodedDataWithOptions:options];
     let encoded = {
@@ -539,6 +553,24 @@ pub const CLASSES: ClassExports = objc_classes! {
 // =========================================================================
 // MARK: - Subdatas / searching
 // =========================================================================
+
+// The bytes are always contiguous here, so there is one range at most.
+// https://developer.apple.com/documentation/foundation/nsdata/enumeratebytes(_:)
+- (())enumerateByteRangesUsingBlock:(MutVoidPtr)block { // void (^)(const void *, NSRange, BOOL *)
+    let bytes: ConstVoidPtr = msg![env; this bytes];
+    let length: NSUInteger = msg![env; this length];
+    if block.is_null() || length == 0 {
+        return;
+    }
+    let invoke: ConstPtr<u32> = Ptr::from_bits(block.to_bits() + 12);
+    let invoke = GuestFunction::from_addr_with_thumb_bit(env.mem.read(invoke));
+    let stop: MutPtr<u8> = env.mem.alloc_and_write(0);
+    let range = NSRange { location: 0, length };
+    retain(env, this);
+    let _: () = invoke.call_from_host(env, (block, bytes, range, stop));
+    release(env, this);
+    env.mem.free(stop.cast());
+}
 
 - (id)subdataWithRange:(NSRange)range {
     let loc = range.location;

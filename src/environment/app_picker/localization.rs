@@ -6,10 +6,9 @@
 //! Localization for the emulator's Android launcher.
 
 use super::{id, msg, new_label, ns_string, CGFloat, CGRect, Environment, UIControlStateNormal};
-use crate::frameworks::uikit::ui_font::is_arabic_char;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Language {
+pub(crate) enum Language {
     #[default]
     English,
     Arabic,
@@ -190,7 +189,7 @@ pub(super) fn prepare_arabic_fonts(_env: &mut Environment) -> bool {
 macro_rules! english {
     ($($key:ident = $value:literal,)+) => {
         #[derive(Clone, Copy, Debug)]
-        pub(super) enum Text { $($key),+ }
+        pub(crate) enum Text { $($key),+ }
 
         impl Text {
             #[cfg(test)]
@@ -222,7 +221,20 @@ include!("strings/ar.rs");
 include!("strings/european.rs");
 
 impl Language {
-    pub(super) fn text(self, key: Text) -> &'static str {
+    /// The ISO 639-1 code.
+    pub(crate) fn code(self) -> &'static str {
+        LanguagePreference::ALL
+            .into_iter()
+            .find(|preference| *preference != LanguagePreference::Auto && preference.resolve(Self::English) == self)
+            .unwrap_or_default()
+            .saved()
+    }
+
+    pub(crate) fn from_code(code: &str) -> Self {
+        LanguagePreference::from_saved(code).resolve(Self::English)
+    }
+
+    pub(crate) fn text(self, key: Text) -> &'static str {
         // The interface language row uses the same translated name as
         // Language, without the old bilingual "Language / Arabic" label.
         let key = match key {
@@ -253,7 +265,7 @@ impl Language {
     }
 
     /// Inserts values at successive `{}` markers in a localized template.
-    pub(super) fn format(self, key: Text, values: &[&str]) -> String {
+    pub(crate) fn format(self, key: Text, values: &[&str]) -> String {
         let mut parts = self.text(key).split("{}");
         let mut text = parts.next().unwrap().to_owned();
         for (value, suffix) in values.iter().zip(parts) {
@@ -262,10 +274,6 @@ impl Language {
         }
         text
     }
-}
-
-pub(super) fn contains_arabic(text: &str) -> bool {
-    text.chars().any(|c| is_arabic_char(c as u32))
 }
 
 #[derive(Clone, Copy)]
@@ -378,6 +386,21 @@ mod tests {
     }
 
     #[test]
+    fn stretch_fix_is_localized_in_every_language() {
+        // Settings > Graphics shows this switch next to "Legacy GLES
+        // buffers"; every selectable language has to name it in its own
+        // words instead of falling back to English.
+        for preference in LanguagePreference::ALL.into_iter().skip(2) {
+            let language = preference.resolve(Language::English);
+            assert_ne!(
+                language.text(Text::StretchFix),
+                Text::StretchFix.english(),
+                "{language:?}"
+            );
+        }
+    }
+
+    #[test]
     fn arabic_templates_preserve_placeholders() {
         for &key in Text::ALL {
             assert_eq!(
@@ -395,6 +418,7 @@ mod tests {
     #[test]
     fn arabic_font_covers_mixed_labels_and_fits_launcher_buttons() {
         use crate::font::Font;
+        use crate::frameworks::uikit::ui_font::is_arabic_char;
 
         let regular = include_bytes!("fonts/NotoSansArabic-Regular.ttf").as_slice();
         let bold = include_bytes!("fonts/NotoSansArabic-Bold.ttf").as_slice();
@@ -402,7 +426,7 @@ mod tests {
             let font = Font::from_vec(bytes.to_vec()).unwrap();
             for &key in Text::ALL {
                 let value = Language::Arabic.text(key);
-                if contains_arabic(value) {
+                if value.chars().any(|c| is_arabic_char(c as u32)) {
                     for c in value.chars().filter(|c| !c.is_control()) {
                         assert_ne!(font.glyph_id_for_unicode(c).0, 0, "{key:?}: {c:?}");
                     }

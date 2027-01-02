@@ -22,6 +22,7 @@
 mod dylib_list;
 pub(crate) mod dylib_paths;
 mod host_images;
+pub(crate) mod leaf_calls;
 mod swift_runtime;
 
 use crate::abi::{CallFromGuest, GuestFunction};
@@ -534,6 +535,9 @@ pub struct Dyld {
     /// The `&'static str` part here is purely for debugging and could be
     /// removed in release builds if it's ever necessary.
     linked_host_functions: Vec<(&'static str, HostFunction)>,
+    /// For each entry of [Self::linked_host_functions], whether it can be
+    /// called without leaving the JIT.
+    leaf_calls: Vec<Option<leaf_calls::LeafCall>>,
     /// Missing non-lazy audio imports awaiting their first actual call.
     uncalled_audio_stubs: HashSet<&'static str>,
     return_to_host_routine: Option<GuestFunction>,
@@ -609,6 +613,7 @@ impl Dyld {
             host_images: Default::default(),
             require_atomic_host_calls: false,
             linked_host_functions: Vec::new(),
+            leaf_calls: Vec::new(),
             uncalled_audio_stubs: HashSet::new(),
             return_to_host_routine: None,
             thread_exit_routine: None,
@@ -697,6 +702,7 @@ impl Dyld {
         assert!(self.return_to_host_routine.is_none());
         assert!(self.thread_exit_routine.is_none());
         self.register_guest_cxxabi_exports(bins);
+        crate::achievements::gameloft::install(self, bins, mem);
         for dep in bins.iter().flat_map(|bin| &bin.dynamic_libraries) {
             if let Some(lib) = HostDylib::for_path(dep) {
                 if !bins.iter().any(|bin| lib.matches_path(&bin.loaded_path)) {
@@ -732,6 +738,7 @@ impl Dyld {
             objc.register_bin_categories(bin, mem);
             ns_string::register_constant_strings(bin, mem, objc);
         }
+        crate::achievements::sdk::install(objc, mem);
 
         // The `std::__throw_*` helpers in the bundled libstdc++ dylib are
         // `noreturn` — they construct and throw a C++ exception. touchHLE
@@ -1901,6 +1908,43 @@ impl Dyld {
             .map_or("unknown-hle", |&(symbol, _)| symbol)
     }
 
+    /// Record the symbol for nil-page-write diagnostics (see
+    /// mem::null_check_fail), which otherwise only know that the write came
+    /// from the generic bytes_at_mut accessor.
+    #[inline]
+    pub(crate) fn record_host_call_symbol(symbol: &'static str) {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::environment::LAST_HOST_CALL_SYMBOL_PTR.store(symbol.as_ptr() as usize, Relaxed);
+        crate::environment::LAST_HOST_CALL_SYMBOL_LEN.store(symbol.len(), Relaxed);
+    }
+
+    fn push_host_function(&mut self, symbol: &'static str, f: HostFunction) {
+        self.linked_host_functions.push((symbol, f));
+        self.leaf_calls.push(leaf_calls::classify(symbol));
+    }
+
+    /// Links a host function without creating a guest function that calls it.
+    /// Returns the number for an `svc` that does.
+    pub(crate) fn register_host_function(&mut self, symbol: &'static str, f: HostFunction) -> u32 {
+        let idx: u32 = self.linked_host_functions.len().try_into().unwrap();
+        self.push_host_function(symbol, f);
+        idx + Self::SVC_LINKED_FUNCTIONS_BASE
+    }
+
+    /// If `svc` calls a host function that can run without leaving the JIT,
+    /// return the function, its symbol and the conditions for doing so.
+    #[inline]
+    pub(crate) fn leaf_call(
+        &self,
+        svc: u32,
+    ) -> Option<(&'static str, HostFunction, leaf_calls::LeafCall)> {
+        let idx = (svc & !Self::SVC_LAZY_LINK_RET_FLAG)
+            .checked_sub(Self::SVC_LINKED_FUNCTIONS_BASE)? as usize;
+        let leaf = (*self.leaf_calls.get(idx)?)?;
+        let (symbol, f) = self.linked_host_functions[idx];
+        Some((symbol, f, leaf))
+    }
+
     pub fn get_svc_handler(
         &mut self,
         bins: &[MachO],
@@ -1962,22 +2006,18 @@ impl Dyld {
                     );
                 }
                 log_dbg!("Call to host function, already linked: {}", symbol);
-                // Record the symbol for nil-page-write diagnostics (see
-                // mem::null_check_fail), which otherwise only know that the
-                // write came from the generic bytes_at_mut accessor.
-                std::sync::atomic::AtomicUsize::store(
-                    &crate::environment::LAST_HOST_CALL_SYMBOL_PTR,
-                    symbol.as_ptr() as usize,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                std::sync::atomic::AtomicUsize::store(
-                    &crate::environment::LAST_HOST_CALL_SYMBOL_LEN,
-                    symbol.len(),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                Self::record_host_call_symbol(symbol);
                 if TRACE_HOST_CALLS.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-                    TRACE_HOST_CALLS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    log!("HOSTCALL {} lr={:#x}", symbol, cpu.regs()[14]);
+                    // Diagnostics: only log the functions with this prefix.
+                    static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                    let prefix = PREFIX.get_or_init(|| {
+                        std::env::var("TOUCHHLE_TRACE_HOST_CALLS_PREFIX").unwrap_or_default()
+                    });
+                    if symbol.starts_with(prefix.as_str()) {
+                        TRACE_HOST_CALLS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        let regs = cpu.regs();
+                        log!("HOSTCALL {} lr={:#x} args={:x?}", symbol, regs[14], &regs[..4]);
+                    }
                 }
                 Some(f)
             }
@@ -2210,7 +2250,7 @@ impl Dyld {
                 assert!(svc < Self::SVC_LAZY_LINK_RET_FLAG);
                 svc |= Self::SVC_LAZY_LINK_RET_FLAG;
             }
-            self.linked_host_functions.push((symbol, f));
+            self.push_host_function(symbol, f);
             // Rewrite stub function to call this host function
             let stub_function_ptr: MutPtr<u32> = Ptr::from_bits(svc_pc);
             mem.write(stub_function_ptr, encode_a32_svc(svc));
@@ -2363,10 +2403,7 @@ impl Dyld {
         f: HostFunction,
         slot: Option<u32>,
     ) -> GuestFunction {
-        // Allocate an SVC ID for this host function
-        let idx: u32 = self.linked_host_functions.len().try_into().unwrap();
-        let svc = idx + Self::SVC_LINKED_FUNCTIONS_BASE;
-        self.linked_host_functions.push((symbol, f));
+        let svc = self.register_host_function(symbol, f);
 
         // Create guest function to call this host function
         let prefix = self.guest_function_prefix(mem, symbol);

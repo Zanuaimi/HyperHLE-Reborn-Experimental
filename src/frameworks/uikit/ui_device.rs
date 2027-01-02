@@ -10,7 +10,7 @@
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::foundation::{ns_string, NSInteger};
 use crate::objc::{
-    id, msg, msg_class, nil, objc_classes, ClassExports, NSZonePtr, TrivialHostObject,
+    autorelease, id, msg, msg_class, nil, objc_classes, ClassExports, NSZonePtr, TrivialHostObject,
 };
 use crate::window::{get_battery_status, BatteryState, DeviceOrientation};
 use crate::Environment;
@@ -297,7 +297,14 @@ pub const CLASSES: ClassExports = objc_classes! {
         .as_ref()
         .ios_version
         .unwrap_or(crate::options::LATEST_IOS_VERSION);
-    ns_string::from_rust_string(env, format!("{major}.{minor}.{patch}"))
+    // iOS doesn't show a patch version of zero: "6.0", but "6.0.1".
+    let version = if patch == 0 {
+        format!("{major}.{minor}")
+    } else {
+        format!("{major}.{minor}.{patch}")
+    };
+    let version = ns_string::from_rust_string(env, version);
+    autorelease(env, version)
 }
 - (id)uniqueIdentifier {
     ns_string::get_static_str(env, "touchHLEdevice..........................")

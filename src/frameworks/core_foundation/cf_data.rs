@@ -14,7 +14,7 @@
 //! Guest-supplied lengths, ranges and pointers are validated: bad input makes
 //! a function return `nil`/0/not-found or do nothing, never panic the host.
 
-use super::cf_allocator::{kCFAllocatorDefault, CFAllocatorRef};
+use super::cf_allocator::{kCFAllocatorDefault, CFAllocatorRef, OwnedBuffer};
 use super::{kCFNotFound, CFIndex, CFOptionFlags, CFRange, CFRelease, CFRetain, CFTypeRef};
 use crate::dyld::FunctionExports;
 use crate::export_c_func;
@@ -105,13 +105,22 @@ fn CFDataCreateWithBytesNoCopy(
     allocator: CFAllocatorRef,
     bytes: ConstPtr<u8>,
     length: CFIndex,
-    _bytes_deallocator: CFAllocatorRef, // ignored — we copy anyway
+    bytes_deallocator: CFAllocatorRef,
 ) -> CFDataRef {
     if !validate_allocator(env, allocator) {
         return nil;
     }
-    // We don't support custom deallocators; just copy the bytes.
-    CFDataCreate(env, kCFAllocatorDefault, bytes, length)
+    let buffer = OwnedBuffer::new(env, bytes.cast(), bytes_deallocator);
+    if buffer.is_custom(env) {
+        let data = CFDataCreate(env, kCFAllocatorDefault, bytes, length);
+        buffer.free(env);
+        return data;
+    }
+    let free_when_done = buffer.is_freed(env);
+    let length: NSUInteger = length.try_into().unwrap();
+    let new: id = msg_class![env; NSData alloc];
+    let bytes: MutVoidPtr = bytes.cast_mut().cast();
+    msg![env; new initWithBytesNoCopy:bytes length:length freeWhenDone:free_when_done]
 }
 
 pub fn CFDataGetLength(env: &mut Environment, data: CFDataRef) -> CFIndex {

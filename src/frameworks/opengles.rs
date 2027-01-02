@@ -11,14 +11,14 @@
 
 mod draw_stats;
 mod buffer_mapping;
-mod eagl;
+pub(super) mod eagl;
 mod gles_guest;
 mod paletted_texture;
 mod software_vao;
 
 pub(crate) use buffer_mapping::set_legacy as set_legacy_gles_buffers;
 pub(crate) use gles_guest::{glBindFramebuffer, glViewport, with_ctx_and_mem};
-pub(crate) use eagl::forget_renderbuffer_drawables;
+pub(crate) use eagl::{forget_renderbuffer_drawables, presented_frames};
 
 use touchHLE_gl_bindings::gles11::types::{GLenum, GLint, GLsizei, GLuint};
 
@@ -31,6 +31,9 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     constant_exports: &[eagl::CONSTANTS],
     function_exports: &[gles_guest::FUNCTIONS, eagl::FUNCTIONS],
 };
+
+/// Position and size of a viewport or scissor box, as the guest gave it.
+pub type GuestRect = (GLint, GLint, GLsizei, GLsizei);
 
 #[derive(Default)]
 pub struct State {
@@ -70,7 +73,11 @@ pub struct State {
     /// it for (Flappy Bird does). Whether the scale hack applies therefore
     /// cannot be decided when `glViewport` is called — we remember the request
     /// and re-apply it with the right scaling whenever the binding changes.
-    guest_viewports: std::collections::HashMap<crate::ThreadId, (GLint, GLint, GLsizei, GLsizei)>,
+    guest_viewports: std::collections::HashMap<crate::ThreadId, GuestRect>,
+    /// The same for `glScissor`.
+    guest_scissors: std::collections::HashMap<crate::ThreadId, GuestRect>,
+    last_direct_present: Option<eagl::DirectPresent>,
+    last_present_by_app: Option<std::time::Instant>,
     /// Whether the guest has `GL_DEPTH_TEST` enabled, per thread.
     ///
     /// The host's own `GL_DEPTH_TEST` bit is not always the guest's, because
@@ -121,24 +128,45 @@ impl State {
         }
     }
 
-    /// Whether the scale hack should be applied to `glViewport` right now.
+    /// Forget a framebuffer the guest deletes. Its name can be used for
+    /// another one, and if it was bound, framebuffer 0 is bound now.
+    /// <https://registry.khronos.org/OpenGL-Refpages/es2.0/xhtml/glDeleteFramebuffers.xml>
+    pub fn forget_framebuffer(&mut self, thread: crate::ThreadId, framebuffer: GLuint) {
+        self.texture_backed_framebuffers.remove(&framebuffer);
+        if self.bound_framebuffers.get(&thread) == Some(&framebuffer) {
+            self.bound_framebuffers.insert(thread, 0);
+        }
+    }
+
+    pub fn set_guest_viewport(&mut self, thread: crate::ThreadId, viewport: GuestRect) {
+        self.guest_viewports.insert(thread, viewport);
+    }
+
+    pub fn guest_viewport(&self, thread: crate::ThreadId) -> Option<GuestRect> {
+        self.guest_viewports.get(&thread).copied()
+    }
+
+    pub fn set_guest_scissor(&mut self, thread: crate::ThreadId, scissor: GuestRect) {
+        self.guest_scissors.insert(thread, scissor);
+    }
+
+    pub fn guest_scissor(&self, thread: crate::ThreadId) -> Option<GuestRect> {
+        self.guest_scissors.get(&thread).copied()
+    }
+
+    /// Whether the scale hack should be applied to viewports, scissor boxes
+    /// and read pixels right now.
     ///
     /// Defaults to `true` (the historical behaviour) unless we positively know
     /// the bound framebuffer is texture-backed, so anything we failed to track
     /// keeps working exactly as before.
-    pub fn set_guest_viewport(
-        &mut self,
-        thread: crate::ThreadId,
-        viewport: (GLint, GLint, GLsizei, GLsizei),
-    ) {
-        self.guest_viewports.insert(thread, viewport);
-    }
-
-    pub fn guest_viewport(
-        &self,
-        thread: crate::ThreadId,
-    ) -> Option<(GLint, GLint, GLsizei, GLsizei)> {
-        self.guest_viewports.get(&thread).copied()
+    pub fn scale_hack_applies(&self, thread: crate::ThreadId) -> bool {
+        let framebuffer = self
+            .bound_framebuffers
+            .get(&thread)
+            .copied()
+            .unwrap_or_default();
+        !self.texture_backed_framebuffers.contains(&framebuffer)
     }
 
     /// Record the guest's own `GL_DEPTH_TEST` request for a thread.
@@ -191,12 +219,7 @@ impl State {
     }
 
     pub fn scale_hack_applies_to_viewport(&self, thread: crate::ThreadId) -> bool {
-        let framebuffer = self
-            .bound_framebuffers
-            .get(&thread)
-            .copied()
-            .unwrap_or_default();
-        !self.texture_backed_framebuffers.contains(&framebuffer)
+        self.scale_hack_applies(thread)
     }
 }
 

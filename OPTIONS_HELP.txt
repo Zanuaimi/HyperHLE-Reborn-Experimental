@@ -39,16 +39,23 @@ View options:
         and it will automatically rotate the window, but some apps neglect to
         do this. These options may be useful in that case.
 
-    --landscape-uiscreen-bounds
+    --landscape-uiscreen-bounds / --no-landscape-uiscreen-bounds
         Report landscape UIScreen bounds for apps whose renderer allocates
         buffers before its view is attached to a window. This is a legacy
         per-app compatibility override, not a way to rotate the device.
         Leave it off unless needed to fix a clipped or stretched game.
+        Also part of the "Stretch fix" switch in Settings > Graphics, which
+        sets it together with --present-rotate=0.
 
     --present-rotate=0|90|180|270
+    --no-present-rotate
         Override the EAGL presenter's automatic rotation with an explicit
         angle in degrees. Use --present-rotate=0 when an app already draws
         its framebuffer in the correct orientation. Normally automatic.
+        --no-present-rotate drops an angle that an earlier option set and
+        returns to the automatic behaviour. The "Stretch fix" switch in
+        Settings > Graphics passes --landscape-uiscreen-bounds together with
+        --present-rotate=0, and its "off" state passes both no- forms.
 
     --scale-hack=...
         Set a scaling factor for the window. HyperHLE will attempt to run the
@@ -305,6 +312,9 @@ Game controller options:
         stick to control a touch within a 100x100 pixel region starting at
         (10,10) on the screen.
 
+        On desktop platforms, this is also where the movement keys (WASD) are
+        used by default. Press F6 in a game to change them.
+
         Except where specified in HyperHLE_default_options.txt, this is not used
         by default. There is however a virtual cursor that is controlled by the
         right analog stick (tap/hold by pressing the stick or right shoulder
@@ -408,6 +418,13 @@ Debugging options:
         With this option the request simply times out and the game keeps
         running. Disabled by default; enabled for Zombie Catchers and Big
         Time Gangsta in the bundled options.
+
+    --report-network-reachable / --no-report-network-reachable
+        Tell the app that a network is available even though network access is
+        disabled. Connections still fail. This is what an iPhone with a working
+        network sees when a game's server no longer exists, and helps games
+        that get stuck when they are told that there is no network at all.
+        Enabled by default for NOM 5.
 
     --preserve-dyld-stubs / --no-preserve-dyld-stubs
         Resolve lazy imports through their data pointers at startup, preserving
@@ -563,10 +580,19 @@ Other options:
     --no-print-fps
         Separately log FPS to the console once per second.
 
+    --date=YYYY-MM-DD|default
+        Choose Date in Settings > Device. The app sees this date, with the
+        current time of day, as if it had been changed in the settings of
+        the iPhone. Useful for apps that only offer something on certain
+        days. "default" is the date of this computer or device.
+
     --game-speed=0.25x|0.5x|1x|1.5x|2x|4x
         Choose Game speed in Settings > Emulation. Default keeps per-app
-        settings, while 1x explicitly selects normal time. The FPS limiter
-        uses guest time, so a limit of 15 at 2x caps output at 30 FPS.
+        settings, while 1x explicitly selects normal time. Another speed than
+        1x counts as a cheat: scores don't get on the leaderboards then. The
+        FPS limiter uses guest time, so a limit of 15 at 2x caps output at 30
+        FPS.
+
         Start at the chosen trainer clock speed (default 1x). For an app
         that waits 50 ms between frames, 1.5x reduces the wait to 33 ms of
         real time if the host can keep up. This also speeds up game timers
@@ -639,9 +665,21 @@ Other options:
         Enable or disable the in-game memory trainer overlay. The trainer
         is disabled by default; --trainer opts in.
 
-    --a8-money
-        Make cars and upgrades free in Asphalt 8 1.0.0 (ARMv7). Race
-        rewards still earn credits. This option is off by default.
+    --achievement-server=https://...
+        The server that the "Account" page of the achievements signs in to
+        ("Achievements" in the graphical settings screen or in the quick
+        menu). An address that was pasted there comes first. Without an
+        account, nothing is ever sent anywhere and everything stays on this
+        device.
+
+    --a8-money / --no-a8-money
+        Make credit purchases of cars and upgrades free in supported ARMv7
+        builds of Asphalt 8 1.0.0, 1.7.2 and 2.0.0. Also in Settings > Hacks.
+        Off by default.
+
+    --granny-invincible / --no-granny-invincible
+        Prevent Granny from capturing the player in Granny 1.0 (ARMv7).
+        Off by default. Also available in Settings > Hacks.
 
     --quick-menu
         Show a pause button in the top-left corner of the screen while an app
@@ -965,10 +1003,10 @@ Other options:
 
     --game-center-authenticated
     --no-game-center-authenticated
-        Report the local Game Center player as signed in. This can let games
-        that require authentication at startup enter their offline content.
+        Report the local player as signed in to Game Center. Games only send
+        their achievements and scores then, which HyperHLE keeps.
         Also available as "Local Game Center sign-in" in Settings > Emulation.
-        Disabled by default. Online Game Center services remain unavailable.
+        Enabled by default. Apple's own servers aren't used.
 
     --trace-gl-errors
     --no-trace-gl-errors

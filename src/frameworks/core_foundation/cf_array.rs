@@ -14,7 +14,7 @@ use crate::abi::GuestFunction;
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::foundation::NSUInteger;
 use crate::mem::{ConstPtr, ConstVoidPtr, MutPtr, MutVoidPtr};
-use crate::objc::{id, msg, msg_class, nil};
+use crate::objc::{id, msg, msg_class, nil, retain};
 use crate::Environment;
 
 pub type CFArrayRef = CFTypeRef;
@@ -699,7 +699,7 @@ pub fn CFArrayCreateDescription(env: &mut Environment, array: CFArrayRef) -> CFT
     if desc.is_null() {
         return nil;
     }
-    CFRetain(env, desc)
+    retain(env, desc)
 }
 
 // MARK: - Additional utility functions

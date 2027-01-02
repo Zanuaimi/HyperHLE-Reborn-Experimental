@@ -7,16 +7,17 @@
 //! `UIWebView`.
 
 use crate::android_web_view;
+use crate::frameworks::core_animation::ca_layer::CALayerHostObject;
 use crate::frameworks::core_graphics::{cg_image, CGPoint, CGRect, CGSize};
 use crate::frameworks::foundation::ns_dictionary::dict_from_keys_and_objects;
 use crate::frameworks::foundation::ns_error::NSURLErrorDomain;
 use crate::frameworks::foundation::ns_string::{self, to_rust_string};
-use crate::frameworks::foundation::NSUInteger;
+use crate::frameworks::foundation::{NSInteger, NSUInteger};
 use crate::frameworks::uikit::ui_view::UIViewHostObject;
 use crate::image::Image;
 use crate::objc::{
     autorelease, id, impl_HostObject_with_superclass, msg, msg_class, msg_super, nil,
-    objc_classes, release, retain, Class, ClassExports, NSZonePtr,
+    objc_classes, release, retain, ClassExports, NSZonePtr,
 };
 use crate::Environment;
 use std::path::PathBuf;
@@ -81,9 +82,12 @@ struct UIWebViewHostObject {
     back_stack: Vec<id>,
     forward_stack: Vec<id>,
     /// Host-side native overlay (Android WebView) id. `-2` = no overlay has
-    /// been created yet (first `show` seeds it with a page); `-1` = a show
-    /// was attempted but unavailable/zero-size; `>= 0` = live overlay id.
+    /// been created yet; `>= 0` = live overlay id.
     overlay_id: i32,
+    /// Where the overlay is, in window pixels. No size means hidden.
+    overlay_bounds: (i32, i32, i32, i32),
+    /// What the overlay leaves free for the views in front of the web view.
+    overlay_holes: Vec<WindowRect>,
     /// Load deferred until the view has an on-screen extent.
     pending_load: Option<PendingLoad>,
     scroll_view: id,
@@ -190,6 +194,8 @@ pub const CLASSES: ClassExports = objc_classes! {
         back_stack: Vec::new(),
         forward_stack: Vec::new(),
         overlay_id: -2,
+        overlay_bounds: (0, 0, 0, 0),
+        overlay_holes: Vec::new(),
         pending_load: None,
         scroll_view: nil,
         document: nil,
@@ -500,21 +506,22 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (bool)canGoBack {
     let overlay_id = env.objc.borrow::<UIWebViewHostObject>(this).overlay_id;
-    if overlay_id >= 0 && android_web_view::can_go_back(overlay_id) {
-        return true;
+    if overlay_id >= 0 {
+        return android_web_view::can_go_back(overlay_id);
     }
     !env.objc.borrow::<UIWebViewHostObject>(this).back_stack.is_empty()
 }
 
 - (bool)canGoForward {
     let overlay_id = env.objc.borrow::<UIWebViewHostObject>(this).overlay_id;
-    if overlay_id >= 0 && android_web_view::can_go_forward(overlay_id) {
-        return true;
+    if overlay_id >= 0 {
+        return android_web_view::can_go_forward(overlay_id);
     }
     !env.objc.borrow::<UIWebViewHostObject>(this).forward_stack.is_empty()
 }
 
 - (())goBack {
+    // The page keeps its own history, and tells which one it went to.
     let back_url = {
         let host = env.objc.borrow_mut::<UIWebViewHostObject>(this);
         host.back_stack.pop()
@@ -549,6 +556,7 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())goForward {
+    // The page keeps its own history, and tells which one it went to.
     let fwd_url = {
         let host = env.objc.borrow_mut::<UIWebViewHostObject>(this);
         host.forward_stack.pop()
@@ -600,12 +608,17 @@ pub const CLASSES: ClassExports = objc_classes! {
         if let Some(result) = android_web_view::eval_js(overlay_id, &script_str) {
             let unwrapped = unwrap_js_result(&result);
             let s = ns_string::from_rust_string(env, unwrapped);
-            return crate::objc::autorelease(env, s);
+            return autorelease(env, s);
         }
+    }
+    // Libraries ask an empty web view for this, to use it in own requests.
+    if script_str.trim().trim_end_matches(';') == "navigator.userAgent" {
+        let user_agent = ns_string::from_rust_string(env, user_agent(env));
+        return autorelease(env, user_agent);
     }
     // Return empty NSString rather than nil — some apps check the return value.
     let empty = ns_string::from_rust_string(env, String::new());
-    crate::objc::autorelease(env, empty)
+    autorelease(env, empty)
 }
 
 // =========================================================================
@@ -824,6 +837,19 @@ fn decode_html(bytes: &[u8]) -> String {
 }
 
 #[test]
+fn page_leaves_views_in_front_free() {
+    let page = (45, 100, 450, 780);
+    // A close button over the corner.
+    let hole = overlay_hole(page, (20, 80, 50, 50), false);
+    assert_eq!(hole, Some((45, 100, 25, 30)));
+    // Beside the page.
+    assert_eq!(overlay_hole(page, (0, 0, 45, 45), true), None);
+    // A frame around the page, and a view that hides it.
+    assert_eq!(overlay_hole(page, (0, 0, 540, 960), false), None);
+    assert_eq!(overlay_hole(page, (0, 0, 540, 960), true), Some(page));
+}
+
+#[test]
 fn local_html_respects_legacy_charset_and_bom() {
     let page = b"<meta charset='euc-kr'>\xb0\xa1";
     assert_eq!(decode_html(page), "\u{feff}<meta charset='euc-kr'>가");
@@ -879,7 +905,10 @@ fn snapshot_url_with_chromium(
         .arg("--headless=new")
         .arg("--disable-gpu")
         .arg("--hide-scrollbars")
-        .args(url.starts_with("file://").then_some("--default-background-color=00000000"))
+        .args(
+            url.starts_with("file://")
+                .then_some("--default-background-color=00000000"),
+        )
         .arg("--no-sandbox")
         .arg("--disable-dev-shm-usage")
         .arg(format!("--window-size={},{}", width, height))
@@ -934,12 +963,20 @@ fn render_url_to_layer(env: &mut Environment, this: id, url: &str, frame: CGRect
 // Trim a uniform trailing canvas without cutting into the viewport.
 fn document_height(image: &Image, minimum: u32) -> u32 {
     let (width, height) = image.dimensions();
-    if height <= minimum || width == 0 { return height; }
+    if height <= minimum || width == 0 {
+        return height;
+    }
     let stride = width as usize * 4;
     let pixels = image.pixels();
     let last = &pixels[pixels.len() - stride..];
-    let trailing = pixels.rchunks_exact(stride).take_while(|row| *row == last).count();
-    (height - trailing as u32).saturating_add(8).max(minimum).min(height)
+    let trailing = pixels
+        .rchunks_exact(stride)
+        .take_while(|row| *row == last)
+        .count();
+    (height - trailing as u32)
+        .saturating_add(8)
+        .max(minimum)
+        .min(height)
 }
 
 fn install_snapshot(env: &mut Environment, this: id, png: &[u8]) -> bool {
@@ -961,8 +998,14 @@ fn install_snapshot(env: &mut Environment, this: id, png: &[u8]) -> bool {
     } else {
         image
     };
-    let size = CGSize { width, height: height as f32 * scale };
-    let frame = CGRect { origin: CGPoint::default(), size };
+    let size = CGSize {
+        width,
+        height: height as f32 * scale,
+    };
+    let frame = CGRect {
+        origin: CGPoint::default(),
+        size,
+    };
     let mut document = env.objc.borrow::<UIWebViewHostObject>(this).document;
     if document == nil {
         document = msg_class![env; UIView new];
@@ -1055,6 +1098,7 @@ pub(super) fn sync_overlays(env: &mut Environment) {
     }
     for view in views {
         overlay_show_or_update(env, view);
+        update_overlay_holes(env, view);
         release(env, view);
     }
 }
@@ -1089,7 +1133,7 @@ fn overlay_show_or_update(env: &mut Environment, this: id) -> Option<i32> {
     let current = env.objc.borrow::<UIWebViewHostObject>(this).overlay_id;
     let visible = overlay_visible(env, this);
     if current >= 0 && !visible {
-        android_web_view::set_bounds(current, 0, 0, 0, 0);
+        set_overlay_bounds(env, this, (0, 0, 0, 0));
         return Some(current);
     }
     let bounds: CGRect = msg![env; this bounds];
@@ -1123,19 +1167,120 @@ fn overlay_show_or_update(env: &mut Environment, this: id) -> Option<i32> {
         // caller immediately navigates or loads data into it.
         let oid = android_web_view::show(x, y, w, h, env.options.network_access);
         if oid < 0 {
+            log!("UIWebView: Android didn't create a WebView");
             return None;
         }
         env.objc.borrow_mut::<UIWebViewHostObject>(this).overlay_id = oid;
         env.framework_state.uikit.ui_view.web_overlays.push(this);
         if !visible {
-            android_web_view::set_bounds(oid, 0, 0, 0, 0);
+            set_overlay_bounds(env, this, (0, 0, 0, 0));
         }
         Some(oid)
     } else if current >= 0 {
-        android_web_view::set_bounds(current, x, y, w, h);
+        set_overlay_bounds(env, this, (x, y, w, h));
         Some(current)
     } else {
         None
+    }
+}
+
+/// Left, top, width and height in pixels of the host's window.
+type WindowRect = (i32, i32, i32, i32);
+
+/// The part of a page that a view in front of it needs. An image with clear
+/// parts, such as a frame, would hide most of the page, so those only count
+/// if they are small, like a button.
+fn overlay_hole(page: WindowRect, view: WindowRect, covers: bool) -> Option<WindowRect> {
+    let left = page.0.max(view.0);
+    let top = page.1.max(view.1);
+    let width = (page.0 + page.2).min(view.0 + view.2) - left;
+    let height = (page.1 + page.3).min(view.1 + view.3) - top;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let area = i64::from(width) * i64::from(height);
+    let page_area = i64::from(page.2) * i64::from(page.3);
+    (covers || area * 2 <= page_area).then_some((left, top, width, height))
+}
+
+/// Find what `view` and its subviews show in front of a page.
+fn collect_overlay_holes(
+    env: &mut Environment,
+    view: id,
+    page: WindowRect,
+    holes: &mut Vec<WindowRect>,
+) {
+    let layer = env.objc.borrow::<UIViewHostObject>(view).layer;
+    let hidden: bool = msg![env; layer isHidden];
+    let opacity: f32 = msg![env; layer opacity];
+    if hidden || opacity <= 0.01 {
+        return;
+    }
+    let before = holes.len();
+    for subview in env.objc.borrow::<UIViewHostObject>(view).subviews.clone() {
+        collect_overlay_holes(env, subview, page, holes);
+    }
+    let coverage = env.objc.borrow::<CALayerHostObject>(layer).coverage();
+    // All of a button can be tapped, not only its image.
+    let control_class = env.objc.get_known_class("UIControl", &mut env.mem);
+    let is_control: bool = msg![env; view isKindOfClass:control_class];
+    if coverage.is_none() && !(is_control && holes.len() > before) {
+        return;
+    }
+    let bounds: CGRect = msg![env; view bounds];
+    let frame: CGRect = msg![env; view convertRect:bounds toView:nil];
+    let rect = env.window().guest_frame_to_window_px(frame);
+    if let Some(hole) = overlay_hole(page, rect, coverage == Some(true)) {
+        holes.truncate(before);
+        holes.push(hole);
+    }
+}
+
+/// An overlay is in front of everything that the app draws. Leave the places
+/// free where views are in front of the web view, for example the button that
+/// closes it, so that they can be seen and tapped.
+/// <https://developer.apple.com/documentation/uikit/uiview/subviews>
+fn update_overlay_holes(env: &mut Environment, this: id) {
+    let host = env.objc.borrow::<UIWebViewHostObject>(this);
+    let (overlay, page) = (host.overlay_id, host.overlay_bounds);
+    if overlay < 0 || page.2 <= 0 || page.3 <= 0 {
+        return;
+    }
+    let mut holes = Vec::new();
+    let mut view = this;
+    loop {
+        let superview = env.objc.borrow::<UIViewHostObject>(view).superview;
+        if superview == nil {
+            break;
+        }
+        let siblings = &env.objc.borrow::<UIViewHostObject>(superview).subviews;
+        let in_front = siblings.iter().rposition(|&other| other == view);
+        let in_front = in_front.map_or(Vec::new(), |index| siblings[index + 1..].to_vec());
+        for other in in_front {
+            collect_overlay_holes(env, other, page, &mut holes);
+        }
+        view = superview;
+    }
+    // Windows are in the order from back to front.
+    let windows = &env.framework_state.uikit.ui_view.ui_window.windows;
+    let in_front = windows.iter().rposition(|&other| other == view);
+    let in_front = in_front.map_or(Vec::new(), |index| windows[index + 1..].to_vec());
+    for window in in_front {
+        collect_overlay_holes(env, window, page, &mut holes);
+    }
+    let host = env.objc.borrow_mut::<UIWebViewHostObject>(this);
+    if host.overlay_holes != holes {
+        android_web_view::set_holes(overlay, &holes);
+        host.overlay_holes = holes;
+    }
+}
+
+/// This is checked for every frame, but overlays rarely move.
+fn set_overlay_bounds(env: &mut Environment, this: id, bounds: (i32, i32, i32, i32)) {
+    let host = env.objc.borrow_mut::<UIWebViewHostObject>(this);
+    if std::mem::replace(&mut host.overlay_bounds, bounds) != bounds {
+        let (x, y, w, h) = bounds;
+        android_web_view::set_bounds(host.overlay_id, x, y, w, h);
     }
 }
 
@@ -1741,6 +1886,71 @@ fn overlay_load(
         }
     }
     true
+}
+
+/// An address for the log. Its query and fragment can have the keys to
+/// someone's account, and people attach their logs to public reports.
+pub(crate) fn without_secrets(url: &str) -> String {
+    match url.find(['?', '#']) {
+        Some(end) => format!("{}{}…", &url[..end], &url[end..=end]),
+        None => url.to_string(),
+    }
+}
+
+/// What `UIWebView` says it is, for the version of iOS that is emulated.
+/// The builds are the last ones of each version, except that games see 10.0.
+fn user_agent(env: &Environment) -> String {
+    let version = env.options.ios_version;
+    user_agent_for(
+        version.unwrap_or(crate::options::LATEST_IOS_VERSION),
+        env.device_family().is_ipad(),
+    )
+}
+
+fn user_agent_for((major, minor, patch): (i32, i32, i32), ipad: bool) -> String {
+    let (webkit, build) = match major {
+        ..=3 => ("528.18", "7E18"),
+        4 => ("533.17.9", "8L1"),
+        5 => ("534.46", "9B206"),
+        6 => ("536.26", "10B329"),
+        7 => ("537.51.2", "11D257"),
+        8 => ("600.1.4", "12H321"),
+        9 => ("601.1.46", "13G36"),
+        10 => ("602.1.50", "14A346"),
+        // Safari and web views stopped telling the version.
+        _ => ("605.1.15", "15E148"),
+    };
+    let mut version = format!("{major}_{minor}");
+    if patch != 0 {
+        version.push_str(&format!("_{patch}"));
+    }
+    let device = if ipad {
+        format!("iPad; CPU OS {version}")
+    } else {
+        format!("iPhone; CPU iPhone OS {version}")
+    };
+    format!(
+        "Mozilla/5.0 ({device} like Mac OS X) AppleWebKit/{webkit} (KHTML, like Gecko) \
+         Mobile/{build}"
+    )
+}
+
+#[test]
+fn page_addresses() {
+    let login = "fbconnect://success#access_token=12|ab&expires_in=0";
+    assert_eq!(without_secrets(login), "fbconnect://success#…");
+    assert_eq!(without_secrets("https://a/b?code=1#c"), "https://a/b?…");
+    assert_eq!(without_secrets("https://a/b"), "https://a/b");
+}
+
+#[test]
+fn page_user_agents() {
+    assert_eq!(
+        user_agent_for((6, 1, 3), false),
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 6_1_3 like Mac OS X) AppleWebKit/536.26 \
+         (KHTML, like Gecko) Mobile/10B329"
+    );
+    assert!(user_agent_for((5, 1, 0), true).contains("(iPad; CPU OS 5_1 like"));
 }
 
 /// Mark the load as finished and fire `webViewDidFinishLoad:`.

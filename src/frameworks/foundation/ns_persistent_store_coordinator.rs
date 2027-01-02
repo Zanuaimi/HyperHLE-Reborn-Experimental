@@ -11,11 +11,15 @@ mod runtime;
 
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::foundation::ns_string;
-use crate::frameworks::foundation::{NSInteger, NSUInteger};
-use crate::mem::MutPtr;
+use crate::frameworks::foundation::{NSInteger, NSRange, NSUInteger};
+use crate::libc::dispatch::{
+    call_void_block, dispatch_async, dispatch_get_current_queue, dispatch_get_main_queue,
+    dispatch_queue_create, dispatch_queue_t, dispatch_release, dispatch_sync,
+};
+use crate::mem::{MutPtr, Ptr};
 use crate::objc::{
-    autorelease, id, msg, msg_class, nil, objc_classes, release, retain, ClassExports, HostObject,
-    NSZonePtr,
+    autorelease, id, msg, msg_class, msg_super, nil, objc_classes, release, retain, Class,
+    ClassExports, HostObject, NSZonePtr,
 };
 
 // MARK: - NSPersistentStoreCoordinator
@@ -65,8 +69,35 @@ struct NSManagedObjectContextHostObject {
     undo_manager: id,
     merge_policy: id,
     objects: Vec<id>,
+    inserted_objects: id,
+    concurrency_type: NSInteger,
+    /// Made when the first block needs it.
+    queue: dispatch_queue_t,
 }
 impl HostObject for NSManagedObjectContextHostObject {}
+
+// NSManagedObjectContextConcurrencyType
+const NSMainQueueConcurrencyType: NSInteger = 2;
+
+/// Queue used by context performBlock APIs.
+fn context_queue(env: &mut crate::Environment, context: id) -> dispatch_queue_t {
+    let (concurrency_type, queue) = {
+        let host = env.objc.borrow::<NSManagedObjectContextHostObject>(context);
+        (host.concurrency_type, host.queue)
+    };
+    if concurrency_type == NSMainQueueConcurrencyType {
+        return dispatch_get_main_queue(env);
+    }
+    if !queue.is_null() { return queue; }
+    let queue = dispatch_queue_create(env, Ptr::null(), 0);
+    env.objc.borrow_mut::<NSManagedObjectContextHostObject>(context).queue = queue;
+    queue
+}
+
+// NSFetchRequestResultType
+const NSManagedObjectIDResultType: NSInteger = 1;
+const NSDictionaryResultType: NSInteger = 2;
+const NSCountResultType: NSInteger = 4;
 
 /// For failure paths only: on success, Cocoa leaves `*error` alone and
 /// callers may pass an uninitialized pointer.
@@ -91,6 +122,65 @@ struct NSManagedObjectHostObject {
     deleted: bool,
 }
 impl HostObject for NSManagedObjectHostObject {}
+
+/// `-name` of an `NSEntityDescription*`, if there is one.
+fn entity_name_of(env: &mut crate::Environment, entity: id) -> Option<String> {
+    if entity == nil {
+        return None;
+    }
+    let name: id = msg![env; entity name];
+    if name == nil {
+        return None;
+    }
+    Some(ns_string::to_rust_string(env, name).into_owned())
+}
+
+/// Name of the entity a managed object belongs to.
+fn object_entity_name(env: &mut crate::Environment, object: id) -> Option<String> {
+    let entity: id = msg![env; object entity];
+    entity_name_of(env, entity)
+}
+
+/// The entity name a fetch request asks for, from `-entityName` or from the
+/// `-entity` description it carries.
+fn request_entity_name(env: &mut crate::Environment, request: id) -> Option<String> {
+    let name: id = msg![env; request entityName];
+    if name != nil {
+        return Some(ns_string::to_rust_string(env, name).into_owned());
+    }
+    let entity: id = msg![env; request entity];
+    entity_name_of(env, entity)
+}
+
+/// Recognise the `key == value` predicates that save-data loaders use to fetch
+/// the row they care about. `NSPredicate` keeps the original format string, so
+/// this is enough for the common case; anything else is left unfiltered rather
+/// than wrongly filtered.
+fn request_predicate_key_value(env: &mut crate::Environment, request: id) -> Option<(id, id)> {
+    let predicate: id = msg![env; request predicate];
+    if predicate == nil {
+        return None;
+    }
+    let format: id = msg![env; predicate predicateFormat];
+    if format == nil {
+        return None;
+    }
+    let format = ns_string::to_rust_string(env, format).into_owned();
+    let (key, value) = format.split_once(" == ").or_else(|| format.split_once(" = "))?;
+    let key = key.trim().trim_start_matches('(').trim_end_matches(')').trim();
+    let value = value
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
+    if key.is_empty() || value.is_empty() || key.contains(char::is_whitespace) {
+        return None;
+    }
+    let key: id = ns_string::from_rust_string(env, key.to_owned());
+    let value: id = ns_string::from_rust_string(env, value.to_owned());
+    Some((key, value))
+}
 
 /// Whether `object` is one of our `NSManagedObject`s. Used by the message
 /// dispatch fallback to give managed objects their generated attribute
@@ -178,6 +268,8 @@ struct NSFetchRequestHostObject {
     includes_subentities: bool,
     result_type: NSUInteger,
     unsupported_options: bool,
+    /// `NSArray*` of names or `NSPropertyDescription*`
+    properties_to_fetch: id,
 }
 impl HostObject for NSFetchRequestHostObject {}
 
@@ -734,6 +826,9 @@ pub const CLASSES: ClassExports = objc_classes! {
         undo_manager: nil,
         merge_policy: nil,
         objects: Vec::new(),
+        inserted_objects: msg_class![env; NSMutableArray new],
+        concurrency_type: 0,
+        queue: Ptr::null(),
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -742,14 +837,23 @@ pub const CLASSES: ClassExports = objc_classes! {
     this
 }
 
-- (id)initWithConcurrencyType:(NSInteger)_concurrency_type {
+- (id)initWithConcurrencyType:(NSInteger)concurrency_type {
+    env.objc.borrow_mut::<NSManagedObjectContextHostObject>(this).concurrency_type =
+        concurrency_type;
     this
 }
 
 - (())dealloc {
     runtime::reset(env,this);
     let host = env.objc.borrow::<NSManagedObjectContextHostObject>(this);
-    let (psc, undo) = (host.persistent_store_coordinator, host.undo_manager);
+    let (psc, undo, inserted, queue) = (
+        host.persistent_store_coordinator,
+        host.undo_manager,
+        host.inserted_objects,
+        host.queue,
+    );
+    release(env, inserted);
+    if !queue.is_null() { dispatch_release(env, queue); }
     release(env, psc);
     release(env, undo);
     // parent_context and merge_policy are weak / unretained
@@ -757,7 +861,13 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (id)persistentStoreCoordinator {
-    env.objc.borrow::<NSManagedObjectContextHostObject>(this).persistent_store_coordinator
+    let host = env.objc.borrow::<NSManagedObjectContextHostObject>(this);
+    if host.persistent_store_coordinator != nil || host.parent_context == nil {
+        return host.persistent_store_coordinator;
+    }
+    // A child context has the coordinator of its parent.
+    let parent = host.parent_context;
+    msg![env; parent persistentStoreCoordinator]
 }
 
 - (())setPersistentStoreCoordinator:(id)coordinator {
@@ -880,12 +990,22 @@ pub const CLASSES: ClassExports = objc_classes! {
     // Stub.
 }
 
-- (())performBlock:(id)_block {
-    log!("NSManagedObjectContext performBlock: stubbed (block not called)");
+// https://developer.apple.com/documentation/coredata/nsmanagedobjectcontext/perform(_:)
+- (())performBlock:(id)block {
+    let queue = context_queue(env, this);
+    dispatch_async(env, queue, block.cast());
 }
 
-- (())performBlockAndWait:(id)_block {
-    log!("NSManagedObjectContext performBlockAndWait: stubbed (block not called)");
+// "This method may safely be called reentrantly", so a call from one of the
+// context's own blocks can't wait for the queue.
+// https://developer.apple.com/documentation/coredata/nsmanagedobjectcontext/performandwait(_:)
+- (())performBlockAndWait:(id)block {
+    let queue = context_queue(env, this);
+    if dispatch_get_current_queue(env) == queue {
+        call_void_block(env, block.cast());
+    } else {
+        dispatch_sync(env, queue, block.cast());
+    }
 }
 
 - (id)registeredObjects {
@@ -1110,6 +1230,7 @@ set
         includes_subentities: true,
         result_type: 0,
         unsupported_options: false,
+        properties_to_fetch: nil,
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -1128,9 +1249,11 @@ set
 
 - (())dealloc {
     let host = env.objc.borrow::<NSFetchRequestHostObject>(this);
-    let (entity, entity_name, predicate, sort) = (
-        host.entity, host.entity_name, host.predicate, host.sort_descriptors
+    let (entity, entity_name, predicate, sort, properties) = (
+        host.entity, host.entity_name, host.predicate, host.sort_descriptors,
+        host.properties_to_fetch
     );
+    release(env, properties);
     release(env, entity);
     release(env, entity_name);
     release(env, predicate);
@@ -1232,8 +1355,6 @@ set
 
 - (id)havingPredicate             { nil }
 - (())setHavingPredicate:(id)_v {if _v!=nil {env.objc.borrow_mut::<NSFetchRequestHostObject>(this).unsupported_options=true;}}
-
-
 
 @end
 

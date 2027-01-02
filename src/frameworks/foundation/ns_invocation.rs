@@ -5,15 +5,16 @@
  */
 //! `NSInvocation` and `NSMethodSignature`.
 
-use crate::abi::{extend_stack_for_args, write_next_arg, GuestArg};
+use crate::abi::{extend_stack_for_args, write_next_arg};
 use crate::cpu::Cpu;
-use crate::frameworks::foundation::{NSInteger, NSUInteger};
+use crate::frameworks::foundation::{ns_string, NSGetSizeAndAlignment, NSInteger, NSUInteger};
 use crate::libc::string::strdup;
-use crate::mem::{ConstPtr, MutPtr, MutVoidPtr};
+use crate::mem::{guest_size_of, ConstPtr, GuestUSize, MutPtr, MutVoidPtr, Ptr};
 use crate::objc::{
-    autorelease, id, msg, msg_class, nil, objc_classes, objc_msgSend, release, retain,
-    ClassExports, HostObject, NSZonePtr, SEL,
+    autorelease, id, msg, msg_class, nil, objc_classes, objc_exception_throw, objc_msgSend,
+    objc_msgSend_stret_from_host, release, retain, ClassExports, HostObject, NSZonePtr, SEL,
 };
+use crate::Environment;
 
 // =========================================================================
 // MARK: - NSMethodSignature Host Object
@@ -39,6 +40,8 @@ struct NSInvocationHostObject {
     sig: id,
     /// Строки типов аргументов, полученные из `sig` во время создания
     argument_types: Vec<String>,
+    /// Size in bytes of each argument.
+    argument_sizes: Vec<GuestUSize>,
     target: id,
     selector: Option<SEL>,
     /// Выделенный буфер для каждого аргумента. Option указывает, был ли
@@ -49,11 +52,120 @@ struct NSInvocationHostObject {
     retained_objects: Vec<id>,
     /// Копии C-строк, созданные через `retainArguments`
     copied_strings: Vec<MutPtr<u8>>,
-    /// r0 and r1 as the invoked method left them, which hold any scalar return
-    /// value of up to 8 bytes. Read by `getReturnValue:`.
-    return_value: [u32; 2],
+    /// The value the invoked method returned, or that `setReturnValue:` set.
+    /// Read by `getReturnValue:`.
+    return_value: Vec<u8>,
 }
 impl HostObject for NSInvocationHostObject {}
+
+/// Apple: "This method raises `NSInvalidArgumentException` if `index` is
+/// greater than the actual number of arguments for the selector."
+/// <https://developer.apple.com/documentation/foundation/nsinvocation/1437834-setargument>
+fn raise_out_of_bounds(env: &mut Environment, method: &str, index: NSInteger, count: usize) {
+    let reason = format!(
+        "*** -[NSInvocation {method}]: index ({index}) out of bounds [-1, {}]",
+        count as i64 - 1
+    );
+    let name = ns_string::get_static_str(env, "NSInvalidArgumentException");
+    let reason = ns_string::from_rust_string(env, reason);
+    autorelease(env, reason);
+    let exception: id = msg_class![env; NSException exceptionWithName:name
+                                                  reason:reason userInfo:nil];
+    objc_exception_throw(env, exception);
+}
+
+/// Type encoding without `const`, `in`, `oneway` etc.
+fn unqualified_type(encoding: &str) -> &str {
+    encoding.trim_start_matches(|c| "rnNoORV".contains(c))
+}
+
+fn type_size(env: &mut Environment, encoding: ConstPtr<u8>) -> GuestUSize {
+    let size_ptr: MutPtr<NSUInteger> = env.mem.alloc_and_write(0);
+    NSGetSizeAndAlignment(env, encoding, size_ptr, Ptr::null());
+    let size = env.mem.read(size_ptr);
+    env.mem.free(size_ptr.cast());
+    size
+}
+
+/// Convert an argument to the words it is passed in.
+///
+/// Integers smaller than a word are extended by the caller, everything else is
+/// padded to whole words.
+///
+/// Source: "ARMv6 Function Calling Conventions",
+/// <https://developer.apple.com/library/archive/documentation/Xcode/Conceptual/iPhoneOSABIReference/Articles/ARMv6FunctionCallingConventions.html>
+fn argument_words(encoding: &str, value: &[u8]) -> Vec<u32> {
+    match (unqualified_type(encoding).as_bytes().first(), value) {
+        (Some(b'c'), &[byte, ..]) => vec![byte as i8 as u32],
+        (Some(b's'), &[low, high, ..]) => vec![i16::from_le_bytes([low, high]) as u32],
+        _ => value
+            .chunks(4)
+            .map(|chunk| {
+                let mut word = [0; 4];
+                word[..chunk.len()].copy_from_slice(chunk);
+                u32::from_le_bytes(word)
+            })
+            .collect(),
+    }
+}
+
+/// Whether a return value of this type is written through a hidden pointer.
+fn returns_via_pointer(encoding: &str, size: GuestUSize) -> bool {
+    unqualified_type(encoding).starts_with(['{', '(', '[']) && size > 4
+}
+
+/// Make the `NSInvocation` for a message that `objc_msgSend` has no method for.
+/// `word` returns the words that were passed, starting with the receiver.
+pub fn new_for_message(
+    env: &mut Environment,
+    signature: id,
+    receiver: id,
+    selector: SEL,
+    word: impl Fn(&Environment, usize) -> u32,
+) -> id {
+    let invocation: id = msg_class![env; NSInvocation invocationWithMethodSignature:signature];
+    () = msg![env; invocation setTarget:receiver];
+    () = msg![env; invocation setSelector:selector];
+    let sizes = env
+        .objc
+        .borrow::<NSInvocationHostObject>(invocation)
+        .argument_sizes
+        .clone();
+    let mut next_word = 2;
+    for (index, &size) in sizes.iter().enumerate().skip(2) {
+        let words = size.div_ceil(4);
+        let buffer: MutPtr<u32> = env.mem.alloc(words * 4).cast();
+        for i in 0..words {
+            let value = word(env, next_word);
+            env.mem.write(buffer + i, value);
+            next_word += 1;
+        }
+        let index = index as NSInteger;
+        () = msg![env; invocation setArgument:(buffer.cast_void()) atIndex:index];
+        env.mem.free(buffer.cast());
+    }
+    invocation
+}
+
+/// The bytes of an invocation's return value.
+pub fn return_value(env: &mut Environment, invocation: id) -> Vec<u8> {
+    let sig = env.objc.borrow::<NSInvocationHostObject>(invocation).sig;
+    let len: NSUInteger = msg![env; sig methodReturnLength];
+    let host = env.objc.borrow::<NSInvocationHostObject>(invocation);
+    let mut value = host.return_value.clone();
+    value.resize(len as usize, 0);
+    value
+}
+
+/// An invocation's return value as it is returned in registers.
+pub fn return_words(env: &mut Environment, invocation: id) -> [u32; 2] {
+    let value = return_value(env, invocation);
+    let sig = env.objc.borrow::<NSInvocationHostObject>(invocation).sig;
+    let host = env.objc.borrow::<NSMethodSignatureHostObject>(sig);
+    let mut words = argument_words(&host.return_type, &value);
+    words.resize(2, 0);
+    [words[0], words[1]]
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -106,7 +218,18 @@ pub const CLASSES: ClassExports = objc_classes! {
             // Читаем основной тип (включая структуры, массивы и объединения)
             if let Some(c) = chars.next() {
                 current_type.push(c);
-                if c == '{' || c == '[' || c == '(' {
+                if c == '@' {
+                    // Block (`@?`) or object with a class name (`@"NSData"`)
+                    if chars.peek() == Some(&'?') {
+                        current_type.push(chars.next().unwrap());
+                    } else if chars.peek() == Some(&'"') {
+                        current_type.push(chars.next().unwrap());
+                        for sc in chars.by_ref() {
+                            current_type.push(sc);
+                            if sc == '"' { break; }
+                        }
+                    }
+                } else if c == '{' || c == '[' || c == '(' {
                     let (open, close) = match c {
                         '{' => ('{', '}'),
                         '[' => ('[', ']'),
@@ -221,10 +344,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         Some('i') | Some('I') | Some('l') | Some('L') | Some('f') => 4,
         Some('q') | Some('Q') | Some('d') => 8,
         Some('@') | Some('#') | Some('*') | Some('^') | Some(':') | Some('?') => 4,
-        Some('{') => {
-            log!("Warning: methodReturnLength for struct {} not calculated", core_type);
-            0
-        }
+        Some('{' | '(' | '[') => type_size(env, ret_type_ptr.cast()),
         _ => {
             log!("Warning: methodReturnLength unknown type '{}', returning 4", core_type);
             4
@@ -257,13 +377,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     let host_object = Box::new(NSInvocationHostObject {
         sig: nil,
         argument_types: Vec::new(),
+        argument_sizes: Vec::new(),
         target: nil,
         selector: None,
         arguments: Vec::new(),
         arguments_retained: false,
         retained_objects: Vec::new(),
         copied_strings: Vec::new(),
-        return_value: [0; 2],
+        return_value: Vec::new(),
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
 }
@@ -272,22 +393,30 @@ pub const CLASSES: ClassExports = objc_classes! {
     retain(env, sig);
     let num_of_args: NSUInteger = msg![env; sig numberOfArguments];
     let mut argument_types: Vec<String> = Vec::with_capacity(num_of_args as usize);
+    let mut argument_sizes = Vec::with_capacity(num_of_args as usize);
 
     for i in 0..num_of_args {
         let type_ptr: ConstPtr<u8> = msg![env; sig getArgumentTypeAtIndex:i];
         argument_types.push(env.mem.cstr_at_utf8(type_ptr).unwrap().to_string());
+        // A size of 0 is an incomplete encoding: pass such arguments as words.
+        let size = match type_size(env, type_ptr) {
+            0 => guest_size_of::<u32>(),
+            size => size,
+        };
+        argument_sizes.push(size);
     }
 
     let host_object = Box::new(NSInvocationHostObject {
         sig,
         argument_types,
+        argument_sizes,
         target: nil,
         selector: None,
         arguments: vec![None; num_of_args as usize],
         arguments_retained: false,
         retained_objects: Vec::new(),
         copied_strings: Vec::new(),
-        return_value: [0; 2],
+        return_value: Vec::new(),
     });
     let res = env.objc.alloc_object(this, host_object, &mut env.mem);
     autorelease(env, res)
@@ -316,11 +445,10 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (SEL)selector {
-    env.objc.borrow::<NSInvocationHostObject>(this).selector.expect("NSInvocation selector not set")
+    env.objc.borrow::<NSInvocationHostObject>(this).selector.unwrap_or(SEL::null())
 }
 
 - (())setSelector:(SEL)selector {
-    assert!(env.objc.borrow_mut::<NSInvocationHostObject>(this).selector.is_none());
     env.objc.borrow_mut::<NSInvocationHostObject>(this).selector = Some(selector);
 }
 
@@ -329,7 +457,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 }
 
 - (())retainArguments {
-    assert!(!env.objc.borrow::<NSInvocationHostObject>(this).arguments_retained);
+    if env.objc.borrow::<NSInvocationHostObject>(this).arguments_retained {
+        return;
+    }
 
     let target = env.objc.borrow::<NSInvocationHostObject>(this).target;
     retain(env, target);
@@ -341,8 +471,16 @@ pub const CLASSES: ClassExports = objc_classes! {
     for i in 2..num_of_args {
         let host = env.objc.borrow::<NSInvocationHostObject>(this);
         let Some(arg_loc) = host.arguments[i] else { continue };
-        match host.argument_types[i].as_str() {
-            "@" => {
+        let arg_type = unqualified_type(&host.argument_types[i]).to_string();
+        match arg_type.as_str() {
+            "@?" => {
+                // Blocks live on the stack until they are copied.
+                let block: id = env.mem.read(arg_loc.cast().cast_const());
+                let block: id = msg![env; block copy];
+                env.mem.write(arg_loc.cast(), block);
+                retained_objects.push(block);
+            }
+            _ if arg_type.starts_with('@') => {
                 let obj: id = env.mem.read(arg_loc.cast().cast_const());
                 retain(env, obj);
                 retained_objects.push(obj);
@@ -363,142 +501,119 @@ pub const CLASSES: ClassExports = objc_classes! {
     host.arguments_retained = true;
 }
 
+// https://developer.apple.com/documentation/foundation/nsinvocation
+// Indices 0 and 1 are the hidden arguments self and _cmd.
 - (())getArgument:(MutVoidPtr)buffer atIndex:(NSInteger)index {
     let host = env.objc.borrow::<NSInvocationHostObject>(this);
-    if let Some(arg_loc) = host.arguments.get(index as usize).and_then(|&a| a) {
-        let arg_type = host.argument_types.get(index as usize).map(|s| s.as_str()).unwrap_or("");
-        match arg_type {
-            "f" => {
-                let val: f32 = env.mem.read(arg_loc.cast().cast_const());
-                env.mem.write(buffer.cast(), val);
-            }
-            "@" => {
-                let val: id = env.mem.read(arg_loc.cast().cast_const());
-                env.mem.write(buffer.cast(), val);
-            }
-            "*" => {
-                let val: MutPtr<u8> = env.mem.read(arg_loc.cast().cast_const());
-                env.mem.write(buffer.cast(), val);
-            }
-            _ if arg_type.starts_with('^') => {
-                let val: MutVoidPtr = env.mem.read(arg_loc.cast().cast_const());
-                env.mem.write(buffer.cast(), val);
-            }
-            _ => {
-                let val: u32 = env.mem.read(arg_loc.cast().cast_const());
-                env.mem.write(buffer.cast(), val);
-            }
+    match index {
+        0 => {
+            let target = host.target;
+            env.mem.write(buffer.cast(), target);
+        }
+        1 => {
+            let selector = host.selector.unwrap_or(SEL::null());
+            env.mem.write(buffer.cast(), selector);
+        }
+        _ => {
+            let index = index as usize;
+            let Some(&arg_loc) = host.arguments.get(index) else {
+                let count = host.arguments.len();
+                raise_out_of_bounds(env, "getArgument:atIndex:", index as NSInteger, count);
+                return;
+            };
+            let Some(arg_loc) = arg_loc else {
+                return;
+            };
+            let size = host.argument_sizes[index];
+            env.mem.memmove(buffer, arg_loc.cast_const(), size);
         }
     }
 }
 
 - (())setArgument:(MutVoidPtr)arg_loc atIndex:(NSInteger)idx {
-    let arguments_retained =
-        env.objc.borrow::<NSInvocationHostObject>(this).arguments_retained;
-    let args_len =
-        env.objc.borrow::<NSInvocationHostObject>(this).arguments.len();
+    match idx {
+        0 => {
+            let target: id = env.mem.read(arg_loc.cast().cast_const());
+            () = msg![env; this setTarget:target];
+            return;
+        }
+        1 => {
+            let selector: SEL = env.mem.read(arg_loc.cast().cast_const());
+            () = msg![env; this setSelector:selector];
+            return;
+        }
+        _ => (),
+    }
 
-    assert!(1 < idx && (idx as usize) < args_len);
+    let idx = idx as usize;
+    let host = env.objc.borrow::<NSInvocationHostObject>(this);
+    let arguments_retained = host.arguments_retained;
+    if idx >= host.arguments.len() {
+        let count = host.arguments.len();
+        raise_out_of_bounds(env, "setArgument:atIndex:", idx as NSInteger, count);
+        return;
+    }
+    let prev_arg = host.arguments[idx];
+    let size = host.argument_sizes[idx];
+    let arg_type = unqualified_type(&host.argument_types[idx]).to_string();
 
-    let prev_arg =
-        env.objc.borrow::<NSInvocationHostObject>(this).arguments[idx as usize];
-    let arg_type =
-        env.objc.borrow::<NSInvocationHostObject>(this)
-            .argument_types[idx as usize].clone();
+    let new: MutVoidPtr = env.mem.alloc(size);
+    env.mem.memmove(new, arg_loc.cast_const(), size);
 
+    // Retain the new value before releasing the old one: they can be the same.
     if arguments_retained {
-        if let Some(prev_buf) = prev_arg {
-            match arg_type.as_str() {
-                "@" => {
-                    let old_obj: id = env.mem.read(prev_buf.cast().cast_const());
-                    {
-                        let host = env.objc.borrow_mut::<NSInvocationHostObject>(this);
-                        let mut found = host.retained_objects.len();
-                        for ri in 0..host.retained_objects.len() {
-                            if host.retained_objects[ri] == old_obj {
-                                found = ri;
-                                break;
-                            }
-                        }
-                        if found < host.retained_objects.len() {
-                            host.retained_objects.swap_remove(found);
-                        }
-                    }
-                    release(env, old_obj);
-                }
-                "*" => {
-                    let old_str: MutPtr<u8> = env.mem.read(prev_buf.cast().cast_const());
-                    {
-                        let host = env.objc.borrow_mut::<NSInvocationHostObject>(this);
-                        let mut found = host.copied_strings.len();
-                        for si in 0..host.copied_strings.len() {
-                            if host.copied_strings[si] == old_str {
-                                found = si;
-                                break;
-                            }
-                        }
-                        if found < host.copied_strings.len() {
-                            host.copied_strings.swap_remove(found);
-                        }
-                    }
-                    env.mem.free(old_str.cast());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if let Some(prev_buf) = prev_arg {
-        env.mem.free(prev_buf.cast());
-    }
-
-    let new: MutVoidPtr = match arg_type.as_str() {
-        "f" => {
-            let arg_loc: MutPtr<f32> = arg_loc.cast();
-            let arg = env.mem.read(arg_loc);
-            env.mem.alloc_and_write(arg).cast()
-        }
-        "@" => {
-            let arg_loc: MutPtr<id> = arg_loc.cast();
-            let arg = env.mem.read(arg_loc);
-            if arguments_retained {
-                retain(env, arg);
-                env.objc
-                    .borrow_mut::<NSInvocationHostObject>(this)
-                    .retained_objects
-                    .push(arg);
-            }
-            env.mem.alloc_and_write(arg).cast()
-        }
-        "*" => {
-            let arg_loc: MutPtr<MutPtr<u8>> = arg_loc.cast();
-            let arg = env.mem.read(arg_loc);
-            if arguments_retained {
-                let str_copy = strdup(env, arg.cast_const());
-                env.objc
-                    .borrow_mut::<NSInvocationHostObject>(this)
-                    .copied_strings
-                    .push(str_copy);
-                env.mem.alloc_and_write(str_copy).cast()
+        if arg_type.starts_with('@') {
+            let arg: id = env.mem.read(new.cast().cast_const());
+            let arg: id = if arg_type == "@?" {
+                msg![env; arg copy]
             } else {
-                env.mem.alloc_and_write(arg).cast()
+                retain(env, arg)
+            };
+            env.mem.write(new.cast(), arg);
+            env.objc
+                .borrow_mut::<NSInvocationHostObject>(this)
+                .retained_objects
+                .push(arg);
+        } else if arg_type == "*" {
+            let arg: MutPtr<u8> = env.mem.read(new.cast().cast_const());
+            let copy = strdup(env, arg.cast_const());
+            env.mem.write(new.cast(), copy);
+            env.objc
+                .borrow_mut::<NSInvocationHostObject>(this)
+                .copied_strings
+                .push(copy);
+        }
+    }
+
+    env.objc.borrow_mut::<NSInvocationHostObject>(this).arguments[idx] = Some(new);
+
+    let Some(prev_buf) = prev_arg else {
+        return;
+    };
+    if arguments_retained {
+        if arg_type.starts_with('@') {
+            let old: id = env.mem.read(prev_buf.cast().cast_const());
+            let retained = &mut env
+                .objc
+                .borrow_mut::<NSInvocationHostObject>(this)
+                .retained_objects;
+            if let Some(found) = retained.iter().position(|&obj| obj == old) {
+                retained.swap_remove(found);
+                release(env, old);
+            }
+        } else if arg_type == "*" {
+            let old: MutPtr<u8> = env.mem.read(prev_buf.cast().cast_const());
+            let copied = &mut env
+                .objc
+                .borrow_mut::<NSInvocationHostObject>(this)
+                .copied_strings;
+            if let Some(found) = copied.iter().position(|&str| str == old) {
+                copied.swap_remove(found);
+                env.mem.free(old.cast());
             }
         }
-        _ if arg_type.starts_with('^') => {
-            let arg_loc: MutPtr<MutVoidPtr> = arg_loc.cast();
-            let arg = env.mem.read(arg_loc);
-            env.mem.alloc_and_write(arg).cast()
-        }
-        _ => {
-            let arg_loc: MutPtr<u32> = arg_loc.cast();
-            let arg = env.mem.read(arg_loc);
-            env.mem.alloc_and_write(arg).cast()
-        }
-    };
-
-    env.objc
-        .borrow_mut::<NSInvocationHostObject>(this)
-        .arguments[idx as usize] = Some(new);
+    }
+    env.mem.free(prev_buf);
 }
 
 - (())invokeWithTarget:(id)target {
@@ -522,125 +637,71 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
 
     let sig = env.objc.borrow::<NSInvocationHostObject>(this).sig;
-
-    if sig != nil {
-        let ret_type: ConstPtr<u8> = msg![env; sig methodReturnType];
-        if !ret_type.is_null() {
-            let ret_char = env.mem.read(ret_type);
-            if ret_char == b'{' {
-                log!("Warning: NSInvocation struct return values are not supported. Invoking anyway.");
-            }
-        }
-    }
-
-    let mut reg_count = 0;
-    let argument_types: &Vec<String> = env.objc.borrow::<NSInvocationHostObject>(this).argument_types.as_ref();
-
-    if argument_types.is_empty() {
-        reg_count = 2;
+    let ret_type: ConstPtr<u8> = msg![env; sig methodReturnType];
+    let return_buffer: Option<(MutVoidPtr, GuestUSize)> = if ret_type.is_null() {
+        None
     } else {
-        for arg_type in argument_types.iter() {
-            reg_count += match arg_type.as_str() {
-                "@" => <id as GuestArg>::REG_COUNT,
-                ":" => <SEL as GuestArg>::REG_COUNT,
-                "f" => <f32 as GuestArg>::REG_COUNT,
-                "c" => <u8 as GuestArg>::REG_COUNT,
-                "*" => <MutPtr<u8> as GuestArg>::REG_COUNT,
-                _ if arg_type.starts_with('^') => <MutVoidPtr as GuestArg>::REG_COUNT,
-                // Double/Long Long occupy 2 registers (8 bytes) on 32-bit ARM
-                "q" | "Q" | "d" => 2,
-                _ => <u32 as GuestArg>::REG_COUNT
-            }
-        }
+        let size = type_size(env, ret_type);
+        let encoding = env.mem.cstr_at_utf8(ret_type).unwrap_or("");
+        returns_via_pointer(encoding, size).then(|| (env.mem.alloc(size), size))
+    };
+
+    let host = env.objc.borrow::<NSInvocationHostObject>(this);
+    let target = host.target;
+    let selector = host.selector.unwrap();
+    let mut words: Vec<u32> = Vec::new();
+    if let Some((buffer, _)) = return_buffer {
+        words.push(buffer.to_bits());
+    }
+    words.push(target.to_bits());
+    words.push(selector.to_bits());
+    for i in 2..host.arguments.len() {
+        let size = host.argument_sizes[i];
+        // An argument that was never set still takes up its place.
+        let value = match host.arguments[i] {
+            Some(ptr) => env.mem.bytes_at(ptr.cast().cast_const(), size).to_vec(),
+            None => vec![0; size as usize],
+        };
+        words.extend(argument_words(&host.argument_types[i], &value));
     }
 
     let regs = env.cpu.regs_mut();
-    let old_sp = extend_stack_for_args(reg_count, regs);
-    let arguments: &Vec<Option<MutVoidPtr>> = env.objc.borrow::<NSInvocationHostObject>(this).arguments.as_ref();
-
-    let num_args = std::cmp::max(2, arguments.len());
+    let old_sp = extend_stack_for_args(words.len(), regs);
     let mut reg_offset = 0;
-
-    for i in 0..num_args {
-        if i == 0 {
-            let target = env.objc.borrow::<NSInvocationHostObject>(this).target;
-            let regs = env.cpu.regs_mut();
-            write_next_arg::<id>(&mut reg_offset, regs, &mut env.mem, target);
-            continue;
-        }
-        if i == 1 {
-            let selector = env.objc.borrow::<NSInvocationHostObject>(this).selector.unwrap();
-            let regs = env.cpu.regs_mut();
-            write_next_arg::<SEL>(&mut reg_offset, regs, &mut env.mem, selector);
-            continue;
-        }
-
-        if let Some(arg_slot) = arguments.get(i).and_then(|a| *a) {
-            let arg_type = argument_types[i].as_str();
-            match arg_type {
-                "@" => {
-                    let arg: ConstPtr<id> = arg_slot.cast().cast_const();
-                    let arg_val = env.mem.read(arg);
-                    let regs = env.cpu.regs_mut();
-                    write_next_arg::<id>(&mut reg_offset, regs, &mut env.mem, arg_val);
-                },
-                "f" => {
-                    let arg: ConstPtr<f32> = arg_slot.cast().cast_const();
-                    let arg_val = env.mem.read(arg);
-                    let regs = env.cpu.regs_mut();
-                    write_next_arg::<f32>(&mut reg_offset, regs, &mut env.mem, arg_val);
-                },
-                "c" => {
-                    let arg: ConstPtr<u8> = arg_slot.cast().cast_const();
-                    let arg_val = env.mem.read(arg);
-                    let regs = env.cpu.regs_mut();
-                    write_next_arg::<u8>(&mut reg_offset, regs, &mut env.mem, arg_val);
-                }
-                "*" => {
-                    let arg: ConstPtr<MutPtr<u8>> = arg_slot.cast().cast_const();
-                    let arg_val = env.mem.read(arg);
-                    let regs = env.cpu.regs_mut();
-                    write_next_arg::<MutPtr<u8>>(&mut reg_offset, regs, &mut env.mem, arg_val);
-                }
-                _ if arg_type.starts_with('^') => {
-                    let arg: ConstPtr<MutVoidPtr> = arg_slot.cast().cast_const();
-                    let arg_val = env.mem.read(arg);
-                    let regs = env.cpu.regs_mut();
-                    write_next_arg::<MutVoidPtr>(&mut reg_offset, regs, &mut env.mem, arg_val);
-                }
-                _ => {
-                    let arg: ConstPtr<u32> = arg_slot.cast().cast_const();
-                    let arg_val = env.mem.read(arg);
-                    let regs = env.cpu.regs_mut();
-                    write_next_arg::<u32>(&mut reg_offset, regs, &mut env.mem, arg_val);
-                }
-            }
-        }
+    for word in words {
+        write_next_arg::<u32>(&mut reg_offset, regs, &mut env.mem, word);
     }
 
-    let &NSInvocationHostObject { target, selector, .. } = env.objc.borrow::<NSInvocationHostObject>(this);
-    objc_msgSend(env, target, selector.unwrap());
+    // The return value is needed right after the call, so this must not count
+    // as a direct guest call: objc_msgSend tail-calls guest methods for those,
+    // and would come back before the method ran.
+    let previous_origin = env.replace_direct_guest_call(false);
+    if let Some((buffer, _)) = return_buffer {
+        objc_msgSend_stret_from_host(env, buffer, target, selector);
+    } else {
+        objc_msgSend(env, target, selector);
+    }
+    env.replace_direct_guest_call(previous_origin);
 
     let regs = env.cpu.regs_mut();
-    let return_value = [regs[0], regs[1]];
+    let result = [regs[0], regs[1]];
     regs[Cpu::SP] = old_sp;
+    let return_value = if let Some((buffer, size)) = return_buffer {
+        let bytes = env.mem.bytes_at(buffer.cast().cast_const(), size).to_vec();
+        env.mem.free(buffer);
+        bytes
+    } else {
+        result.iter().flat_map(|word| word.to_le_bytes()).collect()
+    };
     env.objc.borrow_mut::<NSInvocationHostObject>(this).return_value = return_value;
 }
 
-// Struct return values (returned through a hidden pointer) aren't supported;
-// methodReturnLength is 0 for them, so nothing is copied.
 - (())getReturnValue:(MutVoidPtr)buffer {
     if buffer.is_null() {
         return;
     }
-    let sig = env.objc.borrow::<NSInvocationHostObject>(this).sig;
-    let len: NSUInteger = msg![env; sig methodReturnLength];
-    let len = len.min(8);
-    let [lo, hi] = env.objc.borrow::<NSInvocationHostObject>(this).return_value;
-    let mut bytes = [0u8; 8];
-    bytes[..4].copy_from_slice(&lo.to_le_bytes());
-    bytes[4..].copy_from_slice(&hi.to_le_bytes());
-    env.mem.bytes_at_mut(buffer.cast(), len).copy_from_slice(&bytes[..len as usize]);
+    let bytes = return_value(env, this);
+    env.mem.bytes_at_mut(buffer.cast(), bytes.len() as GuestUSize).copy_from_slice(&bytes);
 }
 
 - (())setReturnValue:(MutVoidPtr)buffer {
@@ -649,16 +710,8 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     let sig = env.objc.borrow::<NSInvocationHostObject>(this).sig;
     let len: NSUInteger = msg![env; sig methodReturnLength];
-    let len = len.min(8);
-    let [lo, hi] = env.objc.borrow::<NSInvocationHostObject>(this).return_value;
-    let mut bytes = [0u8; 8];
-    bytes[..4].copy_from_slice(&lo.to_le_bytes());
-    bytes[4..].copy_from_slice(&hi.to_le_bytes());
-    bytes[..len as usize].copy_from_slice(env.mem.bytes_at(buffer.cast(), len));
-    env.objc.borrow_mut::<NSInvocationHostObject>(this).return_value = [
-        u32::from_le_bytes(bytes[..4].try_into().unwrap()),
-        u32::from_le_bytes(bytes[4..].try_into().unwrap()),
-    ];
+    let bytes = env.mem.bytes_at(buffer.cast().cast_const(), len).to_vec();
+    env.objc.borrow_mut::<NSInvocationHostObject>(this).return_value = bytes;
 }
 
 - (())dealloc {
@@ -693,3 +746,30 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_are_passed_as_extended_words() {
+        assert_eq!(argument_words("c", &[0xff]), [0xffff_ffff]);
+        assert_eq!(argument_words("C", &[0xff]), [0xff]);
+        assert_eq!(argument_words("B", &[1]), [1]);
+        assert_eq!(argument_words("s", &[0xfe, 0xff]), [0xffff_fffe]);
+        assert_eq!(argument_words("S", &[0xfe, 0xff]), [0xfffe]);
+        assert_eq!(argument_words("d", &1.0f64.to_le_bytes()), [0, 0x3ff0_0000]);
+        assert_eq!(
+            argument_words("r{CGPoint=ff}", &[1, 0, 0, 0, 2, 0, 0, 0]),
+            [1, 2]
+        );
+    }
+
+    #[test]
+    fn only_large_aggregates_are_returned_via_a_pointer() {
+        assert!(returns_via_pointer("{CGPoint=ff}", 8));
+        assert!(!returns_via_pointer("{Small=ss}", 4));
+        assert!(!returns_via_pointer("d", 8));
+        assert!(!returns_via_pointer("@", 4));
+    }
+}

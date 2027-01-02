@@ -9,19 +9,21 @@
 use crate::audio;
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::audio_toolbox::audio_converter::{
-    abl_frames, convert_pcm, pcm_shape_from_asbd, pcm_shapes_equal, write_pcm_abl, PcmLayout,
+    abl_frames, convert_pcm, pcm_shape_from_asbd, pcm_shapes_equal, read_pcm_abl, write_pcm_abl,
+    PcmLayout,
 };
 use crate::frameworks::audio_toolbox::audio_file::{
-    create_output_path, persist_writable_audio_file, AudioFileHostObject, AudioFileID,
-    State as AudioFileState,
+    create_output_path, persist_writable_audio_file, register_audio_file, AudioFileClose,
+    AudioFileHostObject, AudioFileID, State as AudioFileState,
 };
 use crate::frameworks::carbon_core::OSStatus;
 use crate::frameworks::core_audio_types::{
     debug_fourcc, fourcc, kAudioFormatFlagIsPacked, kAudioFormatFlagIsSignedInteger,
-    kAudioFormatLinearPCM, AudioStreamBasicDescription,
+    kAudioFormatAppleIMA4, kAudioFormatLinearPCM, AudioStreamBasicDescription,
 };
 use crate::frameworks::core_foundation::cf_url::CFURLRef;
 use crate::frameworks::foundation::ns_url::to_rust_path;
+use crate::fs::GuestPathBuf;
 use crate::mem::{guest_size_of, GuestUSize, MutPtr, MutVoidPtr, SafeRead};
 use crate::Environment;
 use std::collections::HashMap;
@@ -51,6 +53,10 @@ pub struct ExtAudioFileHostObject {
     /// When this ExtAudioFile was created by wrapping an existing AudioFileID
     /// we remember that ID so we don't double-free the underlying guest memory.
     pub wrapped_audio_file_id: Option<AudioFileID>,
+    /// The file, if it was opened by URL, and the `AudioFileID` for it once
+    /// the app has asked for one. That belongs to the ExtAudioFile.
+    path: Option<GuestPathBuf>,
+    own_audio_file_id: Option<AudioFileID>,
 }
 
 // ---------------------------------------------------------------------------
@@ -114,6 +120,7 @@ fn register_ext_audio_file(
     env: &mut Environment,
     audio_file: AudioFileHostObject,
     wrapped_id: Option<AudioFileID>,
+    path: Option<GuestPathBuf>,
     out_ext_audio_file: MutPtr<ExtAudioFileRef>,
 ) -> OSStatus {
     let host_object = ExtAudioFileHostObject {
@@ -121,6 +128,8 @@ fn register_ext_audio_file(
         client_format: None,
         frame_position: 0,
         wrapped_audio_file_id: wrapped_id,
+        path,
+        own_audio_file_id: None,
     };
     let guest_ref = env.mem.alloc_and_write(OpaqueExtAudioFileID { _filler: 0 });
     State::get(&mut env.framework_state)
@@ -159,7 +168,7 @@ pub fn ExtAudioFileCreateWithURL(
         data: Vec::new(),
         user_data: Vec::new(),
     };
-    register_ext_audio_file(env, audio_file, None, out_ext_audio_file)
+    register_ext_audio_file(env, audio_file, None, None, out_ext_audio_file)
 }
 
 pub fn ExtAudioFileOpenURL(
@@ -196,7 +205,8 @@ pub fn ExtAudioFileOpenURL(
     };
 
     log_dbg!("ExtAudioFileOpenURL() opened {:?}", in_url);
-    register_ext_audio_file(env, audio_file, None, out_ext_audio_file)
+    let path = Some(path.into_owned());
+    register_ext_audio_file(env, audio_file, None, path, out_ext_audio_file)
 }
 
 pub fn ExtAudioFileWrapAudioFileID(
@@ -250,7 +260,13 @@ pub fn ExtAudioFileWrapAudioFileID(
         "ExtAudioFileWrapAudioFileID() wrapping AudioFileID {:?}",
         in_audio_file
     );
-    register_ext_audio_file(env, audio_file, Some(in_audio_file), out_ext_audio_file)
+    register_ext_audio_file(
+        env,
+        audio_file,
+        Some(in_audio_file),
+        None,
+        out_ext_audio_file,
+    )
 }
 
 pub fn ExtAudioFileDispose(env: &mut Environment, in_ext_audio_file: ExtAudioFileRef) -> OSStatus {
@@ -271,6 +287,9 @@ pub fn ExtAudioFileDispose(env: &mut Environment, in_ext_audio_file: ExtAudioFil
     } else {
         0
     };
+    if let Some(audio_file_id) = host_object.own_audio_file_id {
+        AudioFileClose(env, audio_file_id);
+    }
     env.mem.free(in_ext_audio_file.cast());
     log_dbg!(
         "ExtAudioFileDispose() destroyed handle {:?}",
@@ -388,9 +407,29 @@ pub fn ExtAudioFileGetProperty(
             env.mem.write(out_property_data.cast(), total_frames);
         }
         kExtAudioFileProperty_AudioFile => {
-            let audio_file_id: AudioFileID = host_object
+            // Apple's OpenAL sample code, which many games contain, reads the
+            // duration of a sound from this file.
+            let known = host_object
                 .wrapped_audio_file_id
-                .unwrap_or_else(crate::mem::Ptr::null);
+                .or(host_object.own_audio_file_id);
+            let audio_file_id = if let Some(id) = known {
+                id
+            } else {
+                let Some(Ok(file)) = host_object
+                    .path
+                    .as_ref()
+                    .map(|path| audio::AudioFile::open_for_reading(path, &env.fs))
+                else {
+                    return kExtAudioFileError_InvalidOperationOrder;
+                };
+                let id = register_audio_file(env, AudioFileHostObject::Real(file));
+                State::get(&mut env.framework_state)
+                    .ext_audio_files
+                    .get_mut(&in_ext_audio_file)
+                    .unwrap()
+                    .own_audio_file_id = Some(id);
+                id
+            };
             env.mem.write(out_property_data.cast(), audio_file_id);
         }
         kExtAudioFileProperty_AudioConverter => {
@@ -669,6 +708,84 @@ pub fn ExtAudioFileRead(
     0
 }
 
+/// Overwrite `data` from byte `start`, growing it as needed.
+fn write_at(data: &mut Vec<u8>, start: usize, bytes: &[u8]) {
+    let end = start + bytes.len();
+    if data.len() < end {
+        data.resize(end, 0);
+    }
+    data[start..end].copy_from_slice(bytes);
+}
+
+/// Convert client PCM to the file's format and write it at the current frame.
+/// <https://developer.apple.com/documentation/audiotoolbox/extaudiofilewrite(_:_:_:)>
+pub fn ExtAudioFileWrite(
+    env: &mut Environment,
+    in_ext_audio_file: ExtAudioFileRef,
+    in_number_frames: u32,
+    io_data: crate::mem::ConstPtr<AudioBufferList>,
+) -> OSStatus {
+    return_if_null!(in_ext_audio_file);
+    let Some(host) = State::get(&mut env.framework_state)
+        .ext_audio_files
+        .get(&in_ext_audio_file)
+    else {
+        return kExtAudioFileError_InvalidOperationOrder;
+    };
+    let AudioFileHostObject::Writable { format, .. } = &host.audio_file else {
+        // Opened for reading.
+        return kExtAudioFileError_InvalidOperationOrder;
+    };
+    let file_format = *format;
+    let client_format = host.client_format.unwrap_or(file_format);
+    if in_number_frames == 0 {
+        return 0;
+    }
+    let (Some(client), Some(file_shape)) = (
+        PcmLayout::from_asbd(&client_format),
+        pcm_shape_from_asbd(&file_format),
+    ) else {
+        return kExtAudioFileError_InvalidDataFormat;
+    };
+    let Some(pcm) = read_pcm_abl(env, io_data.cast(), client, in_number_frames) else {
+        log_once!("ExtAudioFileWrite: invalid client PCM AudioBufferList");
+        return kExtAudioFileError_InvalidDataFormat;
+    };
+    let converted = if pcm_shapes_equal(&client.shape, &file_shape) {
+        pcm
+    } else {
+        convert_pcm(&pcm, &client.shape, &file_shape)
+    };
+    let Some(host) = State::get(&mut env.framework_state)
+        .ext_audio_files
+        .get_mut(&in_ext_audio_file)
+    else {
+        return kExtAudioFileError_InvalidOperationOrder;
+    };
+    let AudioFileHostObject::Writable { data, .. } = &mut host.audio_file else {
+        return kExtAudioFileError_InvalidOperationOrder;
+    };
+    let bytes_per_frame = u64::from(file_shape.bytes_per_frame);
+    write_at(
+        data,
+        (host.frame_position * bytes_per_frame) as usize,
+        &converted,
+    );
+    host.frame_position += converted.len() as u64 / bytes_per_frame;
+    0
+}
+
+/// Writes are cheap enough here not to need a background queue. Apps call
+/// this with zero frames and no data to set that queue up.
+pub fn ExtAudioFileWriteAsync(
+    env: &mut Environment,
+    in_ext_audio_file: ExtAudioFileRef,
+    in_number_frames: u32,
+    io_data: crate::mem::ConstPtr<AudioBufferList>,
+) -> OSStatus {
+    ExtAudioFileWrite(env, in_ext_audio_file, in_number_frames, io_data)
+}
+
 pub fn ExtAudioFileSeek(
     env: &mut Environment,
     in_ext_audio_file: ExtAudioFileRef,
@@ -792,6 +909,17 @@ fn build_asbd(audio_file: &AudioFileHostObject) -> AudioStreamBasicDescription {
                     bits_per_channel,
                     _reserved: 0,
                 },
+                audio::AudioFormat::AppleIma4 => AudioStreamBasicDescription {
+                    sample_rate,
+                    format_id: kAudioFormatAppleIMA4,
+                    format_flags: 0,
+                    bytes_per_packet,
+                    frames_per_packet,
+                    bytes_per_frame: 0,
+                    channels_per_frame,
+                    bits_per_channel,
+                    _reserved: 0,
+                },
             }
         }
         AudioFileHostObject::Dummy { format, .. } => *format,
@@ -812,6 +940,22 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(ExtAudioFileGetProperty(_, _, _, _)),
     export_c_func!(ExtAudioFileSetProperty(_, _, _, _)),
     export_c_func!(ExtAudioFileRead(_, _, _)),
+    export_c_func!(ExtAudioFileWrite(_, _, _)),
+    export_c_func!(ExtAudioFileWriteAsync(_, _, _)),
     export_c_func!(ExtAudioFileSeek(_, _)),
     export_c_func!(ExtAudioFileTell(_, _)),
 ];
+
+#[cfg(test)]
+mod write_tests {
+    use super::write_at;
+
+    #[test]
+    fn sequential_and_overlapping_writes() {
+        let mut data = Vec::new();
+        write_at(&mut data, 0, &[1, 2, 3, 4]);
+        write_at(&mut data, 4, &[5, 6]);
+        write_at(&mut data, 2, &[9]);
+        assert_eq!(data, [1, 2, 9, 4, 5, 6]);
+    }
+}

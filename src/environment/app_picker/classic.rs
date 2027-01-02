@@ -218,9 +218,11 @@ pub(super) fn spring(t: f64) -> f64 {
     (1.0 - (1.0 + phase) * (-phase).exp()) / (1.0 - 10.0 * (-9.0_f64).exp())
 }
 
-pub(super) const SWITCH_WIDTH: CGFloat = 79.0;
+pub(super) const SWITCH_WIDTH: CGFloat = 77.0;
 const SWITCH_HEIGHT: CGFloat = 27.0;
 const TRAVEL: CGFloat = SWITCH_WIDTH - SWITCH_HEIGHT;
+/// Keeps the text of a switch away from the round ends.
+const SWITCH_MARGIN: CGFloat = 6.0;
 pub(super) struct SwitchImages {
     off: id,
     blue_cap: id,
@@ -272,9 +274,9 @@ pub(super) fn make_switch(
     let strip = picture(env, control, rect(13.5, y, 1.0, SWITCH_HEIGHT), images.blue_strip);
     () = msg![env; strip setTag:2i32];
     let white: id = msg_class![env; UIColor whiteColor];
-    let gray = rgb(env, [133, 133, 133]);
+    let gray = rgb(env, [125, 125, 125]);
     for (tag, text, color) in [(3, Text::SwitchOn, white), (4, Text::SwitchOff, gray)] {
-        let label = localized.label(env, rect(0.0, y, TRAVEL, SWITCH_HEIGHT), text, 16.0, true, color);
+        let label = localized.label(env, rect(0.0, y, TRAVEL - SWITCH_MARGIN, SWITCH_HEIGHT), text, 16.0, true, color);
         () = msg![env; label setTextAlignment:UITextAlignmentCenter];
         etch(env, label, tag == 4);
         () = msg![env; label setTag:(tag as i32)];
@@ -321,7 +323,7 @@ fn position_switch(env: &mut Environment, control: id, position: CGFloat) {
     () = msg![env; strip setHidden:(position == 0.0)];
     // Keep both text layers inside the track even on compositors without
     // rounded masks. The thumb itself occludes the ends of the letters.
-    set_view_x(env, on, 0.0);
+    set_view_x(env, on, SWITCH_MARGIN);
     set_view_x(env, off, SWITCH_HEIGHT);
     () = msg![env; on setAlpha:position];
     () = msg![env; off setAlpha:(1.0 - position)];
